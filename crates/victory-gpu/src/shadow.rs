@@ -402,8 +402,9 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// A buffer of `size` bytes in the card's memory for a title buffer's
 /// copy, if the copy is to be there: [`cards`] is on, the size is within
 /// [`card_limits`] and below 1 GiB (the compare counts in 32 bits), and the
-/// host has what it takes (`Host::card_ready`).
-fn card_for(size: u64) -> Option<ID3D12Resource> {
+/// host has what it takes (`Host::card_ready`). With it, whether it lies
+/// where a copy was before (`crate::pool::card_buffer`): not zeros.
+fn card_for(size: u64) -> Option<(ID3D12Resource, bool)> {
     let there = card_room_for(size);
     if there.is_some() || !card_all() || size >= 1 << 30 {
         return there;
@@ -415,7 +416,7 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
     }
     let (buffer, _) = host.shared_buffer(size)?;
     CARD_BYTES[0].fetch_add(size, Ordering::Relaxed);
-    Some(buffer)
+    Some((buffer, false))
 }
 
 /// Whether every title buffer's copy has two sides, however small
@@ -433,7 +434,7 @@ fn card_all() -> bool {
 }
 
 /// [`card_for`] in the card's own memory.
-fn card_room_for(size: u64) -> Option<ID3D12Resource> {
+fn card_room_for(size: u64) -> Option<(ID3D12Resource, bool)> {
     if !cards() {
         return None;
     }
@@ -483,7 +484,8 @@ fn card_room_for(size: u64) -> Option<ID3D12Resource> {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
         return None;
     }
-    let buffer = host.uav_buffer(size);
+    // Cut from a block (`VICTORY_CARD_POOL=1`), else an allocation of its own.
+    let buffer = crate::pool::card_buffer(host, size).or_else(|| host.uav_buffer(size).map(|b| (b, false)));
     if buffer.is_none() {
         CARD_BYTES[0].fetch_sub(size, Ordering::Relaxed);
     }
@@ -5687,7 +5689,12 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
         }
-        let (buffer, data) = host()?.shared_buffer(size)?;
+        // Cut from a block (`VICTORY_CARD_POOL=1`), else an allocation of
+        // its own; zeros either way.
+        let (buffer, data) = match crate::pool::shared_buffer(host()?, size) {
+            Some(placed) => placed,
+            None => host()?.shared_buffer(size)?,
+        };
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
         // Small `PAGE_GRAPHICS_COHERENT` / `PAGE_GRAPHICS_NOCACHE` buffers
         // (<= `VICTORY_XMEM_COHERENT_HOST_KB`, default 64 KiB) are CPU+GPU
@@ -5703,8 +5710,10 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
+        let mut card_again = false;
         let (buffer, card) = match if keep_coherent_on_host { None } else { card_for(size) } {
-            Some(on_card) => {
+            Some((on_card, again)) => {
+                card_again = again;
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                 tracing::info!(
                     start = format_args!("{:#x}", key.0),
@@ -5744,6 +5753,12 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         let shadow = Arc::new(shadow);
         if shadow.card.is_some() {
             carded(&shadow);
+            // A card side where a copy was before holds its bytes: the whole
+            // CPU's side (zeros but for what is copied in) goes to it with the
+            // next submission, so that it begins as a new allocation does.
+            if card_again {
+                shadow.card_changed(0, size as usize);
+            }
         }
         entry.shadow = Some(shadow);
     }

@@ -9872,6 +9872,16 @@ impl Meter {
                     per_frame(6) / 1e3
                 );
             }
+            if crate::pool::buffers_on() {
+                let [card_sides, cpu_sides, again, card_blocks, cpu_blocks] = crate::pool::buffer_counts();
+                tracing::info!(
+                    "title buffer copies cut from blocks since the start (VICTORY_CARD_POOL=1): {card_sides} card sides in \
+                     {card_blocks} blocks, {cpu_sides} CPU sides in {cpu_blocks} blocks, {again} of them where a copy was before \
+                     (cleared); new card memory waited for since the start: {} times, {:.1} ms",
+                    RESIDENT[0].load(Ordering::Relaxed),
+                    RESIDENT[1].load(Ordering::Relaxed) as f64 / 1000.0
+                );
+            }
             let [raw_srv, raw_uav] = crate::descriptor::host::raw_view_counts();
             tracing::info!(
                 "{fps:.1} fps, {ms:.1} ms/frame ({cpu:.1} preparing: copies {copy_ms:.1} ms \
