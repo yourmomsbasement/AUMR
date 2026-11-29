@@ -9856,13 +9856,18 @@ impl Meter {
             );
             if crate::shadow::cards() {
                 let per_frame = |i: usize| card[i] as f64 / frames;
+                let [made, made_bytes, mapped, mapped_bytes] = crate::shadow::copies_made();
                 tracing::info!(
-                    "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; per frame: \
+                    "host copies in the card's memory: {} copies {} MB, their bytes from before {} MB; made since the last \
+                     line: {made} ({:.1} MB of title buffers), {mapped} write-combined ones in card memory the CPU maps \
+                     ({:.1} MB); per frame: \
                      {:.1} MB sent up in {:.0} ranges, {:.0} pieces compared on the card, {:.0} of them fetched \
                      ({:.1} MB) with {:.1} more waits for the card ({:.1} ms)",
                     card[7],
                     card[8] >> 20,
                     card[9] >> 20,
+                    made_bytes as f64 / 1e6,
+                    mapped_bytes as f64 / 1e6,
                     per_frame(0) / 1e6,
                     per_frame(1),
                     per_frame(2),

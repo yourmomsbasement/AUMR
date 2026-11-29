@@ -371,6 +371,18 @@ fn carded(shadow: &Arc<Shadow>) {
 /// bytes; the waits for the card the fetches added and their microseconds.
 pub(crate) static CARD_STATS: [AtomicU64; 7] = [const { AtomicU64::new(0) }; 7];
 
+/// Title buffers' copies made since the last frame line: in the card's
+/// memory (count, bytes of the title buffers), and write-combined ones in card
+/// memory the CPU maps (`VICTORY_WC_BAR`, likewise). Each was a line of the
+/// log at info level: some 3,700 of them when the world loads, in one frame,
+/// on the submitting thread (now at debug level).
+static COPIES_MADE: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+/// [`COPIES_MADE`], taken.
+pub(crate) fn copies_made() -> [u64; 4] {
+    COPIES_MADE.each_ref().map(|c| c.swap(0, Ordering::Relaxed))
+}
+
 pub(crate) fn live_span_bytes() -> u64 {
     CARD_BYTES[0].load(Ordering::Relaxed)
         + WINDOW_CARD_BYTES.load(Ordering::Relaxed)
@@ -5677,7 +5689,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             crate::host::name(&buffer, || {
                 format!("title buffer {:#x}+{len:#x} mapped on the card", key.0)
             });
-            tracing::info!(
+            COPIES_MADE[2].fetch_add(1, Ordering::Relaxed);
+            COPIES_MADE[3].fetch_add(len, Ordering::Relaxed);
+            tracing::debug!(
                 start = format_args!("{:#x}", key.0),
                 len,
                 "a write-combined buffer's host copy is in card memory the CPU maps"
@@ -5715,7 +5729,9 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             Some((on_card, again)) => {
                 card_again = again;
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
-                tracing::info!(
+                COPIES_MADE[0].fetch_add(1, Ordering::Relaxed);
+                COPIES_MADE[1].fetch_add(len, Ordering::Relaxed);
+                tracing::debug!(
                     start = format_args!("{:#x}", key.0),
                     len,
                     "a buffer's host copy is in the card's memory"
