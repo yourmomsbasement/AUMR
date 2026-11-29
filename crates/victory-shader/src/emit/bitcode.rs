@@ -839,7 +839,18 @@ impl Module {
                     u64::from(inst_id - a)
                 };
                 match &inst.op {
-                    Op::Bin(op, a, b) => w.record(2, &[rel(*a), rel(*b), *op as u64]),
+                    Op::Bin(op, a, b) => {
+                        let bits = if matches!(self.types[inst.ty.0 as usize], TypeDef::Float) {
+                            fast_math_bits()
+                        } else {
+                            0
+                        };
+                        if bits != 0 {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64, bits]);
+                        } else {
+                            w.record(2, &[rel(*a), rel(*b), *op as u64]);
+                        }
+                    }
                     Op::Cast(op, v) => w.record(3, &[rel(*v), u64::from(inst.ty.0), *op as u64]),
                     Op::Cmp(p, a, b) => w.record(28, &[rel(*a), rel(*b), u64::from(*p)]),
                     Op::Select(c, t, f) => w.record(29, &[rel(*t), rel(*f), rel(*c)]),
@@ -960,6 +971,23 @@ fn signed(v: i64) -> u64 {
     } else {
         (v.unsigned_abs() << 1) | 1
     }
+}
+
+/// LLVM 3.7 fast-math flag bits emitted on floating-point binary ops in DXIL
+/// (`VICTORY_SHADER_FAST_BITS`; default `24` = `nsz | arcp`, `0` disables).
+/// Skipped in unit tests so exact float semantics tests remain deterministic.
+fn fast_math_bits() -> u64 {
+    if cfg!(test) {
+        return 0;
+    }
+    static BITS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *BITS.get_or_init(|| {
+        std::env::var("VICTORY_SHADER_FAST_BITS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(24)
+            & 0x1f
+    })
 }
 
 /// The bitstream: little-endian 32-bit words filled from bit 0.

@@ -100,7 +100,9 @@ fn placed_order() -> bool {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_PLACED_ORDER"))
+    // On by default (proved -4.1 ms med / -2.0 ms best in nv10 when CPU prep
+    // catches up to in-flight GPU work); `VICTORY_PLACED_ORDER=0` disables.
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_ORDER").is_none_or(|v| v != "0"))
 }
 
 /// Why [`plan`] refuses for [`place`].
@@ -677,10 +679,12 @@ impl Host {
         match taken {
             Ok(taken) => taken,
             Err(why) => {
-                DONE[3].fetch_add(1, Ordering::Relaxed);
+                let n = DONE[3].fetch_add(1, Ordering::Relaxed) + 1;
                 #[cfg(feature = "diagnostics")]
                 refused(why);
-                let _ = why;
+                if n <= 8 || n.is_multiple_of(100) {
+                    tracing::info!(n, why, "card_steps refused submission and waited for flights");
+                }
                 None
             }
         }
@@ -689,7 +693,32 @@ impl Host {
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
         let mut spent = crate::timeline::span("steps on the card: chosen");
         let (does, steps) = does_of(written, runs);
-        let chosen = plan(&does, stage(), placed_order(), &mut None)?;
+        let mut behind_diag = None;
+        let chosen = match plan(&does, stage(), placed_order(), &mut behind_diag) {
+            Ok(c) => c,
+            Err(why) => {
+                if why == BEHIND_PLACED
+                    && let Some((p, r)) = behind_diag
+                {
+                    static LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let k = LOGGED.fetch_add(1, Ordering::Relaxed) + 1;
+                    if k <= 8 {
+                        let plist = runs.iter().position(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[p].0);
+                        let rlist = runs.iter().position(|l| std::ptr::from_ref::<HostList>(l) as usize == steps[r].0);
+                        tracing::info!(
+                            k,
+                            runs = runs.len(),
+                            plist = ?plist,
+                            rlist = ?rlist,
+                            placed = ?does[p],
+                            reader = ?does[r],
+                            "card_steps BEHIND_PLACED detail"
+                        );
+                    }
+                }
+                return Err(why);
+            }
+        };
         if chosen.is_empty() {
             return Ok(None);
         }

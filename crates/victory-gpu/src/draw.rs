@@ -1647,9 +1647,14 @@ impl State {
         dword: u32,
         memory: Option<&crate::memory::Ready>,
     ) -> u32 {
-        use victory_shader::emit::{USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_VIEW_ADDRESS, USER_VIEW_BIAS};
+        use victory_shader::emit::{
+            USER_MEMORY_BASE, USER_ROOT_ADDRESS, USER_TLAS_BASE_256, USER_VIEW_ADDRESS, USER_VIEW_BIAS,
+        };
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
+        }
+        if kind == USER_TLAS_BASE_256 {
+            return (crate::dxr::mirror::current_tlas_title_addr() >> 8) as u32;
         }
         // All of every group, unless the dispatch says otherwise.
         if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
@@ -2028,6 +2033,22 @@ impl State {
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
+                    if srv && slot == victory_shader::emit::SLOT_TLAS {
+                        // Ours: the host hardware DXR 1.1 TLAS mirrored from RDNA2 structures.
+                        if let Some(tlas) = crate::dxr::mirror::current_tlas_va(list) {
+                            // SAFETY: an open list; the TLAS is kept alive on `list` or globally.
+                            unsafe {
+                                if compute {
+                                    l.SetComputeRootShaderResourceView(param, tlas);
+                                } else {
+                                    l.SetGraphicsRootShaderResourceView(param, tlas);
+                                }
+                            }
+                        } else {
+                            once!("a RayQuery shader ran on a host without DXR 1.1 TLAS support");
+                        }
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
@@ -3718,11 +3739,40 @@ impl State {
             once!("a dispatch with a graphics pipeline");
             return;
         }
+        let is_builder_dispatch = crate::pipeline::is_builder(self.pipeline as This);
+        let is_trace_dispatch = crate::dxr::mirror::on()
+            && p.stages.first().is_some_and(|stage| {
+                let srvs = &stage.translated().host.root_srvs;
+                srvs.contains(&victory_shader::emit::SLOT_MEMORY)
+                    || srvs.contains(&victory_shader::emit::SLOT_TLAS)
+            });
+        // Before a trace shader binds `SLOT_TLAS`: extract its exact TLAS
+        // address(es) from `USER_VIEW_ADDRESS` and mirror pending BLASes +
+        // the current frame's hardware TLAS once per builder epoch.
+        if is_trace_dispatch
+            && !is_builder_dispatch
+            && let Some(stage) = p.stages.first()
+        {
+            let t = stage.translated();
+            let mut tlas_addrs = Vec::new();
+            for u in &t.host.user_data {
+                if u.root == RootType::Other(victory_shader::emit::USER_VIEW_ADDRESS) {
+                    let addr = self.view_address(true, u.slot, u.dword);
+                    if addr != 0 && !tlas_addrs.contains(&addr) {
+                        tlas_addrs.push(addr);
+                    }
+                }
+            }
+            if crate::dxr::mirror::prepare_for_trace(list, &p.name, &tlas_addrs, [x, y, z]) {
+                self.host_pipeline = 0;
+                self.host_roots[1] = 0;
+            }
+        }
         if !self.bind(list, p, true) {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
-            if crate::pipeline::is_builder(self.pipeline as This) {
+            if is_builder_dispatch {
                 crate::pipeline::builder_rests("one of its dispatches could not be bound");
             }
             return;
@@ -3755,6 +3805,59 @@ impl State {
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
         DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        if is_trace_dispatch
+            && is_builder_dispatch
+            && let Some(stage) = p.stages.first()
+        {
+            let t = stage.translated();
+            let roots = self.roots_ref(true);
+            let mut written_views = Vec::new();
+            let mut read_views = Vec::new();
+            // Written UAVs use title root slots in `t.used` (same as `memory_ready`).
+            for u in &t.used {
+                if u.kind == ResourceType::Uav
+                    && u.root == RootType::Descriptor
+                    && let Some(&Root::View(addr)) = roots.get(usize::from(u.slot))
+                    && addr != 0
+                    && !written_views.contains(&addr)
+                {
+                    written_views.push(addr);
+                }
+            }
+            for root in roots {
+                match root {
+                    Root::View(addr) if *addr != 0 && !written_views.contains(addr) && !read_views.contains(addr) => {
+                        read_views.push(*addr);
+                    }
+                    Root::Constants(values) => {
+                        for (i, &c) in values.iter().enumerate() {
+                            if let Some(&hi) = values.get(i + 1)
+                                && (1..=0x1F).contains(&hi)
+                                && c >= 0x1_0000
+                            {
+                                let addr = u64::from(c) | (u64::from(hi) << 32);
+                                if addr & 0xFF == 0 && !written_views.contains(&addr) && !read_views.contains(&addr) {
+                                    read_views.push(addr);
+                                }
+                            }
+                            if (0x0100_0000..0x2000_0000).contains(&c) {
+                                let addr = u64::from(c) << 8;
+                                if !written_views.contains(&addr) && !read_views.contains(&addr) {
+                                    read_views.push(addr);
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            crate::dxr::mirror::on_builder_dispatch(
+                &p.name,
+                &written_views,
+                &read_views,
+                [x, y, z],
+            );
+        }
         if let Some(role) = p.stages.first().and_then(|s| s.shader.ambient)
             && crate::ambient::on()
             && self.ambient(list, p, role)
@@ -4278,6 +4381,7 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        let launch = crate::pipeline::host_pipeline(self.pipeline as This).and_then(|p| p.launch.as_ref());
         let ran = mesh_test() != 1
             && mesh_kept(self.pipeline)
             && self.prepare_for(list, false, true)
@@ -4295,12 +4399,19 @@ impl State {
                     if x > 65_535 {
                         once!(x, "a mesh dispatch of more groups than the host takes: cut");
                     }
-                    // SAFETY: an open list with everything set.
-                    unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                    let ok = if let Some(launch) = launch {
+                        crate::launch::record(list, launch.roots, crate::launch::Launch::Direct(x.min(65_535)))
+                    } else {
+                        // SAFETY: an open list with everything set.
+                        unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
+                        true
+                    };
                     self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
                     self.mesh_scissor(list, false);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
-                    true
+                    if ok {
+                        DRAWN.fetch_add(1, Ordering::Relaxed);
+                    }
+                    ok
                 }
                 Err(_) => false,
             };
@@ -5144,6 +5255,52 @@ impl State {
             why("mesh draws are switched off (VICTORY_MESH_TEST=skip)");
             return false;
         }
+        // Single-record indirect mesh draw on a pipeline with our amplification
+        // launch stage (`VICTORY_MESH_LAUNCH`): read & bound the record directly
+        // on the GPU with zero pre-draw clamp compute pass or UAV drain.
+        if kind == MESH
+            && max == 1
+            && count.is_none()
+            && let Some(launch) = &p.launch
+            && crate::launch::now()
+        {
+            let offset = args.offset(arguments);
+            if !offset.is_multiple_of(4) {
+                why("a mesh record not 4-byte aligned");
+                return false;
+            }
+            // Flush any held indirect merge run before recording directly.
+            {
+                let mut run = list.indirect_run();
+                list.record_held(&mut run);
+                if let Some((r, _)) = run.as_mut() {
+                    r.settled = false;
+                }
+            }
+            self.window = None;
+            args.refresh(list, arguments, len);
+            if !self.prepare_for(list, false, true) {
+                why("prepare failed");
+                return false;
+            }
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| {
+                self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x} launched"), false)
+            });
+            // SAFETY: a live buffer.
+            let record = unsafe { args.buffer.GetGPUVirtualAddress() } + offset;
+            list.keep(&args.buffer);
+            self.mesh_scissor(list, true);
+            let launched = crate::launch::record(list, launch.roots, crate::launch::Launch::Record(record));
+            self.drew(Some(p));
+            self.mesh_scissor(list, false);
+            if !launched {
+                why("no budget for the launch");
+                return false;
+            }
+            DRAWN.fetch_add(1, Ordering::Relaxed);
+            return true;
+        }
         // One record without a count: clamped in a batch (`batches`).
         let batch = if batches() > 0 && max == 1 && count.is_none() {
             args.refresh(list, arguments, len);
@@ -5247,7 +5404,8 @@ impl State {
             kind,
             pipeline: p.pso.as_raw() as usize,
             single: max == 1 && count.is_none(),
-            alone: crate::pipeline::is_builder(self.pipeline as This) || kind == MESH && mesh_test() == 2,
+            alone: crate::pipeline::is_builder(self.pipeline as This)
+                || (kind == MESH && (mesh_test() == 2 || p.launch.is_some())),
             clamped,
             epoch: list.epoch(),
             buffer: bounded.as_raw() as usize,
@@ -5290,12 +5448,54 @@ impl State {
             let ran = match kind {
                 DRAW | INDEXED => self.prepare(list, kind == INDEXED),
                 MESH => self.prepare_for(list, false, true),
-                DISPATCH => self.bind(list, p, true),
+                DISPATCH => {
+                    let is_builder_dispatch = crate::pipeline::is_builder(self.pipeline as This);
+                    let is_trace_dispatch = crate::dxr::mirror::on()
+                        && p.stages.first().is_some_and(|stage| {
+                            let srvs = &stage.translated().host.root_srvs;
+                            srvs.contains(&victory_shader::emit::SLOT_MEMORY)
+                                || srvs.contains(&victory_shader::emit::SLOT_TLAS)
+                        });
+                    if is_trace_dispatch
+                        && !is_builder_dispatch
+                        && let Some(stage) = p.stages.first()
+                    {
+                        let t = stage.translated();
+                        let mut tlas_addrs = Vec::new();
+                        for u in &t.host.user_data {
+                            if u.root == RootType::Other(victory_shader::emit::USER_VIEW_ADDRESS) {
+                                let addr = self.view_address(true, u.slot, u.dword);
+                                if addr != 0 && !tlas_addrs.contains(&addr) {
+                                    tlas_addrs.push(addr);
+                                }
+                            }
+                        }
+                        if crate::dxr::mirror::prepare_for_trace(list, &p.name, &tlas_addrs, [0, 0, 0]) {
+                            self.host_pipeline = 0;
+                            self.host_roots[1] = 0;
+                        }
+                    }
+                    self.bind(list, p, true)
+                }
                 _ => false,
             };
             if !ran {
                 why("prepare failed");
                 return false;
+            }
+            // Indirect mesh call that did not use the amplification launch
+            // stage (count buffer, max > 1, or alt-mode off): bind plain PSO.
+            if kind == MESH
+                && let Some(launch) = &p.launch
+            {
+                let Some(plain) = launch.plain() else {
+                    why("no host pipeline without the launch stage");
+                    return false;
+                };
+                // SAFETY: an open list and live pipeline of the same root signature.
+                unsafe { list.list.SetPipelineState(plain) };
+                self.host_pipeline = windows::core::Interface::as_raw(plain) as usize;
+                list.keep(plain);
             }
             #[cfg(feature = "diagnostics")]
             list.note_op(|| {

@@ -106,6 +106,9 @@ struct Last {
     asked: u64,
     /// The frame a partly mapped texture was last read in.
     partial: Option<u64>,
+    /// Consecutive unchanged partial-texture polls for exponential backoff
+    /// (`VICTORY_TEX_PARTIAL_BACKOFF`, on by default; `=0` uses fixed 30 frames).
+    partial_streak: u8,
     /// Until this frame a guarded texture is hashed at every check: its
     /// first checks, and after the hash found a change the guard had not
     /// seen ([`hot_textures`]). 0: not checked under the guard yet.
@@ -1546,7 +1549,13 @@ impl Staging {
             // unmapped pages is slow, and nothing tells us when pages
             // arrive): a mip that streams in shows up to 30 frames late.
             let frame = crate::frame::current();
-            if !exact && last.partial.is_some_and(|at| frame < at + 30) {
+            static BACKOFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let wait = if *BACKOFF.get_or_init(|| std::env::var_os("VICTORY_TEX_PARTIAL_BACKOFF").is_none_or(|v| v != "0")) {
+                30u64.saturating_mul(1u64 << last.partial_streak.min(6)).min(2048)
+            } else {
+                30
+            };
+            if !exact && last.partial.is_some_and(|at| frame < at + wait) {
                 return 0;
             }
             last.partial = Some(frame);
@@ -1570,10 +1579,14 @@ impl Staging {
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
             }
             if changed {
+                last.partial_streak = 0;
                 found_blind(last);
+            } else {
+                last.partial_streak = last.partial_streak.saturating_add(1).min(6);
             }
             return size;
         }
+        last.partial_streak = 0;
         // (A texture with pages in views the runtime keeps in its books
         // alone, `VICTORY_SOFT_VIEWS`, has no memory to read in place: its
         // bytes come from the pages, through the copy. `_mapped` is held: no
@@ -2016,8 +2029,7 @@ fn readable(at: usize, len: usize, all: bool) -> (usize, usize) {
             // Bit 0 of the answer: the page is in the working set.
             // SAFETY: plain data the query filled in.
             let valid = asked && unsafe { entry.VirtualAttributes.Flags } & 1 != 0;
-            let mut byte = [0u8];
-            if valid || crate::host::read_into(((page + i) * KERNEL_PAGE) as *const u8, &mut byte) {
+            if valid || crate::host::probe_readable(((page + i) * KERNEL_PAGE) as *const u8) {
                 there += 1;
             } else if all {
                 return (there, of);

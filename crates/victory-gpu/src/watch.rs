@@ -54,10 +54,63 @@ fn parts_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PAGE_PARTS").is_none_or(|v| v != "0"))
 }
 
+/// Lock-free 64 KiB page-granularity upper bound on the latest asking that
+/// wrote any page (`page & PAGE_MAX_MASK`). Updated monotonically in
+/// [`Journal::note`], the sole mutator of `Journal::written`.
+const PAGE_MAX_SLOTS: usize = 8192;
+const PAGE_MAX_MASK: usize = PAGE_MAX_SLOTS - 1;
+static PAGE_MAX_WRITE: [std::sync::atomic::AtomicU64; PAGE_MAX_SLOTS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; PAGE_MAX_SLOTS];
+
+/// Lock-free mirror of `Journal::kept` so callers avoid building/sorting
+/// `ask_ahead` ranges while `ask_once` already stands.
+static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the serial single-lock batch pre-filter is on
+/// (`VICTORY_FAST_REFRESH=1`; default off — live A/B showed the parallel
+/// worker-pool path is 1.6 ms/frame faster on 16+ thread CPUs).
+pub(crate) fn fast_refresh() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FAST_REFRESH").is_some_and(|v| v == "1"))
+}
+
+/// Whether `ask_once` currently holds the submission's write-watch asking.
+pub(crate) fn is_kept() -> bool {
+    KEPT.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Sorts and coalesces `[first, last)` page intervals so [`ahead_contains`]
+/// can binary search in O(log N).
+fn normalize_ahead(ahead: &mut Vec<(usize, usize)>) {
+    if ahead.len() <= 1 {
+        return;
+    }
+    ahead.sort_unstable();
+    let mut write = 0;
+    for i in 1..ahead.len() {
+        let (a, b) = ahead[i];
+        if a <= ahead[write].1 {
+            ahead[write].1 = ahead[write].1.max(b);
+        } else {
+            write += 1;
+            ahead[write] = (a, b);
+        }
+    }
+    ahead.truncate(write + 1);
+}
+
+/// Whether sorted, coalesced `ahead` intervals cover `[first, last)`.
+#[inline]
+fn ahead_contains(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
+    let i = ahead.partition_point(|&(a, _)| a <= first);
+    i > 0 && ahead[i - 1].1 >= last
+}
+
 impl Journal {
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
+        PAGE_MAX_WRITE[page & PAGE_MAX_MASK].fetch_max(now, std::sync::atomic::Ordering::Release);
         let before = self.written.insert(page, now).unwrap_or(0);
         if parts == WHOLE || !parts_on() {
             self.parts.remove(&page);
@@ -326,6 +379,11 @@ const AHEAD_MAX: usize = (1 << 30) / PAGE;
 /// 456 ms, in run 14). Ranges that are not write-watched, or lie alone, are
 /// left to `writes`.
 pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
+    // The submission's one asking stands (`ask_once`): skip allocating,
+    // checking `published`, and sorting thousands of ranges only to discard them.
+    if is_kept() {
+        return;
+    }
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         // Not view memory known by its bits: the kernel would refuse the
@@ -360,6 +418,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         i = k;
     }
     note_hot(&written);
+    normalize_ahead(&mut asked);
     let mut j = journal_mut();
     j.ahead_asked = next_asking();
     j.ahead = asked;
@@ -507,6 +566,9 @@ fn ask_early(every: std::time::Duration) {
 
 /// The submission's refreshes are done: `writes` asks the kernel again.
 pub(crate) fn ask_ahead_done() {
+    if is_kept() {
+        return;
+    }
     let mut j = journal_mut();
     if !j.kept {
         j.ahead.clear();
@@ -576,6 +638,7 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         }
     }
     note_hot(&written);
+    normalize_ahead(&mut ahead);
     let mut j = journal_mut();
     // A number of its own, and the one this asking stands under: between
     // the two parts another thread may have asked about a range of the
@@ -586,8 +649,10 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     for (page, parts) in written {
         j.note(page, parts, now);
     }
-    j.kept = !ahead.is_empty();
+    let kept = !ahead.is_empty();
+    j.kept = kept;
     j.ahead = ahead;
+    KEPT.store(kept, std::sync::atomic::Ordering::Release);
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -597,6 +662,7 @@ pub(crate) fn ask_once_end() {
     if j.kept {
         j.kept = false;
         j.ahead.clear();
+        KEPT.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
@@ -660,9 +726,7 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    j.ahead
-        .iter()
-        .any(|&(a, b)| a <= first && last <= b)
+    ahead_contains(&j.ahead, first, last)
         .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
 }
 
@@ -681,7 +745,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
     // Asked ahead with the submission's other ranges: the journal has it.
-    let ahead = |j: &Journal| j.ahead.iter().any(|&(a, b)| a <= first && last <= b).then(|| (j.ahead_asked, of(j)));
+    let ahead = |j: &Journal| ahead_contains(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
         return Some(known);
     }
@@ -750,29 +814,67 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     Some(answer)
 }
 
-/// Whether nothing of `[start, end)` was written that a copy with the notes
-/// `copied` (the asking after which each page from page `base` on was taken)
-/// and `ranged` (the asking after which a range that holds this one was
-/// taken whole, or 0) does not hold, as [`writes`] would answer with nothing
-/// asked: the submission's asking covers the range, or its blocks are known
-/// by their bits. `false` if something would have to be asked.
-pub(crate) fn nothing_new(start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
-    let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    // The bits first, then the journal, as in `writes`.
-    let known = published(start, end);
-    #[cfg(feature = "diagnostics")]
-    if known {
-        crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+/// Shared read guard on the write-watch journal so a whole flush checks
+/// thousands of copies under one lock acquisition instead of per-item locking.
+pub(crate) struct JournalRead<'a>(std::sync::RwLockReadGuard<'a, Journal>);
+
+pub(crate) fn journal_read() -> JournalRead<'static> {
+    JournalRead(journal())
+}
+
+impl JournalRead<'_> {
+    /// Lock-free fast check when every page of a copy is known copied at or
+    /// after `clean` (`clean != 0`). Returns:
+    /// - `Some(false)` if neither published nor covered by `j.ahead` (must ask);
+    /// - `Some(true)` if covered and no 64 KiB page bucket in `[start, end)`
+    ///   has any write newer than `clean` (zero `copied`/`ranged` locks, zero
+    ///   `BTreeMap` traversal);
+    /// - `None` if a bucket had a newer write or the range exceeds 32 pages
+    ///   (caller falls back to [`Self::nothing_new_slow`]).
+    #[inline]
+    pub(crate) fn nothing_new_fast(&self, start: usize, end: usize, clean: u64) -> Option<bool> {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        let known = published(start, end);
+        #[cfg(feature = "diagnostics")]
+        if known {
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+        }
+        if !known && !ahead_contains(&self.0.ahead, first, last) {
+            return Some(false);
+        }
+        if clean != 0 && last.saturating_sub(first) <= 64 {
+            let unchanged = (first..last).all(|p| {
+                PAGE_MAX_WRITE[p & PAGE_MAX_MASK].load(std::sync::atomic::Ordering::Acquire) <= clean
+            });
+            if unchanged {
+                return Some(true);
+            }
+        }
+        None
     }
-    let j = journal();
-    if !known && !j.ahead.iter().any(|&(a, b)| a <= first && last <= b) {
-        return false;
+
+    /// Exact [`nothing_new`] check reusing this held journal read lock.
+    pub(crate) fn nothing_new_slow(&self, start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        // The bits first, then the journal, as in `writes`.
+        let known = published(start, end);
+        #[cfg(feature = "diagnostics")]
+        if known {
+            crate::faultbook::note(crate::faultbook::What::Known, first, last, 1);
+        }
+        if !known && !ahead_contains(&self.0.ahead, first, last) {
+            return false;
+        }
+        let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+            return false;
+        };
+        (ranged != 0 || taken.iter().all(|&at| at != 0))
+            && self
+                .0
+                .written
+                .range(first..last)
+                .all(|(&page, &write)| write <= taken[page - first].max(ranged))
     }
-    let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
-        return false;
-    };
-    (ranged != 0 || taken.iter().all(|&at| at != 0))
-        && j.written.range(first..last).all(|(&page, &write)| write <= taken[page - first].max(ranged))
 }
 
 impl Tracked {
@@ -2853,6 +2955,10 @@ pub fn title_memory_unmapping(at: usize, len: usize) {
 /// of the next memory at the address.
 pub fn title_memory_freed(at: usize, len: usize) {
     crate::shadow::write_combined_freed(at, len);
+    if crate::inplace::has_any() {
+        let span = if len != 0 { len } else { allocation_end(at, at).saturating_sub(at) };
+        crate::inplace::title_memory_freeing(at, span);
+    }
     let mut g = guards();
     let first = at / BLOCK;
     let noted = [g.protected.range(first..).next(), g.absent.range(first..).next(), g.foreign.range(first..).next().copied()];
@@ -5280,5 +5386,19 @@ mod many_askers_tests {
         BITS.clear_all(0, usize::MAX);
         assert!(!BITS.any(0, 1 << 31));
         assert!(!BITS.swap_on(70) && BITS.swap_on(70) && BITS.all(70, 71));
+    }
+
+    #[test]
+    fn ahead_binary_search_and_page_max_write_fast_path() {
+        let mut ranges = vec![(20, 30), (5, 10), (10, 15), (12, 18), (100, 105)];
+        super::normalize_ahead(&mut ranges);
+        assert_eq!(ranges, vec![(5, 18), (20, 30), (100, 105)]);
+        assert!(super::ahead_contains(&ranges, 5, 18));
+        assert!(super::ahead_contains(&ranges, 7, 12));
+        assert!(!super::ahead_contains(&ranges, 4, 10));
+        assert!(!super::ahead_contains(&ranges, 15, 22));
+        assert!(super::ahead_contains(&ranges, 100, 105));
+        assert!(!super::ahead_contains(&ranges, 100, 106));
+        assert!(!super::ahead_contains(&[], 5, 6));
     }
 }

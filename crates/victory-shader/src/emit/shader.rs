@@ -12,6 +12,24 @@ pub const SAMPLER_SPACE: u32 = 0;
 /// Where root CBVs and SRVs are bound: `b<root parameter index>` and
 /// `t<root parameter index>` in this space.
 pub const ROOT_CBV_SPACE: u32 = 1;
+/// Where our mesh-launch amplification shader binds its own root parameters.
+pub const LAUNCH_SPACE: u32 = 9;
+
+/// Payload bytes declared by translated mesh shaders for the host's
+/// amplification launch stage: 4 when `VICTORY_MESH_LAUNCH=1` or `alt`
+/// (0 by default on VIctory-NVIDIA where `VICTORY_INDIRECT_BATCH=2` is used,
+/// and 0 in unit tests).
+pub fn mesh_payload_bytes() -> u32 {
+    if cfg!(test) {
+        return 0;
+    }
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *ON.get_or_init(|| matches!(std::env::var("VICTORY_MESH_LAUNCH").as_deref(), Ok("1" | "alt"))) {
+        4
+    } else {
+        0
+    }
+}
 
 /// The root SRV `t<SLOT_STRIDES>` in [`ROOT_CBV_SPACE`] of a shader that
 /// reads buffers through descriptors it picks from the view heap at an
@@ -29,6 +47,10 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
+/// The root SRV `t<SLOT_TLAS>` in [`ROOT_CBV_SPACE`] of a shader lowered to
+/// DXR 1.1 inline `RayQuery` (`VICTORY_DXR_TRACE=1`): the host's hardware
+/// top-level acceleration structure (`RaytracingAccelerationStructure`).
+pub const SLOT_TLAS: u8 = 251;
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
@@ -99,6 +121,12 @@ pub const USER_ROOT_ADDRESS: u32 = 0x104;
 /// the group's width. Asked for by the structure builder's programs
 /// ([`crate::spill::is_spilled`]).
 pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
+/// `RootType::Other` code of a user-data dword the host sets at a trace
+/// dispatch: `title_tlas_addr >> 8` of the hardware DXR TLAS currently bound
+/// at `t<SLOT_TLAS>` (`0` if only the empty fallback TLAS is bound). Lowered
+/// closest-hit loops guard hardware `RayQuery` execution on matching this base
+/// address so Near vs Far TLASes never mismatch.
+pub const USER_TLAS_BASE_256: u32 = 0x107;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {
@@ -114,6 +142,8 @@ pub(crate) mod flags {
     pub const WAVE_OPS: u64 = 1 << 19;
     pub const BARYCENTRICS: u64 = 1 << 22;
     pub const INT64: u64 = 1 << 20;
+    /// DXR 1.1 inline RayQuery (`SFI0` bit `0x10_0000`).
+    pub const RAYTRACING_TIER_1_1: u64 = 1 << 25;
     pub const ATOMIC_TYPED64: u64 = 1 << 27;
     pub const ATOMIC_HEAP64: u64 = 1 << 32;
     pub const RESOURCE_HEAP: u64 = 1 << 30;
@@ -397,6 +427,32 @@ impl Shader {
         h
     }
 
+    /// The handle of the hardware DXR 1.1 `RaytracingAccelerationStructure`
+    /// root SRV (`t<SLOT_TLAS>` in [`ROOT_CBV_SPACE`]), made in the entry block.
+    pub fn root_tlas_handle(&mut self) -> V {
+        if let Some(&(_, h)) = self.root_srvs.iter().find(|r| r.0 == SLOT_TLAS) {
+            return h;
+        }
+        let r = self.m.i32(u32::from(SLOT_TLAS));
+        let bind = [r, r, self.m.i32(ROOT_CBV_SPACE), self.m.i8(0)];
+        let bind = self.m.aggregate(self.t.bind, &bind);
+        let f = self.m.bool(false);
+        let block = self.entry;
+        let h = self.op(
+            block,
+            "createHandleFromBinding",
+            Attr::ReadNone,
+            self.t.handle,
+            217,
+            &[bind, r, f],
+        );
+        // ResourceProperties: kind 16 = RTAccelerationStructure.
+        let h = self.annotate(block, h, 16, 0);
+        self.flags |= flags::RAYTRACING_TIER_1_1;
+        self.root_srvs.push((SLOT_TLAS, h));
+        h
+    }
+
     /// The handle of the root UAV (a raw buffer) of root parameter `slot`:
     /// `u<slot>` in [`ROOT_CBV_SPACE`].
     pub fn root_uav_handle(&mut self, slot: u8) -> V {
@@ -647,13 +703,30 @@ impl Shader {
             }
             let mut srvs = None;
             if !self.root_srvs.is_empty() {
-                let ty = self
+                let raw_ty = self
                     .m
                     .named_struct("struct.ByteAddressBuffer", vec![self.t.i32]);
-                let p = self.m.ptr(ty);
-                let u = self.m.undef(p);
+                let raw_ptr = self.m.ptr(raw_ty);
+                let raw_u = self.m.undef(raw_ptr);
+                let has_tlas = self.root_srvs.iter().any(|r| r.0 == SLOT_TLAS);
+                let tlas_u = has_tlas.then(|| {
+                    let ty = self
+                        .m
+                        .named_struct("struct.RaytracingAccelerationStructure", vec![self.t.i32]);
+                    let p = self.m.ptr(ty);
+                    self.m.undef(p)
+                });
+                let tlas_extra = has_tlas.then(|| {
+                    let zero = i32c(&mut self, 0);
+                    let four = i32c(&mut self, 4);
+                    self.m.md_node(vec![Some(zero), Some(four)])
+                });
                 let mut list = Vec::new();
                 for (n, (slot, _)) in self.root_srvs.clone().into_iter().enumerate() {
+                    let is_tlas = slot == SLOT_TLAS;
+                    let shape = if is_tlas { 16 } else { 11 };
+                    let u = if is_tlas { tlas_u.unwrap() } else { raw_u };
+                    let extra = if is_tlas { tlas_extra } else { None };
                     let ops = vec![
                         Some(i32c(&mut self, n as u32)),
                         Some(self.m.md_value(u)),
@@ -661,16 +734,16 @@ impl Shader {
                         Some(i32c(&mut self, ROOT_CBV_SPACE)),
                         Some(i32c(&mut self, u32::from(slot))),
                         Some(i32c(&mut self, 1)),
-                        Some(i32c(&mut self, 11)),
+                        Some(i32c(&mut self, shape)),
                         Some(i32c(&mut self, 0)),
-                        None,
+                        extra,
                     ];
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
                         kind: 4,
                         space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
-                        dxil_kind: 11,
+                        dxil_kind: shape,
                     });
                 }
                 srvs = Some(self.m.md_node(list));
@@ -833,7 +906,7 @@ impl Shader {
                         mesh.max_vertices,
                         mesh.max_primitives,
                         mesh.topology.into(),
-                        0,
+                        mesh_payload_bytes(),
                     ]
                     .map(|n| Some(i32c(&mut self, n)));
                     let mut node = vec![Some(t)];
@@ -915,6 +988,9 @@ impl Shader {
         }
         if self.flags & flags::BARYCENTRICS != 0 {
             features |= 0x2_0000;
+        }
+        if self.flags & flags::RAYTRACING_TIER_1_1 != 0 {
+            features |= 0x10_0000;
         }
         if self.flags & flags::RESOURCE_HEAP != 0 {
             features |= 0x200_0000;

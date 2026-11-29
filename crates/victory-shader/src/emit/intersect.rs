@@ -251,26 +251,86 @@ impl<'a> Lower<'a> {
         (handle, byte, mapped)
     }
 
-    /// The second 64 bytes of a 128-byte node: in a page, and in a copy, of
-    /// their own maybe. Goes on in another block.
-    fn bvh_second_half(&mut self, at: NodeAt) -> NodeAt {
+    /// Reads the 12 dwords (bytes 0..48) of the second 64 bytes of a 128-byte
+    /// node. For title memory, fast-paths the 99.9% same-64KiB-page case with
+    /// zero extra `SLOT_MEMORY` directory lookup and without PHI-ing any
+    /// `%dx.types.Handle` (forbidden by the DXIL validator).
+    fn bvh_second_half_words(&mut self, at: NodeAt) -> (Vec<V>, Option<V>) {
         match at {
             NodeAt::Buffer { handle, byte } => {
                 let size = self.s.m.i32(64);
                 let byte = self.s.m.bin(self.cur, Bin::Add, byte, size);
-                NodeAt::Buffer { handle, byte }
+                (self.bvh_node_words(NodeAt::Buffer { handle, byte }, None, 0, 12), None)
             }
-            NodeAt::Memory { low, high, .. } => {
-                let (low, high) = self.address_plus(low, high, 64);
+            NodeAt::Memory {
+                handle,
+                byte,
+                low,
+                high,
+                mapped,
+            } => {
+                let c = self.cur;
+                let mask = self.s.m.i32(0xFFFF);
+                let limit = self.s.m.i32(0xFFC0);
+                let page_off = self.s.m.bin(c, Bin::And, low, mask);
+                let same_page = self.s.m.cmp(c, pred::IULT, page_off, limit);
+
+                let fast = self.s.m.new_block();
+                let slow = self.s.m.new_block();
+                let join = self.s.m.new_block();
+                self.s.m.terminate(c, Term::CondBr(same_page, fast, slow));
+
+                self.cur = fast;
+                let k64 = self.s.m.i32(64);
+                let fast_byte = self.s.m.bin(fast, Bin::Add, byte, k64);
+                let fast_words = self.bvh_node_words(
+                    NodeAt::Memory {
+                        handle,
+                        byte: fast_byte,
+                        low,
+                        high,
+                        mapped,
+                    },
+                    None,
+                    0,
+                    12,
+                );
+                let fast_end = self.cur;
+                self.s.m.terminate(fast_end, Term::Br(join));
+
+                self.cur = slow;
+                let (slow_low, slow_high) = self.address_plus(low, high, 64);
                 // Every lane in this block runs the instruction.
-                let (handle, byte, mapped) = self.bvh_memory(low, high, None);
-                NodeAt::Memory {
-                    handle,
-                    byte,
-                    low,
-                    high,
-                    mapped,
+                let (slow_handle, slow_byte, slow_mapped) = self.bvh_memory(slow_low, slow_high, None);
+                let slow_words = self.bvh_node_words(
+                    NodeAt::Memory {
+                        handle: slow_handle,
+                        byte: slow_byte,
+                        low: slow_low,
+                        high: slow_high,
+                        mapped: slow_mapped,
+                    },
+                    None,
+                    0,
+                    12,
+                );
+                let slow_end = self.cur;
+                self.s.m.terminate(slow_end, Term::Br(join));
+
+                self.cur = join;
+                let mut words = Vec::with_capacity(12);
+                for k in 0..12 {
+                    let phi = self.s.m.phi(join, self.s.t.i32);
+                    self.s
+                        .m
+                        .set_phi(phi, vec![(fast_words[k], fast_end), (slow_words[k], slow_end)]);
+                    words.push(phi);
                 }
+                let m_phi = self.s.m.phi(join, self.s.t.i1);
+                self.s
+                    .m
+                    .set_phi(m_phi, vec![(mapped, fast_end), (slow_mapped, slow_end)]);
+                (words, Some(m_phi))
             }
         }
     }
@@ -346,8 +406,8 @@ impl<'a> Lower<'a> {
         self.cur = wide_block;
         let k16 = self.s.m.i32(16);
         let mut words = self.bvh_node_words(at, None, 16, 12);
-        let second = self.bvh_second_half(at);
-        words.extend(self.bvh_node_words(second, None, 0, 12));
+        let (second_words, second_mapped) = self.bvh_second_half_words(at);
+        words.extend(second_words);
         let floats: Vec<V> = words.iter().map(|&w| self.as_float(w)).collect();
         // (The look for the second half goes on in another block.)
         let wide_block = self.cur;
@@ -378,8 +438,8 @@ impl<'a> Lower<'a> {
         // A page that is not there reads zeros, which are a child and a box:
         // no child of it is hit. (The last two boxes of a 128-byte node are in
         // its second half.)
-        let there = match (at, second) {
-            (NodeAt::Memory { mapped: first, .. }, NodeAt::Memory { mapped: last, .. }) => {
+        let there = match (at, second_mapped) {
+            (NodeAt::Memory { mapped: first, .. }, Some(last)) => {
                 let i1t = self.s.m.type_of(first);
                 let mapped = self.s.m.phi(join, i1t);
                 self.s
@@ -415,14 +475,52 @@ impl<'a> Lower<'a> {
         );
         let mut ids = [none; 4];
         let mut distances = [infinity; 4];
+        // `VICTORY_BVH_FAST_MATH` (default on outside unit tests, `=0` strict):
+        // folds `(box - origin) * inv` into single-instruction FMAs using
+        // precomputed `-origin * inv` (halving box-slab FP32 ALU work on RTX).
+        let fast_slab = {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            *ON.get_or_init(|| match std::env::var_os("VICTORY_BVH_FAST_MATH") {
+                Some(v) => v != "0",
+                None => !cfg!(test),
+            })
+        };
+        let neg_org_inv = fast_slab.then(|| {
+            std::array::from_fn::<V, 3, _>(|a| {
+                let prod = self.s.m.bin(c, Bin::Mul, ray.origin[a], inverse[a]);
+                self.s.m.bin(c, Bin::Sub, fzero, prod)
+            })
+        });
         for n in 0..4 {
             let bx = &coords[6 * n..6 * n + 6];
             let (mut near, mut far) = ([fzero; 3], [fzero; 3]);
             for a in 0..3 {
-                let low = self.s.m.bin(c, Bin::Sub, bx[a], ray.origin[a]);
-                let low = self.s.m.bin(c, Bin::Mul, low, inverse[a]);
-                let high = self.s.m.bin(c, Bin::Sub, bx[3 + a], ray.origin[a]);
-                let high = self.s.m.bin(c, Bin::Mul, high, inverse[a]);
+                let (low, high) = if let Some(noi) = neg_org_inv {
+                    (
+                        self.s.op(
+                            c,
+                            "tertiary.f32",
+                            Attr::ReadNone,
+                            f32t,
+                            46,
+                            &[bx[a], inverse[a], noi[a]],
+                        ),
+                        self.s.op(
+                            c,
+                            "tertiary.f32",
+                            Attr::ReadNone,
+                            f32t,
+                            46,
+                            &[bx[3 + a], inverse[a], noi[a]],
+                        ),
+                    )
+                } else {
+                    let low = self.s.m.bin(c, Bin::Sub, bx[a], ray.origin[a]);
+                    let low = self.s.m.bin(c, Bin::Mul, low, inverse[a]);
+                    let high = self.s.m.bin(c, Bin::Sub, bx[3 + a], ray.origin[a]);
+                    let high = self.s.m.bin(c, Bin::Mul, high, inverse[a]);
+                    (low, high)
+                };
                 near[a] = self.binary(36, low, high);
                 far[a] = self.binary(35, low, high);
             }

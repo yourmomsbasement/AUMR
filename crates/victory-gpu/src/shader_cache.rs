@@ -77,6 +77,9 @@ fn build() -> [u8; 32] {
             "VICTORY_BVH_FENCES",
             "VICTORY_BVH_BOUNDS",
             "VICTORY_THREAD_TICKET",
+            "VICTORY_SHADER_FAST_BITS",
+            "VICTORY_MESH_LAUNCH",
+            "VICTORY_BVH_FAST_MATH",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');
@@ -94,6 +97,18 @@ fn build() -> [u8; 32] {
             );
             bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
             bytes.push(0);
+        }
+        if victory_shader::emit::rayquery::dxr_trace_enabled() {
+            tracing::info!(
+                "VICTORY_DXR_TRACE=1: canonical RDNA2 BVH trace loops lower to hardware DXR 1.1 RayQuery"
+            );
+            bytes.extend_from_slice(b"VICTORY_DXR_TRACE=1");
+            bytes.push(0);
+            if let Some(v) = std::env::var_os("VICTORY_DXR_TRACE_CLOSEST") {
+                bytes.extend_from_slice(b"VICTORY_DXR_TRACE_CLOSEST=");
+                bytes.extend_from_slice(v.as_encoded_bytes());
+                bytes.push(0);
+            }
         }
         // And which clean-up passes ran over the translated code.
         bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());

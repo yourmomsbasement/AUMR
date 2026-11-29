@@ -563,8 +563,21 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     }
     0
 }
-extern "system" fn barrier_groups(this: This, count: u32, _groups: *const u8) {
-    front(this).put(BARRIER_GROUPS, &[u64::from(count)]);
+extern "system" fn barrier_groups(this: This, count: u32, groups: *const u8) {
+    if count == 0 {
+        return;
+    }
+    match super::decode_barrier_groups(count, groups) {
+        super::EncodedGroups::Skip => super::note_enhanced_skipped(),
+        super::EncodedGroups::Global => front(this).put(BARRIER_GROUPS, &[1]),
+        super::EncodedGroups::Scoped(ops) => {
+            front(this).put_with(
+                BARRIER_GROUPS,
+                &[2, ops.len() as u64],
+                &[bytes_of(ops.as_ptr(), ops.len())],
+            );
+        }
+    }
 }
 extern "system" fn viewports(this: This, count: u32, items: *const D3D12_VIEWPORT) {
     let count = if items.is_null() { 0 } else { count };
@@ -744,7 +757,21 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             BARRIER => {
                 super::barrier(list, n as u32, at_or(w, 1));
             }
-            BARRIER_GROUPS => super::barrier_groups(list, n as u32, std::ptr::null()),
+            BARRIER_GROUPS => match w.first().copied().unwrap_or(0) {
+                1 => super::apply_encoded_groups(list, true, &[]),
+                2 => {
+                    let count = w.get(1).copied().unwrap_or(0) as usize;
+                    let ptr: *const (u64, u64) = at(w, 2, count);
+                    // SAFETY: `put_with` wrote `count` aligned `(u64, u64)` pairs right after the 2 header words.
+                    let ops = if count == 0 || ptr.is_null() {
+                        &[]
+                    } else {
+                        unsafe { std::slice::from_raw_parts(ptr, count) }
+                    };
+                    super::apply_encoded_groups(list, false, ops);
+                }
+                _ => {}
+            },
             VIEWPORTS => state::viewports(list, n as u32, at(w, 1, n)),
             SCISSORS => state::scissors(list, n as u32, at(w, 1, n)),
             BLEND_FACTOR => state::blend_factor(list, at(w, 1, n)),

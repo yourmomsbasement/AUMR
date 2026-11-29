@@ -216,6 +216,98 @@ impl Bools {
         r
     }
 
+    /// Whether no assignment satisfies both `a` and `b` (`a & b == FALSE`).
+    pub fn disjoint(&self, a: Bool, b: Bool) -> bool {
+        fn go(this: &Bools, a: Bool, b: Bool, memo: &mut HashMap<(Bool, Bool), bool>) -> bool {
+            if a == Bool::FALSE || b == Bool::FALSE {
+                return true;
+            }
+            if a == Bool::TRUE && b == Bool::TRUE {
+                return false;
+            }
+            let key = if a <= b { (a, b) } else { (b, a) };
+            if let Some(&res) = memo.get(&key) {
+                return res;
+            }
+            let (va, _, _) = this.nodes[a.0 as usize];
+            let (vb, _, _) = this.nodes[b.0 as usize];
+            let v = va.min(vb);
+            let (alo, ahi) = this.split(a, v);
+            let (blo, bhi) = this.split(b, v);
+            let res = go(this, alo, blo, memo) && go(this, ahi, bhi, memo);
+            memo.insert(key, res);
+            res
+        }
+        go(self, a, b, &mut HashMap::new())
+    }
+
+    /// Whether every assignment satisfying `a` also satisfies `b` (`a & !b == FALSE`).
+    pub fn entails(&self, a: Bool, b: Bool) -> bool {
+        fn go(this: &Bools, a: Bool, b: Bool, memo: &mut HashMap<(Bool, Bool), bool>) -> bool {
+            if a == Bool::FALSE || b == Bool::TRUE || a == b {
+                return true;
+            }
+            if a == Bool::TRUE && b == Bool::FALSE {
+                return false;
+            }
+            if let Some(&res) = memo.get(&(a, b)) {
+                return res;
+            }
+            let (va, _, _) = this.nodes[a.0 as usize];
+            let (vb, _, _) = this.nodes[b.0 as usize];
+            let v = va.min(vb);
+            let (alo, ahi) = this.split(a, v);
+            let (blo, bhi) = this.split(b, v);
+            let res = go(this, alo, blo, memo) && go(this, ahi, bhi, memo);
+            memo.insert((a, b), res);
+            res
+        }
+        go(self, a, b, &mut HashMap::new())
+    }
+
+    /// Whether `a & b & !excl[0] & !excl[1] & ... == FALSE` (no lane satisfies
+    /// both `a` and `b` outside every excluded condition in `excl`).
+    pub fn disjoint_minus(&self, a: Bool, b: Bool, excl: &[Bool]) -> bool {
+        fn go(this: &Bools, a: Bool, b: Bool, excl: &[Bool]) -> bool {
+            if a == Bool::FALSE || b == Bool::FALSE {
+                return true;
+            }
+            for &e in excl {
+                if e == Bool::TRUE || e == a || e == b {
+                    return true;
+                }
+            }
+            let mut v = this.nodes[a.0 as usize].0.min(this.nodes[b.0 as usize].0);
+            let mut has_excl = false;
+            for &e in excl {
+                if e != Bool::FALSE {
+                    v = v.min(this.nodes[e.0 as usize].0);
+                    has_excl = true;
+                }
+            }
+            if !has_excl && a == Bool::TRUE && b == Bool::TRUE {
+                return false;
+            }
+            let (alo, ahi) = this.split(a, v);
+            let (blo, bhi) = this.split(b, v);
+            let mut elo = Vec::with_capacity(excl.len());
+            let mut ehi = Vec::with_capacity(excl.len());
+            for &e in excl {
+                if e != Bool::FALSE {
+                    let (l, h) = this.split(e, v);
+                    if l != Bool::FALSE {
+                        elo.push(l);
+                    }
+                    if h != Bool::FALSE {
+                        ehi.push(h);
+                    }
+                }
+            }
+            go(this, alo, blo, &elo) && go(this, ahi, bhi, &ehi)
+        }
+        go(self, a, b, excl)
+    }
+
     fn and(&mut self, a: Bool, b: Bool) -> Bool {
         self.ite(a, b, Bool::FALSE)
     }

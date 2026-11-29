@@ -184,9 +184,37 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
-    // Write-combined: memory the title's CPU writes and does not read.
-    if !at.is_null() && asked & 0x400 != 0 {
-        victory_gpu::title_memory_write_combined(at as usize, size);
+    // Forward Xbox GDK `xmem.h` memory properties (write-combined, GPU-read-only,
+    // committed CPU-no-access, GPU-optimal VRAM bandwidth, coherent, GPU-nocache)
+    // so `victory-gpu` can skip impossible GPU readbacks / write-watching and
+    // place small coherent buffers on the host.
+    if !at.is_null() {
+        let mut props = 0u8;
+        if asked & 0x400 != 0 {
+            props |= victory_gpu::memory_props::WRITE_COMBINED;
+        }
+        if asked & 0x2000 != 0 {
+            props |= victory_gpu::memory_props::GPU_RW;
+        } else if asked & 0x800 != 0 {
+            props |= victory_gpu::memory_props::GPU_READONLY;
+        }
+        if !placeholder && (kind & MEM_COMMIT != 0) && (asked & 0xff) == PAGE_NOACCESS {
+            props |= victory_gpu::memory_props::CPU_NOACCESS;
+        }
+        // `xmem.h`: XMEM_GPU_OPTIMAL_BANDWIDTH_REQUIRED (0x280) / PREFERRED (0x380).
+        let bw = flags & 0x380;
+        if bw == 0x280 || bw == 0x380 {
+            props |= victory_gpu::memory_props::GPU_OPTIMAL;
+        }
+        if asked & 0x20000 != 0 {
+            props |= victory_gpu::memory_props::GPU_COHERENT;
+        }
+        if asked & 0x40000 != 0 {
+            props |= victory_gpu::memory_props::GPU_NOCACHE;
+        }
+        if props != 0 {
+            victory_gpu::title_memory_properties(at as usize, size, props);
+        }
     }
     // (Grand Theft Auto VI asks for its 32-bit heap with kind 0x42000,
     // without the 64 KiB page bits: not `placeholder` above, though the host
@@ -2774,8 +2802,18 @@ extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_
 extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
     use windows_sys::Win32::System::Memory::VirtualProtect;
     materialize_for(address as usize, size, Touch::TitleCall);
+    // An open `OpenExistingHeapFromAddress1` heap pins pages as RW and causes
+    // `VirtualProtect` to fail with ERROR_INVALID_PARAMETER (87); drop any
+    // overlapping in-place slab first when changing protection away from RW.
+    if size > 0 && (protect & 0xff) != PAGE_READWRITE {
+        victory_gpu::title_memory_freeing(address as usize, size);
+    }
     // SAFETY: the title's own arguments.
-    unsafe { VirtualProtect(address, size, protect, old) }
+    let ok = unsafe { VirtualProtect(address, size, protect, old) };
+    if ok != 0 && size > 0 {
+        victory_gpu::title_memory_protect_changed(address as usize, size, protect);
+    }
+    ok
 }
 
 pub(crate) fn module() -> HleModule {

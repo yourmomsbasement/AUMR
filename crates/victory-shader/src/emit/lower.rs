@@ -309,6 +309,9 @@ struct Lower<'a> {
     strides: HashMap<(usize, Site, u8), V>,
     /// Blocks splitting the edge from one IR block to another.
     edges: HashMap<(usize, usize), usize>,
+    /// Original software-loop values for IR blocks inside a runtime-TLAS-guarded
+    /// closest-hit `RayQuery` loop so in-loop `Phi`s never read post-loop merge `Phi`s.
+    sw_phi_vals: HashMap<(usize, Value), Val>,
     /// Per IR block: a `done` export is behind every lane entering it.
     exported: Vec<bool>,
     /// Reverse-postorder index per IR block.
@@ -1946,6 +1949,7 @@ impl<'a> Lower<'a> {
             handles: HashMap::new(),
             strides: HashMap::new(),
             edges: HashMap::new(),
+            sw_phi_vals: HashMap::new(),
             exported: vec![false; p.blocks.len()],
             rpo: vec![usize::MAX; p.blocks.len()],
             tail: vec![None; p.blocks.len()],
@@ -2631,19 +2635,52 @@ impl<'a> Lower<'a> {
             self.s.entry = body;
         }
         self.find_coherent();
+        let rq_loops = if super::rayquery::dxr_trace_enabled() {
+            super::rayquery::detect_rayquery_loops(p, self.x.st, self.x.res)
+        } else {
+            Vec::new()
+        };
+        let mut rq_by_header: HashMap<usize, super::rayquery::RayQueryLoop> = HashMap::new();
+        let mut rq_guarded_by_header: HashMap<usize, super::rayquery::RayQueryLoop> = HashMap::new();
+        let mut rq_guarded_by_latch: HashMap<usize, (super::rayquery::RayQueryLoop, usize, usize, Vec<(Value, V)>)> =
+            HashMap::new();
+        let mut rq_skip: HashSet<usize> = HashSet::new();
+        let total_rq_loops = rq_loops.len();
+        for rq in rq_loops {
+            if rq.guard_tlas {
+                rq_guarded_by_header.insert(rq.header, rq);
+            } else {
+                for &lb in &rq.loop_blocks {
+                    if lb != rq.header {
+                        rq_skip.insert(lb);
+                    }
+                }
+                rq_by_header.insert(rq.header, rq);
+            }
+        }
         let order = crate::ir::reverse_postorder(&p.blocks);
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
         }
         for (n, &b) in order.iter().enumerate() {
+            if rq_skip.contains(&b) {
+                continue;
+            }
             self.block[b] = Some(if n == 0 {
                 self.s.entry
             } else {
                 self.s.m.new_block()
             });
         }
-        // Loop headers count iterations (`LOOP_LIMIT`).
+        // Loop headers count iterations (`LOOP_LIMIT`). Guarded closest-hit loops
+        // create their counter on `sw_header` when `begin_guarded_rayquery_loop` runs.
         for &b in &order {
+            if rq_skip.contains(&b)
+                || rq_by_header.contains_key(&b)
+                || rq_guarded_by_header.contains_key(&b)
+            {
+                continue;
+            }
             let header = p.blocks[b]
                 .preds
                 .iter()
@@ -2662,6 +2699,19 @@ impl<'a> Lower<'a> {
             self.block[order[0]] = Some(self.cur);
         }
         for &b in &order {
+            if rq_skip.contains(&b) {
+                continue;
+            }
+            if let Some(rq) = rq_by_header.get(&b).cloned() {
+                self.lower_rayquery_loop(&rq)?;
+                continue;
+            }
+            let mut guarded_header_lds_done = false;
+            if let Some(rq) = rq_guarded_by_header.get(&b).cloned() {
+                let (merge_blk, rq_tail, hw_vals) = self.begin_guarded_rayquery_loop(&rq)?;
+                rq_guarded_by_latch.insert(rq.latch, (rq, merge_blk, rq_tail, hw_vals));
+                guarded_header_lds_done = true;
+            }
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
             let preds: Vec<usize> = p.blocks[b]
@@ -2688,7 +2738,7 @@ impl<'a> Lower<'a> {
                 };
                 self.vals.insert(phi.value, val);
             }
-            if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].0) {
+            if !guarded_header_lds_done && self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].0) {
                 self.lds_meeting();
             }
             let mut i = 0;
@@ -2704,6 +2754,10 @@ impl<'a> Lower<'a> {
                 i += 1;
             }
             self.mask_ok = self.mask_data == MaskData::Console;
+            if let Some((rq, merge_blk, rq_tail, hw_vals)) = rq_guarded_by_latch.remove(&b) {
+                self.finish_guarded_rayquery_loop(&rq, merge_blk, rq_tail, hw_vals)?;
+                continue;
+            }
             if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[b].1) {
                 self.lds_meeting();
             }
@@ -2711,6 +2765,9 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
+        if total_rq_loops > 0 {
+            super::rayquery::note_lowered(total_rq_loops);
+        }
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -2734,6 +2791,322 @@ impl<'a> Lower<'a> {
             user_data,
             samplers: self.samplers,
         })
+    }
+
+    /// Emits an inline SM 6.6 `RayQuery` starting in `self.cur`, advances
+    /// `self.cur` to the completion block, and returns `(val, dxil_i32)` for
+    /// every live-out of `rq`.
+    fn emit_rayquery_values(
+        &mut self,
+        rq: &super::rayquery::RayQueryLoop,
+    ) -> Result<Vec<(Value, V)>, Stop> {
+        use super::rayquery::{MaskSource, RayQueryOut, TminSource};
+
+        let offset = self.x.p.blocks[rq.header].offset;
+        let ox_i = self.i32_of(rq.origin[0]).map_err(|w| unsupported(offset, w))?;
+        let oy_i = self.i32_of(rq.origin[1]).map_err(|w| unsupported(offset, w))?;
+        let oz_i = self.i32_of(rq.origin[2]).map_err(|w| unsupported(offset, w))?;
+        let dx_i = self.i32_of(rq.direction[0]).map_err(|w| unsupported(offset, w))?;
+        let dy_i = self.i32_of(rq.direction[1]).map_err(|w| unsupported(offset, w))?;
+        let dz_i = self.i32_of(rq.direction[2]).map_err(|w| unsupported(offset, w))?;
+        let ox = self.as_float(ox_i);
+        let oy = self.as_float(oy_i);
+        let oz = self.as_float(oz_i);
+        let dx = self.as_float(dx_i);
+        let dy = self.as_float(dy_i);
+        let dz = self.as_float(dz_i);
+        let tmax_i32 = self.i32_of(rq.tmax).map_err(|w| unsupported(offset, w))?;
+        let tmax_f = self.as_float(tmax_i32);
+        let tmin_f = match rq.tmin {
+            TminSource::Zero => self.s.m.f32(0),
+            TminSource::Val(v) => {
+                let ti = self.i32_of(v).map_err(|w| unsupported(offset, w))?;
+                self.as_float(ti)
+            }
+        };
+        let instance_mask = match rq.instance_mask {
+            MaskSource::Const(c) => self.s.m.i32(c),
+            MaskSource::Val(v) => self.i32_of(v).map_err(|w| unsupported(offset, w))?,
+        };
+        let tlas = self.s.root_tlas_handle();
+        let ray_flags = self.s.m.i32(0);
+
+        let (after, hit) = super::rayquery::emit_inline_trace(
+            &mut self.s,
+            self.cur,
+            tlas,
+            rq.const_ray_flags,
+            ray_flags,
+            instance_mask,
+            [ox, oy, oz],
+            tmin_f,
+            [dx, dy, dz],
+            tmax_f,
+        );
+        self.cur = after;
+
+        let zero = self.s.m.i32(0);
+        let did_hit = self.s.m.cmp(after, pred::NE, hit.status, zero);
+
+        let needs_inst = rq
+            .live_outs
+            .iter()
+            .any(|&(_, k)| matches!(k, RayQueryOut::InstanceNodePtr(_) | RayQueryOut::TriangleNodePtr(_)));
+        let inst_ptr = needs_inst.then(|| {
+            let k3 = self.s.m.i32(3);
+            let k6 = self.s.m.i32(6);
+            let shifted = self.s.m.bin(after, Bin::Shl, hit.inst_contrib, k3);
+            self.s.m.bin(after, Bin::Or, shifted, k6)
+        });
+
+        // Reconstruct exact RDNA2 BLAS triangle node pointer ONLY on hitting rays
+        // (two L1-hot dword loads: TLAS instance `blas_key` at +60 and BLAS header `leaf_off` at +52).
+        let needs_tri = rq
+            .live_outs
+            .iter()
+            .any(|&(_, k)| matches!(k, RayQueryOut::TriangleNodePtr(_)));
+        let tri_ptr = if needs_tri {
+            let tb256 = self
+                .i32_of(rq.tlas_base_256.expect("guarded closest-hit has tlas_base_256"))
+                .map_err(|w| unsupported(offset, w))?;
+            let hit_blk = self.s.m.new_block();
+            let join_blk = self.s.m.new_block();
+            self.s.m.terminate(after, Term::CondBr(did_hit, hit_blk, join_blk));
+            self.cur = hit_blk;
+
+            let c = self.cur;
+            let (k8, k24, k6, k60, k52, k2, k3) = (
+                self.s.m.i32(8),
+                self.s.m.i32(24),
+                self.s.m.i32(6),
+                self.s.m.i32(60),
+                self.s.m.i32(52),
+                self.s.m.i32(2),
+                self.s.m.i32(3),
+            );
+            let tlas_lo = self.s.m.bin(c, Bin::Shl, tb256, k8);
+            let tlas_hi = self.s.m.bin(c, Bin::LShr, tb256, k24);
+            let inst_off = self.s.m.bin(c, Bin::Shl, hit.inst_contrib, k6);
+            let inst_lo = self.s.m.bin(c, Bin::Add, tlas_lo, inst_off);
+            let carry = self.s.m.cmp(c, pred::IULT, inst_lo, tlas_lo);
+            let carry_i = self.s.m.cast(c, Cast::ZExt, carry, self.s.t.i32);
+            let inst_hi = self.s.m.bin(c, Bin::Add, tlas_hi, carry_i);
+            let blas_key_lo = self.s.m.bin(c, Bin::Or, inst_lo, k60);
+            let (h1, off1) = self.memory(blas_key_lo, inst_hi, None, false);
+            let c = self.cur;
+            let (iu, m1, align4) = (self.s.m.undef(self.s.t.i32), self.s.m.i8(1), self.s.m.i32(4));
+            let r1 = self.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h1, off1, iu, m1, align4],
+            );
+            let e1 = self.s.m.extract(c, r1, 0);
+            let blas_key = self.as_int(e1);
+
+            let blas_lo = self.s.m.bin(c, Bin::Shl, blas_key, k8);
+            let blas_hi = self.s.m.bin(c, Bin::LShr, blas_key, k24);
+            let leaf_off_lo = self.s.m.bin(c, Bin::Or, blas_lo, k52);
+            let (h2, off2) = self.memory(leaf_off_lo, blas_hi, None, false);
+            let c = self.cur;
+            let r2 = self.s.op(
+                c,
+                "rawBufferLoad.f32",
+                Attr::ReadOnly,
+                self.s.t.res_ret,
+                139,
+                &[h2, off2, iu, m1, align4],
+            );
+            let e2 = self.s.m.extract(c, r2, 0);
+            let leaf_off = self.as_int(e2);
+            let leaf_node_64 = self.s.m.bin(c, Bin::LShr, leaf_off, k6);
+            let prim_node = self.s.m.bin(c, Bin::LShr, hit.primitive_index, k2);
+            let prim_slot = self.s.m.bin(c, Bin::And, hit.primitive_index, k3);
+            let node_64 = self.s.m.bin(c, Bin::Add, leaf_node_64, prim_node);
+            let node_shifted = self.s.m.bin(c, Bin::Shl, node_64, k3);
+            let tri_val = self.s.m.bin(c, Bin::Or, node_shifted, prim_slot);
+            let hit_tail = self.cur;
+            self.s.m.terminate(hit_tail, Term::Br(join_blk));
+
+            self.cur = join_blk;
+            let phi = self.s.m.phi(join_blk, self.s.t.i32);
+            self.s.m.set_phi(phi, vec![(tri_val, hit_tail), (zero, after)]);
+            Some(phi)
+        } else {
+            None
+        };
+
+        let c = self.cur;
+        let zero = self.s.m.i32(0);
+        let mut out = Vec::with_capacity(rq.live_outs.len());
+        for &(val, kind) in &rq.live_outs {
+            let pre_or_zero = |this: &mut Self, pre: Option<Value>| -> Result<V, Stop> {
+                match pre {
+                    Some(p) => this.i32_of(p).map_err(|w| unsupported(offset, w)),
+                    None => Ok(zero),
+                }
+            };
+            let v = match kind {
+                RayQueryOut::HitStatus => hit.status,
+                RayQueryOut::CommittedT => {
+                    let t_bits = self.s.m.cast(c, Cast::Bitcast, hit.t, self.s.t.i32);
+                    self.s.m.select(c, did_hit, t_bits, tmax_i32)
+                }
+                RayQueryOut::BaryU(pre) => {
+                    let pre_i = pre_or_zero(self, pre)?;
+                    let u_bits = self.s.m.cast(c, Cast::Bitcast, hit.bary_u, self.s.t.i32);
+                    self.s.m.select(c, did_hit, u_bits, pre_i)
+                }
+                RayQueryOut::BaryV(pre) => {
+                    let pre_i = pre_or_zero(self, pre)?;
+                    let v_bits = self.s.m.cast(c, Cast::Bitcast, hit.bary_v, self.s.t.i32);
+                    self.s.m.select(c, did_hit, v_bits, pre_i)
+                }
+                RayQueryOut::FrontFaceCode(pre) => {
+                    let pre_i = pre_or_zero(self, pre)?;
+                    let fe = self.s.m.i32(0xfe);
+                    let ff = self.s.m.i32(0xff);
+                    let code = self.s.m.select(c, hit.front_face, fe, ff);
+                    self.s.m.select(c, did_hit, code, pre_i)
+                }
+                RayQueryOut::InstanceNodePtr(pre) => {
+                    let pre_i = pre_or_zero(self, pre)?;
+                    self.s.m.select(c, did_hit, inst_ptr.expect("computed"), pre_i)
+                }
+                RayQueryOut::TriangleNodePtr(pre) => {
+                    let pre_i = pre_or_zero(self, pre)?;
+                    self.s.m.select(c, did_hit, tri_ptr.expect("computed"), pre_i)
+                }
+                RayQueryOut::PreheaderVal(pre) => {
+                    self.i32_of(pre).map_err(|w| unsupported(offset, w))?
+                }
+                RayQueryOut::DeadZero => zero,
+            };
+            out.push((val, v));
+        }
+        Ok(out)
+    }
+
+    /// Replaces a verified pure-opaque RDNA2 BVH traversal loop with a single
+    /// SM 6.6 DXR 1.1 inline `RayQuery` against `SLOT_TLAS` (`t251, space1`).
+    fn lower_rayquery_loop(&mut self, rq: &super::rayquery::RayQueryLoop) -> Result<(), Stop> {
+        self.cur = self.block[rq.header].expect("reachable");
+        self.cur_ir = rq.header;
+        if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[rq.header].0) {
+            self.lds_meeting();
+        }
+        let hw_vals = self.emit_rayquery_values(rq)?;
+        for (val, v) in hw_vals {
+            self.vals.insert(val, Val::I32(v));
+        }
+        if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[rq.latch].1) {
+            self.lds_meeting();
+        }
+        let exit_blk = self.block[rq.exit].expect("reachable");
+        self.enter_loop(rq.latch, rq.exit, self.cur);
+        self.tail[rq.header] = Some(self.cur);
+        self.tail[rq.latch] = Some(self.cur);
+        self.s.m.terminate(self.cur, Term::Br(exit_blk));
+        Ok(())
+    }
+
+    /// Emits a runtime wave-uniform TLAS-address guard (`loop_tlas_256 == USER_TLAS_BASE_256 != 0`)
+    /// at `rq.header`: matching Near-TLAS loops run hardware DXR 1.1 `RayQuery`,
+    /// while any unmirrored Far/auxiliary TLAS falls back to the original software loop.
+    fn begin_guarded_rayquery_loop(
+        &mut self,
+        rq: &super::rayquery::RayQueryLoop,
+    ) -> Result<(usize, usize, Vec<(Value, V)>), Stop> {
+        use super::shader::USER_TLAS_BASE_256;
+
+        let offset = self.x.p.blocks[rq.header].offset;
+        let guard_blk = self.block[rq.header].expect("reachable");
+        let rq_blk = self.s.m.new_block();
+        let sw_header = self.s.m.new_block();
+        let merge_blk = self.s.m.new_block();
+
+        self.cur = guard_blk;
+        self.cur_ir = rq.header;
+        if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[rq.header].0) {
+            self.lds_meeting();
+        }
+        let guard_tail = self.cur;
+        let loop_tlas_256 = self
+            .i32_of(rq.tlas_base_256.expect("guarded loop has tlas_base_256"))
+            .map_err(|w| unsupported(offset, w))?;
+        let host_tlas_256 = self.host_word(RootType::Other(USER_TLAS_BASE_256), 0, 0);
+        let zero = self.s.m.i32(0);
+        let nonzero = self.s.m.cmp(guard_tail, pred::NE, host_tlas_256, zero);
+        let matches = self.s.m.cmp(guard_tail, pred::EQ, loop_tlas_256, host_tlas_256);
+        let use_hw = self.s.m.bin(guard_tail, Bin::And, nonzero, matches);
+        self.s.m.terminate(guard_tail, Term::CondBr(use_hw, rq_blk, sw_header));
+
+        // Emit hardware `RayQuery` fast path.
+        self.cur = rq_blk;
+        let hw_vals = self.emit_rayquery_values(rq)?;
+        let rq_tail = self.cur;
+        self.s.m.terminate(rq_tail, Term::Br(merge_blk));
+
+        // Redirect software loop header and its preheader edge + iteration counter to `sw_header`.
+        self.block[rq.header] = Some(sw_header);
+        self.edges.insert((rq.preheader, rq.header), guard_tail);
+        let counter_phi = self.s.m.phi(sw_header, self.s.t.i32);
+        self.counters.insert(rq.header, (counter_phi, vec![(zero, guard_tail)]));
+        Ok((merge_blk, rq_tail, hw_vals))
+    }
+
+    /// Finishes `rq.latch` of a guarded closest-hit loop: redirects its exit edge
+    /// into `merge_blk`, joins software and hardware live-outs via `Phi`s, preserves
+    /// software values for in-loop `Phi` resolution, and jumps to `rq.exit`.
+    fn finish_guarded_rayquery_loop(
+        &mut self,
+        rq: &super::rayquery::RayQueryLoop,
+        merge_blk: usize,
+        rq_tail: usize,
+        hw_vals: Vec<(Value, V)>,
+    ) -> Result<(), Stop> {
+        let offset = self.x.p.blocks[rq.latch].offset;
+        let real_exit = self.block[rq.exit].expect("reachable");
+        // Temporarily point `rq.exit` at `merge_blk` so `self.exit(rq.latch)` routes the
+        // software loop's exit edge cleanly into `merge_blk` (preserving its back-edge).
+        self.block[rq.exit] = Some(merge_blk);
+        self.tail[rq.latch] = Some(self.cur);
+        self.exit(rq.latch)?;
+        let sw_exit_pred = self
+            .edges
+            .remove(&(rq.latch, rq.exit))
+            .unwrap_or_else(|| self.tail[rq.latch].expect("latch tail"));
+        self.block[rq.exit] = Some(real_exit);
+
+        self.cur = merge_blk;
+        self.cur_ir = rq.latch;
+        for (val, hw_v) in hw_vals {
+            let sw_orig = self.vals.get(&val).copied();
+            let sw_v = match sw_orig {
+                Some(Val::I32(v)) => v,
+                Some(Val::Missing(_)) | None => self.s.m.i32(0),
+                Some(Val::Bit(b)) => self.s.m.cast(merge_blk, Cast::ZExt, b, self.s.t.i32),
+            };
+            if let Some(orig) = sw_orig {
+                for &lb in &rq.loop_blocks {
+                    self.sw_phi_vals.insert((lb, val), orig);
+                }
+            }
+            let phi = self.s.m.phi(merge_blk, self.s.t.i32);
+            self.s.m.set_phi(phi, vec![(sw_v, sw_exit_pred), (hw_v, rq_tail)]);
+            self.vals.insert(val, Val::I32(phi));
+        }
+        if self.lds_meet.as_ref().is_some_and(|(_, meet)| meet[rq.latch].1) {
+            self.lds_meeting();
+        }
+        let merge_tail = self.cur;
+        self.enter_loop(rq.latch, rq.exit, merge_tail);
+        self.tail[rq.latch] = Some(merge_tail);
+        self.s.m.terminate(merge_tail, Term::Br(real_exit));
+        let _ = offset;
+        Ok(())
     }
 
     fn exported_out(&self, b: usize) -> bool {
@@ -13253,7 +13626,12 @@ impl<'a> Lower<'a> {
                         self.vals.insert(arg, val);
                     }
                 }
-                let x = match (self.vals.get(&arg).copied(), bit) {
+                let resolved = self
+                    .sw_phi_vals
+                    .get(&(b, arg))
+                    .or_else(|| self.vals.get(&arg))
+                    .copied();
+                let x = match (resolved, bit) {
                     (Some(Val::I32(x)), false) | (Some(Val::Bit(x)), true) => x,
                     (Some(Val::Missing(_)) | None, false)
                         if numbers && self.dead(arg, &mut Vec::new()) =>

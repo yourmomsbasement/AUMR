@@ -94,9 +94,12 @@ pub(crate) struct Shadow {
     /// Of a copy with two sides: only the dwords the title changed go up,
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
-    /// Whether its title memory is write-combined ([`Shadow::write_combined`]):
-    /// 0 not known yet, 1 no, 2 yes.
-    wc: AtomicU8,
+    /// Cached console memory properties ([`memory_props`]) and the
+    /// [`PROPS_GEN`] value when they were read (`0`: not cached yet).
+    props: AtomicU8,
+    props_gen: AtomicU64,
+    /// Whether the one-time `VICTORY_WC_NO_BACK` log line was emitted for this copy.
+    wc_logged: std::sync::atomic::AtomicBool,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
@@ -105,6 +108,23 @@ pub(crate) struct Shadow {
     /// and the bytes from the buffer's first byte to `start` (the heap
     /// begins on a 64 KiB line; a title buffer need not).
     place: Option<(windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64)>,
+    /// For in-place shadows created from private memory (`crate::inplace`):
+    /// record `Step::GpuWrite` into `Flight::back` when `host::late()` is on so
+    /// later CPU reads wait for in-flight shader writes (zero snapshot, zero
+    /// copy-back). False for `crate::port`'s 32-bit constants ring.
+    track_inplace_writes: bool,
+    /// Mirror of `pending.len()` so `writes_pending` and `nothing_new_in`
+    /// avoid locking `pending` on the ~99% of buffers with no shader writes.
+    pending_count: std::sync::atomic::AtomicU32,
+    /// Asking number at or after which every page of this copy is known to
+    /// have been copied (`0` until every page in `copied` is non-zero).
+    full_copied_at: AtomicU64,
+    /// Number of pages in `copied` still at `0` (never copied yet).
+    unfilled_pages: std::sync::atomic::AtomicUsize,
+    /// Private host-owned copy (`memory.rs` directory and arenas) whose CPU
+    /// staging buffer is written directly by the host and pushed via
+    /// [`Shadow::push_direct`] — never refreshed through OS write-watching.
+    direct: bool,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -790,7 +810,7 @@ pub(crate) fn send_copied(dst: usize, len: usize) {
         let busy: Vec<(usize, usize)> =
             shadow.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().filter(|&(a, b)| a < to && b > from).collect();
         for (a, b) in outside(from, to, busy) {
-            shadow.copy(a, b);
+            shadow.copy(a, b, false);
         }
     }
 }
@@ -1653,19 +1673,32 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
 pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) {
+    if n == 0 {
+        return;
+    }
+    if n == 1 {
+        work(0);
+        return;
+    }
     let next = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let work = Arc::new(work);
     let threads = (wide_threads() + 1).min(n);
+    // Batch indices when `n` is large so worker threads do not bounce one
+    // shared atomic counter cache line on every single item.
+    let stride = if n >= 64 { (n / (threads * 4)).clamp(1, 16) } else { 1 };
     let jobs = (0..threads)
         .map(|_| {
             let (next, work) = (next.clone(), work.clone());
             Box::new(move || {
                 loop {
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
+                    let from = next.fetch_add(stride, Ordering::Relaxed);
+                    if from >= n {
                         break;
                     }
-                    work(i);
+                    let to = (from + stride).min(n);
+                    for i in from..to {
+                        work(i);
+                    }
                 }
             }) as Job
         })
@@ -2099,42 +2132,226 @@ fn land_echo() -> bool {
 /// bytes a landing was noted in that were the title's too.
 pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// Title memory the title asked for write-combined (the console's 0x400
-/// protection bit), as `[start, end)` ([`title_memory_write_combined`]).
-static WRITE_COMBINED: RwLock<Vec<(u64, u64)>> = RwLock::new(Vec::new());
+/// Console memory properties forwarded from `XMemVirtualAlloc` (`xmem.h`
+/// allocation flags and Xbox page protection bits).
+pub mod memory_props {
+    /// `PAGE_WRITECOMBINE` (`0x400`): CPU writes, does not read.
+    pub const WRITE_COMBINED: u8 = 1 << 0;
+    /// `PAGE_GRAPHICS_READONLY` (`0x800`) without `PAGE_GRAPHICS_READWRITE`
+    /// (`0x2000`): console GPU page tables forbid shader/GPU writes.
+    pub const GPU_READONLY: u8 = 1 << 1;
+    /// Committed non-placeholder `PAGE_NOACCESS` (`0x01`): CPU cannot read or
+    /// write until `VirtualProtect` grants access.
+    pub const CPU_NOACCESS: u8 = 1 << 2;
+    /// `XMEM_GPU_OPTIMAL_BANDWIDTH_REQUIRED` (`0x280`) or `_PREFERRED` (`0x380`):
+    /// high-bandwidth GPU-optimal VRAM bank on Xbox Series X|S.
+    pub const GPU_OPTIMAL: u8 = 1 << 3;
+    /// `PAGE_GRAPHICS_COHERENT` (`0x20000`): CPU+GPU coherent memory; GPU
+    /// readbacks must never be skipped.
+    pub const GPU_COHERENT: u8 = 1 << 4;
+    /// `PAGE_GRAPHICS_NOCACHE` (`0x40000`): GPU bypasses L2 so CPU observes
+    /// GPU writes; GPU readbacks must never be skipped.
+    pub const GPU_NOCACHE: u8 = 1 << 5;
+    /// `PAGE_GRAPHICS_READWRITE` (`0x2000`): explicit GPU write permission,
+    /// overriding any enclosing `GPU_READONLY` reservation.
+    pub const GPU_RW: u8 = 1 << 6;
+}
+
+/// Title memory regions tagged with [`memory_props`], as `(start, end, props)`.
+static MEMORY_PROPS: RwLock<Vec<(u64, u64, u8)>> = RwLock::new(Vec::new());
+
+/// Monotonic generation bumped whenever [`MEMORY_PROPS`] changes so every
+/// [`Shadow`] refreshes its cached `props` lock-free on next access.
+static PROPS_GEN: AtomicU64 = AtomicU64::new(1);
+
+/// Records console memory properties (`memory_props::*`) for `[at, at + len)`.
+pub fn title_memory_properties(at: usize, len: usize, props: u8) {
+    if len == 0 || props == 0 {
+        return;
+    }
+    let (start, end) = (at as u64, at.saturating_add(len) as u64);
+    let mut all = MEMORY_PROPS.write().unwrap_or_else(|e| e.into_inner());
+    // Replace exact-match re-commits or append sub-ranges.
+    if let Some(existing) = all.iter_mut().find(|e| e.0 == start && e.1 == end) {
+        existing.2 |= props;
+        if props & memory_props::GPU_RW != 0 {
+            existing.2 &= !memory_props::GPU_READONLY;
+        }
+    } else {
+        all.push((start, end, props));
+    }
+    PROPS_GEN.fetch_add(1, Ordering::Release);
+}
 
 /// The title asked for `[at, at + len)` write-combined: its CPU writes the
 /// memory and does not read it (reads of such memory are uncached on the
 /// console, the GDK's read-back memory is cacheable).
 pub fn title_memory_write_combined(at: usize, len: usize) {
+    title_memory_properties(at, len, memory_props::WRITE_COMBINED);
+}
+
+/// The title changed host/console page protection on `[at, at + len)` via
+/// `VirtualProtect`: downgrade any restriction flags that no longer hold and
+/// propagate any new safety flags so cached `Shadow` properties stay sound.
+pub fn title_memory_protect_changed(at: usize, len: usize, new_protect: u32) {
     if len == 0 {
         return;
     }
-    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
-    all.push((at as u64, (at + len) as u64));
+    let (start, end) = (at as u64, at.saturating_add(len) as u64);
+    let mut all = MEMORY_PROPS.write().unwrap_or_else(|e| e.into_inner());
+    let mut changed = false;
+    let host_prot = new_protect & 0xff;
+    let cpu_access_granted = host_prot != 0x01; // != PAGE_NOACCESS
+    let gpu_rw = new_protect & 0x2000 != 0;
+    let gpu_coherent = new_protect & 0x20000 != 0;
+    let gpu_nocache = new_protect & 0x40000 != 0;
+    for entry in all.iter_mut() {
+        if entry.1 <= start || entry.0 >= end {
+            continue;
+        }
+        let before = entry.2;
+        if cpu_access_granted {
+            entry.2 &= !memory_props::CPU_NOACCESS;
+        }
+        if gpu_rw {
+            entry.2 &= !memory_props::GPU_READONLY;
+            entry.2 |= memory_props::GPU_RW;
+        }
+        if gpu_coherent {
+            entry.2 |= memory_props::GPU_COHERENT;
+        }
+        if gpu_nocache {
+            entry.2 |= memory_props::GPU_NOCACHE;
+        }
+        if entry.2 != before {
+            changed = true;
+        }
+    }
+    if changed {
+        PROPS_GEN.fetch_add(1, Ordering::Release);
+    }
 }
 
 /// The title let go of `[at, at + len)` (`len` 0: of the allocation at `at`):
-/// write-combined regions in it are forgotten.
+/// tagged console memory regions in it are forgotten.
 pub(crate) fn write_combined_freed(at: usize, len: usize) {
     let (at, end) = (at as u64, at.saturating_add(len) as u64);
-    let mut all = WRITE_COMBINED.write().unwrap_or_else(|e| e.into_inner());
-    all.retain(|&(from, to)| {
+    let mut all = MEMORY_PROPS.write().unwrap_or_else(|e| e.into_inner());
+    let before = all.len();
+    all.retain(|&(from, to, _)| {
         if len == 0 {
             from != at
         } else {
             to <= at || from >= end
         }
     });
+    if all.len() != before {
+        PROPS_GEN.fetch_add(1, Ordering::Release);
+    }
+}
+
+/// Resolves console [`memory_props`] for `[start, start + len)`:
+/// - Restriction/skip bits (`WRITE_COMBINED`, `GPU_READONLY`, `CPU_NOACCESS`,
+///   `GPU_OPTIMAL`) hold only when a region fully encloses `[start, end)`.
+/// - Safety/must-sync bits (`GPU_COHERENT`, `GPU_NOCACHE`, `GPU_RW`) hold
+///   whenever *any* overlapping region sets them, and `GPU_RW` clears
+///   `GPU_READONLY`.
+fn memory_props_of(start: u64, len: u64) -> u8 {
+    let end = start.saturating_add(len);
+    let all = MEMORY_PROPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut enclosing = 0u8;
+    let mut safety = 0u8;
+    for &(from, to, props) in all.iter() {
+        if to <= start || from >= end {
+            continue;
+        }
+        if from <= start && end <= to {
+            enclosing |= props
+                & (memory_props::WRITE_COMBINED
+                    | memory_props::GPU_READONLY
+                    | memory_props::CPU_NOACCESS
+                    | memory_props::GPU_OPTIMAL);
+        }
+        safety |= props & (memory_props::GPU_COHERENT | memory_props::GPU_NOCACHE | memory_props::GPU_RW);
+    }
+    let mut out = enclosing | safety;
+    if out & memory_props::GPU_RW != 0 {
+        out &= !memory_props::GPU_READONLY;
+    }
+    out
 }
 
 /// Whether all of `[start, start + len)` lies in write-combined title memory
-/// (in one region the title asked for so: regions are hundreds of MB to GB).
+/// that is NOT coherent or GPU-uncached (`PAGE_GRAPHICS_COHERENT` /
+/// `PAGE_GRAPHICS_NOCACHE`).
 fn is_write_combined(start: u64, len: u64) -> bool {
-    let all = WRITE_COMBINED.read().unwrap_or_else(|e| e.into_inner());
-    all.iter()
-        .any(|&(from, to)| from <= start && start + len <= to)
+    let p = memory_props_of(start, len);
+    (p & memory_props::WRITE_COMBINED) != 0
+        && (p & (memory_props::GPU_COHERENT | memory_props::GPU_NOCACHE)) == 0
 }
+
+/// Whether Xbox GDK `xmem.h` memory property hints (`GPU_READONLY`,
+/// `CPU_NOACCESS`, `GPU_OPTIMAL`, `GPU_COHERENT`, `GPU_NOCACHE`) are active
+/// (`VICTORY_XMEM_HINTS=0` disables; on by default).
+pub(crate) fn xmem_hints() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_XMEM_HINTS").is_none_or(|v| v != "0"))
+}
+
+/// Minimum size (bytes) for leaving shader writes on the card in
+/// `XMEM_GPU_OPTIMAL_BANDWIDTH` write-combined memory (non-coherent,
+/// non-GPU-nocache). Defaults to `64 KiB` (safely above small exposure/query
+/// readbacks and never touching `GPU_COHERENT` / `GPU_NOCACHE`), overridable
+/// via `VICTORY_XMEM_GPU_OPT_MIN_KB`.
+fn gpu_opt_no_back_min() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_XMEM_GPU_OPT_MIN_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(64)
+            * 1024
+    })
+}
+
+/// Minimum size (bytes) for leaving shader writes on the card in general
+/// non-coherent, non-GPU-nocache write-combined memory (e.g. `0xe1fe00000`
+/// `WC | MAPPABLE`) when `VICTORY_XMEM_HINTS` is on (`VICTORY_XMEM_WC_MIN_KB`;
+/// default `64 KiB`). Small `< 64 KiB` buffers and all `GPU_COHERENT` /
+/// `GPU_NOCACHE` regions always retain full readback.
+fn wc_xmem_no_back_min() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_XMEM_WC_MIN_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(64)
+            * 1024
+    })
+}
+
+/// Maximum size (bytes) for keeping `PAGE_GRAPHICS_COHERENT` /
+/// `PAGE_GRAPHICS_NOCACHE` buffers in host shared memory instead of card VRAM
+/// (`VICTORY_XMEM_COHERENT_HOST_KB`; default `0` = off, because carded copies
+/// allow `VICTORY_CARD_STEPS=2` to run shader-written upload fills on the GPU
+/// without synchronous flight settles).
+fn coherent_host_max() -> u64 {
+    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("VICTORY_XMEM_COHERENT_HOST_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+            * 1024
+    })
+}
+
+/// Telemetry for `VICTORY_XMEM_HINTS` since the last frame-rate line:
+/// `[0]` bytes skipped in `GPU_READONLY` memory,
+/// `[1]` bytes skipped in `CPU_NOACCESS` memory,
+/// `[2]` bytes left on card by `GPU_OPTIMAL` WC threshold (below `wc_no_back_min`),
+/// `[3]` total small `GPU_COHERENT`/`GPU_NOCACHE` buffers kept in host shared memory.
+pub(crate) static XMEM_SKIPPED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Whether what shaders write into copies in the card's memory of
 /// write-combined title memory stays on the card and is not compared,
@@ -2201,6 +2418,14 @@ pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 /// fifth of the budget is free; the PC's memory of the CPU's side is saved.
 /// Copies already made, or turned down for room, keep their two sides or
 /// stay in the PC's memory.
+/// Minimum buffer length eligible for [`wc_bar`] (`D3D12_HEAP_TYPE_GPU_UPLOAD`
+/// without CPU readback): at least 1 MiB (or `VICTORY_WC_NO_BACK_MIN_KB` if
+/// larger) so small write-combined buffers the title reads back (such as
+/// exposure metering) keep normal readback.
+fn wc_bar_min() -> u64 {
+    wc_no_back_min().max(1 << 20)
+}
+
 fn wc_bar() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_WC_BAR").is_some_and(|v| v == "1"))
@@ -2891,6 +3116,33 @@ mod landing_tests {
         assert_eq!(copy.take_dirty(), []);
         drop(room);
     }
+
+    #[test]
+    fn skip_unchanged_upload_narrows_dirty_bounds_when_known() {
+        const LEN: usize = 2 * KERNEL_PAGE;
+        let mut title_buf = vec![0u8; LEN];
+        let mut side = vec![0u8; LEN];
+        let title = title_buf.as_mut_ptr() as usize;
+        let copy = Shadow::unbacked(title as u64, side.as_mut_ptr(), LEN as u64, true);
+        // First copy (`diff = false`): all zeros still upload whole so VRAM is initialized.
+        assert_eq!(copy.copy_inner(title, title + LEN, false), LEN);
+        assert_eq!(copy.take_dirty(), [(0, LEN)]);
+        // Known unchanged re-copy (`diff = true`): nothing uploaded, nothing dirty.
+        assert_eq!(copy.copy_inner(title, title + LEN, true), 0);
+        assert_eq!(copy.take_dirty(), []);
+        // Known partial mutation: dirty span is narrowed to the mutated 32-byte AVX2 chunks.
+        title_buf[300] = 0x5A;
+        title_buf[KERNEL_PAGE + 17] = 0xC3;
+        let copied = copy.copy_inner(title, title + LEN, true);
+        let dirty = copy.take_dirty();
+        assert_eq!(dirty.len(), 1);
+        let (lo, hi) = dirty[0];
+        assert!(lo <= 300 && lo >= 288);
+        assert!(hi >= KERNEL_PAGE + 18 && hi <= KERNEL_PAGE + 32);
+        assert_eq!(copied, hi - lo);
+        assert_eq!(side[300], 0x5A);
+        assert_eq!(side[KERNEL_PAGE + 17], 0xC3);
+    }
 }
 
 #[cfg(test)]
@@ -3114,6 +3366,9 @@ impl Shadow {
     /// not of memory that is not watched, nor of view memory, which the
     /// kernel would refuse (and with it the ranges asked about together).
     pub(crate) fn asked_ahead(&self) -> bool {
+        if xmem_hints() && self.memory_props() & memory_props::CPU_NOACCESS != 0 {
+            return false;
+        }
         let watched = self.watched.load(Ordering::Relaxed);
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }
@@ -3136,8 +3391,8 @@ impl Shadow {
     /// Title memory `[start, start + len)` in place: `placed` is a buffer
     /// over it in a heap opened on it. Shaped as a copy so that everything
     /// that binds, views or keeps a copy works on it unchanged; what
-    /// copies does nothing ([`Shadow::update`], [`Shadow::gpu_writes`]).
-    fn placed(placed: crate::inplace::Placed, start: u64, len: u64, window: bool) -> Shadow {
+    /// copies does nothing ([`Shadow::update`], [`Shadow::writing`]).
+    pub(crate) fn placed(placed: crate::inplace::Placed, start: u64, len: u64, window: bool, track_writes: bool) -> Shadow {
         crate::host::name(&placed.buffer, || format!("title memory {start:#x}+{len:#x} in place"));
         let mut shadow = Shadow::new(placed.buffer, start as *mut u8, placed.gpu, start, len);
         // Not a copy: not counted with them, and nothing asks what the
@@ -3147,12 +3402,20 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
+        shadow.track_inplace_writes = track_writes;
         shadow
     }
 
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        if self.place.is_some() {
+            // In place: the GPU reads title memory directly, so only keep the
+            // placed buffer/heap alive until the list resets — zero `Step::Refresh`,
+            // zero `Refreshes` flush, zero write-watch overhead.
+            list.keep_shadow(self);
+            return;
+        }
         let len = len.min(self.start + self.len - address);
         list.defer_refresh(self, address as usize, len as usize);
     }
@@ -3195,9 +3458,16 @@ impl Shadow {
             card: None,
             window: false,
             changes_only: Default::default(),
-            wc: AtomicU8::new(0),
+            props: AtomicU8::new(0),
+            props_gen: AtomicU64::new(0),
+            wc_logged: std::sync::atomic::AtomicBool::new(false),
             mapped: false,
             place: None,
+            track_inplace_writes: false,
+            pending_count: std::sync::atomic::AtomicU32::new(0),
+            full_copied_at: AtomicU64::new(0),
+            unfilled_pages: std::sync::atomic::AtomicUsize::new(pages as usize),
+            direct: false,
         }
     }
 
@@ -3224,44 +3494,91 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
+            // For private in-place buffers under `VICTORY_LATE_WAIT`/`VICTORY_RELAY`:
+            // record the written address range in `Flight::back` so later CPU
+            // steps (`Copy`/`Fill`/`Texture`) wait for the flight's fence before
+            // reading title memory, while `writing` / `hand_back` / `copy_back_done`
+            // remain zero-cost no-ops.
+            if self.track_inplace_writes && crate::host::late() {
+                self.written.store(true, Ordering::Relaxed);
+                let len = len.min(self.left(address));
+                list.defer_gpu_write(self, address as usize, len as usize);
+            }
             return;
+        }
+        let props = self.memory_props();
+        if xmem_hints() {
+            // Console GPU page tables forbid writes to PAGE_GRAPHICS_READONLY
+            // memory: shaders cannot modify it, so never snapshot, compare,
+            // fetch, or copy back.
+            if props & memory_props::GPU_READONLY != 0 {
+                XMEM_SKIPPED[0].fetch_add(len.min(self.left(address)), Ordering::Relaxed);
+                return;
+            }
+            // Committed PAGE_NOACCESS memory: CPU cannot read it back.
+            if props & memory_props::CPU_NOACCESS != 0
+                && props & (memory_props::GPU_COHERENT | memory_props::GPU_NOCACHE) == 0
+            {
+                self.written.store(true, Ordering::Relaxed);
+                XMEM_SKIPPED[1].fetch_add(len.min(self.left(address)), Ordering::Relaxed);
+                return;
+            }
         }
         // Write-combined title memory, which the title's CPU does not read
         // (`VICTORY_WC_NO_BACK`, and always for `VICTORY_WC_BAR`'s copies,
         // which the CPU would read through the bus): what shaders write stays
-        // on the card.
-        if (self.card.is_some() && wc_no_back() && self.len >= wc_no_back_min() || self.mapped && !self.window)
-            && self.write_combined()
-        {
-            self.written.store(true, Ordering::Relaxed);
-            WC_LEFT.fetch_add(len.min(self.left(address)), Ordering::Relaxed);
-            return;
+        // on the card. Never skip coherent (`PAGE_GRAPHICS_COHERENT`) or
+        // GPU-uncached (`PAGE_GRAPHICS_NOCACHE`) regions.
+        let wc_safe = (props & memory_props::WRITE_COMBINED) != 0
+            && (props & (memory_props::GPU_COHERENT | memory_props::GPU_NOCACHE)) == 0;
+        if wc_safe {
+            let min_wc = wc_no_back_min();
+            let xmem_wc_min = if xmem_hints() {
+                if (props & memory_props::GPU_OPTIMAL) != 0 {
+                    gpu_opt_no_back_min()
+                } else {
+                    wc_xmem_no_back_min()
+                }
+            } else {
+                min_wc
+            };
+            let min_eff = xmem_wc_min.min(min_wc);
+            if self.card.is_some() && wc_no_back() && self.len >= min_eff || self.mapped && !self.window {
+                self.written.store(true, Ordering::Relaxed);
+                if !self.wc_logged.swap(true, Ordering::Relaxed) {
+                    tracing::info!(
+                        start = format_args!("{:#x}", self.start),
+                        len = format_args!("{:#x}", self.len),
+                        props = format_args!("{props:#x}"),
+                        "write-combined title memory: what shaders write in its copy is not copied back (VICTORY_WC_NO_BACK)"
+                    );
+                }
+                let bytes = len.min(self.left(address));
+                if xmem_hints() && self.len < min_wc {
+                    XMEM_SKIPPED[2].fetch_add(bytes, Ordering::Relaxed);
+                } else {
+                    WC_LEFT.fetch_add(bytes, Ordering::Relaxed);
+                }
+                return;
+            }
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
-    /// Whether all of the copy's title memory was asked for write-combined
-    /// ([`title_memory_write_combined`]); found once.
-    fn write_combined(&self) -> bool {
-        // 0 unknown, 1 no, 2 yes.
-        match self.wc.load(Ordering::Relaxed) {
-            1 => false,
-            2 => true,
-            _ => {
-                let wc = is_write_combined(self.start, self.len);
-                self.wc.store(if wc { 2 } else { 1 }, Ordering::Relaxed);
-                if wc {
-                    tracing::info!(
-                        start = format_args!("{:#x}", self.start),
-                        len = format_args!("{:#x}", self.len),
-                        "write-combined title memory: what shaders write in its copy is not copied back (VICTORY_WC_NO_BACK)"
-                    );
-                }
-                wc
-            }
+    /// Cached console [`memory_props`] for this copy, automatically refreshed
+    /// lock-free whenever `XMemVirtualAlloc` / `VirtualProtect` / `VirtualFree`
+    /// mutates [`MEMORY_PROPS`].
+    pub(crate) fn memory_props(&self) -> u8 {
+        let epoch = PROPS_GEN.load(Ordering::Acquire);
+        if self.props_gen.load(Ordering::Acquire) == epoch {
+            return self.props.load(Ordering::Relaxed);
         }
+        let p = memory_props_of(self.start, self.len);
+        self.props.store(p, Ordering::Relaxed);
+        self.props_gen.store(epoch, Ordering::Release);
+        p
     }
 
     /// At submission, after the range's refresh: a submitted list's shaders
@@ -3292,6 +3609,7 @@ impl Shadow {
         // lists).
         if self.card.is_some() {
             pending.push(range);
+            self.pending_count.store(pending.len() as u32, Ordering::Release);
             return;
         }
         // The parts no declared range holds yet: their bytes are taken now,
@@ -3316,6 +3634,7 @@ impl Shadow {
             parts = rest;
         }
         pending.push(range);
+        self.pending_count.store(pending.len() as u32, Ordering::Release);
         let taken: usize = parts.iter().map(|&(from, to)| to.saturating_sub(from)).sum();
         BACK_CLASS[usize::from(!self.window)].fetch_add(taken as u64, Ordering::Relaxed);
         let total = self.len as usize;
@@ -3605,6 +3924,7 @@ impl Shadow {
         } else {
             pending.retain(|r| !ranges.contains(r));
         }
+        self.pending_count.store(pending.len() as u32, Ordering::Release);
         if !pending.is_empty() || self.card.is_some() {
             return;
         }
@@ -3662,7 +3982,7 @@ impl Shadow {
     /// Whether shaders of a submission not yet copied back may be writing
     /// the copy.
     pub(crate) fn writes_pending(&self) -> bool {
-        !self.pending.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
+        self.pending_count.load(Ordering::Acquire) != 0
     }
 
     /// Whether one of those submissions may be writing in title memory
@@ -3840,9 +4160,19 @@ impl Shadow {
             drop(merging);
             {
                 let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
+                let mut filled = 0usize;
                 for page in taken {
                     if let Some(at) = copied.get_mut(page - base) {
+                        if *at == 0 && now != 0 {
+                            filled += 1;
+                        }
                         *at = now;
+                    }
+                }
+                if filled > 0 && self.unfilled_pages.fetch_sub(filled, Ordering::AcqRel) == filled {
+                    let min_at = copied.iter().copied().min().unwrap_or(0);
+                    if min_at != 0 {
+                        self.full_copied_at.fetch_max(min_at, Ordering::Release);
                     }
                 }
             }
@@ -3957,7 +4287,20 @@ impl Shadow {
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
+        self.nothing_new_in(&crate::watch::journal_read(), address, len)
+    }
+
+    /// [`Shadow::nothing_new`] reusing a held write-watch journal read guard,
+    /// using the lock-free `pending_count` + `full_copied_at` + `PAGE_MAX_WRITE`
+    /// fast path when enabled (`VICTORY_FAST_REFRESH`).
+    pub(crate) fn nothing_new_in(&self, j: &crate::watch::JournalRead<'_>, address: usize, len: usize) -> bool {
         if self.place.is_some() {
+            return true;
+        }
+        if xmem_hints()
+            && self.memory_props() & memory_props::CPU_NOACCESS != 0
+            && self.unfilled_pages.load(Ordering::Acquire) == 0
+        {
             return true;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -3969,11 +4312,25 @@ impl Shadow {
             return false;
         }
         // Around ranges shaders are writing the refresh asks gap by gap.
-        if self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from) {
+        if self.pending_count.load(Ordering::Acquire) != 0
+            && self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().any(|&(a, e)| a < to && e > from)
+        {
             return false;
         }
+        if crate::watch::light() {
+            let clean = self.full_copied_at.load(Ordering::Acquire);
+            if let Some(same) = j.nothing_new_fast(from, to, clean) {
+                #[cfg(feature = "diagnostics")]
+                if same {
+                    use crate::copystat::{C, add};
+                    add(C::Checked, (to - from) as u64);
+                    add(C::Unchanged, (to - from) as u64);
+                }
+                return same;
+            }
+        }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = crate::watch::nothing_new(from, to, start / PAGE, &copied, self.ranged(from, to));
+        let same = j.nothing_new_slow(from, to, start / PAGE, &copied, self.ranged(from, to));
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -4014,7 +4371,7 @@ impl Shadow {
         crate::copystat::add(crate::copystat::C::WholeBytes, (to - from) as u64);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
-        self.copy(from, to);
+        self.copy(from, to, false);
         #[cfg(feature = "diagnostics")]
         crate::copystat::whole(from, to - from, started.elapsed().as_micros() as u64);
         to - from
@@ -4093,6 +4450,7 @@ impl Shadow {
         let (mut runs, mut run) = (Vec::new(), None::<(usize, bool)>);
         // Pages taken before and written since: in the order of their runs.
         let mut again_at: Vec<(usize, u64)> = Vec::new();
+        let mut filled = 0usize;
         let last = (to - 1) / PAGE;
         for page in from / PAGE..=last {
             let write = match writes.peek() {
@@ -4109,6 +4467,9 @@ impl Shadow {
                 // stays stale for the rest.
                 let (start, end) = (self.start as usize, (self.start + self.len) as usize);
                 if (page * PAGE).max(start) >= from && ((page + 1) * PAGE).min(end) <= to {
+                    if *at == 0 && now != 0 {
+                        filled += 1;
+                    }
                     *at = now;
                 }
                 // Cut where pages taken before meet pages never taken.
@@ -4133,6 +4494,16 @@ impl Shadow {
         }
         let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
         let bytes = self.take_all(runs);
+        if filled > 0 && self.unfilled_pages.fetch_sub(filled, Ordering::AcqRel) == filled {
+            let min_at = copied.iter().copied().min().unwrap_or(0);
+            if min_at != 0 {
+                self.full_copied_at.fetch_max(min_at, Ordering::Release);
+            }
+        }
+        let (buf_start, buf_end) = (self.start as usize, (self.start + self.len) as usize);
+        if from == buf_start && to == buf_end && now != 0 {
+            self.full_copied_at.fetch_max(now, Ordering::Release);
+        }
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.
             let mut ranged = self.ranged.lock().unwrap_or_else(|e| e.into_inner());
@@ -4226,7 +4597,7 @@ impl Shadow {
         TITLE.with_borrow_mut(|title| {
             for (from, to, noted) in runs {
                 if !noted {
-                    self.copy(from, to);
+                    self.copy(from, to, true);
                     continue;
                 }
                 title.resize(to - from, 0);
@@ -4266,7 +4637,7 @@ impl Shadow {
             if known && self.card.is_some() && self.landing.load(Ordering::Acquire) && land_echo() && !crate::host::upcheck::on() {
                 return self.take_landed(from, to);
             }
-            return self.copy(from, to);
+            return self.copy(from, to, known);
         };
         let whole = !known && card.before.lock().unwrap_or_else(|e| e.into_inner()).is_none();
         let start = self.start as usize;
@@ -4306,12 +4677,41 @@ impl Shadow {
     }
 
     /// Copies title memory `[from, to)`, cut to the buffer, into the copy.
-    fn copy(&self, from: usize, to: usize) -> usize {
+    /// When `known` is true (the card copy already received earlier bytes of
+    /// this range), `VICTORY_SKIP_UNCHANGED_UPLOAD` (default on outside unit
+    /// tests) uses a single-pass AVX2 diff-copy to skip unchanged ranges and
+    /// tighten dirty bounds to the mutated `[lo, hi)` span.
+    fn copy(&self, from: usize, to: usize, known: bool) -> usize {
+        static SKIP_UNCHANGED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let skip = *SKIP_UNCHANGED.get_or_init(|| match std::env::var_os("VICTORY_SKIP_UNCHANGED_UPLOAD") {
+            Some(v) => v != "0",
+            None => !cfg!(test),
+        });
+        self.copy_inner(from, to, known && skip)
+    }
+
+    fn copy_inner(&self, from: usize, to: usize, diff: bool) -> usize {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (from.max(start), to.min(end));
+        if from >= to {
+            return 0;
+        }
         // SAFETY: inside the mapping (`from` and `to` are within the buffer).
         let at = unsafe { self.data.add(from - start) };
-        if self.card.is_some() && from < to && crate::host::upcheck::on() {
+        if diff
+            && self.card.is_some()
+            && !crate::host::upcheck::on()
+            && let Some(bounds) = crate::host::diff_copy_mapped(at, from as *const u8, to - from)
+        {
+            if let Some((lo, hi)) = bounds {
+                let off = from - start;
+                self.changed(off + lo, off + hi);
+                self.card_changed(off + lo, off + hi);
+                return hi - lo;
+            }
+            return 0;
+        }
+        if self.card.is_some() && crate::host::upcheck::on() {
             for_pieces_of(from - start, to - start, |a, b| {
                 let was = self.card_held(a, b - a);
                 // SAFETY: inside the mapping, as above.
@@ -4342,6 +4742,27 @@ impl Shadow {
     /// Offsets `[from, to)` go up again whole, as the CPU's side has them.
     pub(crate) fn resend(&self, from: usize, to: usize) {
         self.card_changed(from, to);
+    }
+
+    /// Whether this is a host-owned direct-push copy (`by_address_direct`).
+    pub(crate) fn is_direct(&self) -> bool {
+        self.direct
+    }
+
+    /// Mapped CPU staging pointer for direct-push host copies.
+    pub(crate) fn cpu_ptr(&self) -> *mut u8 {
+        self.data
+    }
+
+    /// Marks offsets `[from, to)` in a direct-push copy dirty so the next
+    /// submission uploads them from `staging` to VRAM without write-watching.
+    pub(crate) fn push_direct(&self, from: usize, to: usize) {
+        self.card_changed(from, to);
+    }
+
+    /// Marks multiple `[from, to)` offset runs dirty in a direct-push copy.
+    pub(crate) fn push_direct_runs(&self, runs: impl Iterator<Item = (usize, usize)>) {
+        self.card_changed_runs(runs);
     }
 
     /// The CPU side's bytes at offsets `[from, to)` changed: they go to the
@@ -4935,6 +5356,7 @@ mod land_tests {
             return; // no host GPU
         };
         shadow.pending.lock().unwrap().push((title, title + LEN));
+        shadow.pending_count.store(1, Ordering::Release);
         // SAFETY: committed, aligned; touched as atomics or by the landing's
         // stores of whole dwords.
         let dword = |i: usize| unsafe { &*((title + i * 4) as *const AtomicU32) };
@@ -5000,6 +5422,17 @@ struct Entry {
 /// Read by every view a draw names, on all recording threads at once, and
 /// written when a buffer comes, goes or gets its copy: readers share it.
 static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::RwLock::new(BTreeMap::new());
+
+/// Returns an already-created host copy for a title buffer resource, if any,
+/// without allocating a new shadow. Used by scoped barriers (`list.rs`) to
+/// target the buffer's host `ID3D12Resource` instead of emitting a global UAV
+/// barrier.
+pub(crate) fn existing_for_resource(resource: crate::object::This) -> Option<Arc<Shadow>> {
+    let (data, _) = crate::resource::buffer_bytes(resource)?;
+    let map = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+    map.get(&(data as u64, resource as usize))
+        .and_then(|entry| entry.shadow.clone())
+}
 
 fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {
     let map = BUFFERS.write().unwrap_or_else(|e| e.into_inner());
@@ -5095,9 +5528,9 @@ pub(crate) fn extent(address: u64) -> Option<(u64, u64)> {
 
 /// Title memory `[at, at + len)` is about to show something else or be
 /// given up: what is in place there (`crate::inplace`) is taken out of the
-/// tables, so that the next ask makes a copy or opens the memory anew, and
-/// goes when no list and no slot holds it any more. Returns how many.
-pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
+/// tables and returned so the caller can flush flights and drop the heaps
+/// before `VirtualFree` / `VirtualProtect` runs.
+pub(crate) fn in_place_let_go_now(at: u64, len: u64) -> Vec<Arc<Shadow>> {
     let end = at.saturating_add(len);
     let mut gone: Vec<Arc<Shadow>> = Vec::new();
     {
@@ -5118,11 +5551,7 @@ pub(crate) fn in_place_let_go(at: u64, len: u64) -> u64 {
             }
         }
     }
-    let n = gone.len() as u64;
-    for shadow in gone {
-        crate::host::retire(shadow);
-    }
-    n
+    gone
 }
 
 /// For the in-place census (`crate::inplace`): the title buffers (start,
@@ -5222,17 +5651,24 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false, false)));
             return entry.shadow.clone();
         }
-        if !big && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
-            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+        // Small private buffers (`<= VICTORY_INPLACE_MAX_KB`, default 256 KiB)
+        // fit inside GPU L2 cache and share 4 MiB in-place slabs even when
+        // `VICTORY_CARD_BUFFERS_MIN_KB=64` marks every 64 KiB+ buffer as `big`.
+        let inplace_max = crate::inplace::max_buffer_bytes();
+        let inplace_eligible = !big || (inplace_max > 0 && len <= inplace_max);
+        if inplace_eligible && let Some(placed) = crate::inplace::place_for(key.0, len, false) {
+            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false, true)));
             return entry.shadow.clone();
         }
         // Write-combined memory with `VICTORY_WC_BAR`: one buffer in the card's
         // memory that the CPU maps, no CPU's side, nothing sent, and what
-        // shaders write stays there ([`wc_bar`]).
+        // shaders write stays there ([`wc_bar`]). Always gated by `wc_bar_min`
+        // (`>= 1 MiB`) so small WC buffers the title reads back keep readback.
         if wc_bar()
+            && len >= wc_bar_min()
             && is_write_combined(key.0, len)
             && let Some((buffer, data)) = wc_mapped_for(size)
         {
@@ -5248,15 +5684,26 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             let gpu = unsafe { buffer.GetGPUVirtualAddress() };
             let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
             shadow.mapped = true;
-            *shadow.wc.get_mut() = 2;
             entry.shadow = Some(Arc::new(shadow));
             return entry.shadow.clone();
         }
         let (buffer, data) = host()?.shared_buffer(size)?;
         crate::host::name(&buffer, || format!("title buffer {:#x}+{len:#x}", key.0));
+        // Small `PAGE_GRAPHICS_COHERENT` / `PAGE_GRAPHICS_NOCACHE` buffers
+        // (<= `VICTORY_XMEM_COHERENT_HOST_KB`, default 64 KiB) are CPU+GPU
+        // readback buffers (queries, exposure, fences): keeping them in host
+        // shared memory avoids VRAM + staging duplication, GPU hash/compare
+        // dispatches, and extra PCIe readback waits.
+        let props = memory_props_of(key.0, len);
+        let keep_coherent_on_host = xmem_hints()
+            && (props & (memory_props::GPU_COHERENT | memory_props::GPU_NOCACHE)) != 0
+            && len <= coherent_host_max();
+        if keep_coherent_on_host {
+            XMEM_SKIPPED[3].fetch_add(1, Ordering::Relaxed);
+        }
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
-        let (buffer, card) = match card_for(size) {
+        let (buffer, card) = match if keep_coherent_on_host { None } else { card_for(size) } {
             Some(on_card) => {
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
                 tracing::info!(
@@ -5460,6 +5907,19 @@ pub(crate) fn small_buffer_in(address: u64, len: u64, most: u64) -> bool {
 /// the only place that has it. The CPU's side holds the bytes as they were
 /// last taken, and only dwords that changed since go up.
 pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
+    by_address_inner(Some(start), len, false)
+}
+
+/// Host-owned direct-push variant of [`by_address`] for [`crate::memory`]'s
+/// private directory and arenas: uses `Card::staging` (`shadow.data`) directly
+/// as the CPU backing store (zeroed) and uploads dirty byte runs via
+/// [`Shadow::push_direct`] / [`Shadow::push_direct_runs`] instead of OS
+/// write-watch scans and double copies.
+pub(crate) fn by_address_direct(len: u64) -> Option<Arc<Shadow>> {
+    by_address_inner(None, len, true)
+}
+
+fn by_address_inner(start: Option<u64>, len: u64, direct: bool) -> Option<Arc<Shadow>> {
     let host = host()?;
     if !cards() || !host.card_ready() {
         return None;
@@ -5475,6 +5935,10 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     });
     let room = host.video_memory().is_none_or(|[budget, used, ..]| used + len < budget / 100 * 97);
     let (staging, data) = host.shared_buffer(len)?;
+    if direct {
+        // SAFETY: `staging` is freshly mapped with at least `len` bytes.
+        unsafe { std::ptr::write_bytes(data, 0, len as usize) };
+    }
     let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
         host.uav_buffer(len)
     } else {
@@ -5484,6 +5948,7 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
         Some(buffer) => buffer,
         None => host.shared_buffer(len)?.0,
     };
+    let start = start.unwrap_or(data as u64);
     crate::host::name(&staging, || format!("title memory {start:#x}+{len:#x} by address, the CPU's side"));
     crate::host::name(&buffer, || format!("title memory {start:#x}+{len:#x} by address"));
     // (Counted down with the windows' on the card when it goes.)
@@ -5492,6 +5957,10 @@ pub(crate) fn by_address(start: u64, len: u64) -> Option<Arc<Shadow>> {
     let gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
+    shadow.direct = direct;
+    if direct {
+        *shadow.watched.get_mut() = NOT_WATCHED;
+    }
     shadow.changes_only.store(true, Ordering::Relaxed);
     shadow.card = Some(Card {
         staging,
@@ -5557,8 +6026,11 @@ fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Sha
     }
     // In place, if asked for and the window's memory can be opened: the
     // window is the title's own memory, with nothing to copy.
-    if let Some(placed) = crate::port::place_for(start, len, true).or_else(|| crate::inplace::place_for(start, len, true)) {
-        let shadow = Arc::new(Shadow::placed(placed, start, len, true));
+    if let Some((placed, track)) = crate::port::place_for(start, len, true)
+        .map(|p| (p, false))
+        .or_else(|| crate::inplace::place_for(start, len, true).map(|p| (p, true)))
+    {
+        let shadow = Arc::new(Shadow::placed(placed, start, len, true, track));
         note(&shadow);
         map.insert((start, len), shadow.clone());
         return Some(shadow);
@@ -5699,7 +6171,10 @@ pub(crate) fn exact_line(frames: f64) {
 
 #[cfg(test)]
 mod write_combined_tests {
-    use super::{is_write_combined, title_memory_write_combined, write_combined_freed};
+    use super::{
+        is_write_combined, memory_props, memory_props_of, title_memory_properties,
+        title_memory_protect_changed, title_memory_write_combined, write_combined_freed,
+    };
 
     /// A copy counts as write-combined only inside one such region, and not
     /// after the region is let go (part of it or the whole allocation).
@@ -5730,6 +6205,64 @@ mod write_combined_tests {
             !is_write_combined(other as u64, 0x1000),
             "the allocation released"
         );
+    }
+
+    /// Xbox GDK `xmem.h` properties: `GPU_READONLY`, `CPU_NOACCESS`,
+    /// `GPU_OPTIMAL`, `GPU_COHERENT`, `GPU_NOCACHE`, `GPU_RW` sub-range
+    /// overrides, `VirtualProtect` downgrades, and free cleanup.
+    #[test]
+    fn xmem_memory_properties_lifecycle_and_safety() {
+        let base = 0x7f40_0000_0000usize;
+        // 1. GPU_READONLY reservation (like GTA 6's 0x700000000 pool)
+        title_memory_properties(base, 0x100_0000, memory_props::GPU_READONLY);
+        let p = memory_props_of(base as u64 + 0x1000, 0x10000);
+        assert_ne!(p & memory_props::GPU_READONLY, 0);
+        // A sub-allocation with GPU_RW clears GPU_READONLY on overlap.
+        title_memory_properties(base + 0x2000, 0x4000, memory_props::GPU_RW);
+        assert_eq!(
+            memory_props_of(base as u64 + 0x1000, 0x10000) & memory_props::GPU_READONLY,
+            0,
+            "overlapping GPU_RW must clear GPU_READONLY"
+        );
+        assert_ne!(
+            memory_props_of(base as u64 + 0x20000, 0x10000) & memory_props::GPU_READONLY,
+            0,
+            "non-overlapping slice stays GPU_READONLY"
+        );
+        write_combined_freed(base, 0x100_0000);
+
+        // 2. WC + GPU_NOCACHE (like GTA 6's 0xdd2b00000+0x10000 protect=0x42404)
+        // must NEVER count as safe-to-skip write-combined.
+        let nocache = base + 0x200_0000;
+        title_memory_properties(
+            nocache,
+            0x10000,
+            memory_props::WRITE_COMBINED | memory_props::GPU_OPTIMAL | memory_props::GPU_NOCACHE,
+        );
+        assert!(
+            !is_write_combined(nocache as u64, 0x1000),
+            "GPU_NOCACHE must never skip readbacks"
+        );
+        write_combined_freed(nocache, 0);
+
+        // 3. Committed CPU_NOACCESS downgraded immediately by VirtualProtect(PAGE_READWRITE).
+        let noacc = base + 0x400_0000;
+        title_memory_properties(noacc, 0x10_0000, memory_props::CPU_NOACCESS | memory_props::GPU_OPTIMAL);
+        assert_ne!(memory_props_of(noacc as u64, 0x4000) & memory_props::CPU_NOACCESS, 0);
+        // VirtualProtect with PAGE_READWRITE (0x4) clears CPU_NOACCESS.
+        title_memory_protect_changed(noacc, 0x4000, 0x4);
+        assert_eq!(
+            memory_props_of(noacc as u64, 0x4000) & memory_props::CPU_NOACCESS,
+            0,
+            "VirtualProtect(PAGE_READWRITE) must clear CPU_NOACCESS"
+        );
+        assert_ne!(
+            memory_props_of(noacc as u64, 0x4000) & memory_props::GPU_OPTIMAL,
+            0,
+            "GPU_OPTIMAL survives VirtualProtect"
+        );
+        write_combined_freed(noacc, 0);
+        assert_eq!(memory_props_of(noacc as u64, 0x4000), 0);
     }
 }
 
@@ -5880,6 +6413,57 @@ mod window_tests {
             let (start, len) = window_of(address, end, g);
             assert!(start <= address && start + len >= end);
             assert!(start % g == 0 && len % g == 0);
+        }
+    }
+
+    #[test]
+    fn wc_bar_min_always_guards_small_wc_buffers() {
+        assert!(super::wc_bar_min() >= 1 << 20, "WC BAR must never drop readback on <1 MiB buffers");
+    }
+
+    #[test]
+    fn inplace_refresh_skips_defer_refresh_and_keeps_shadow_alive() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        if windows::core::Interface::cast::<windows::Win32::Graphics::Direct3D12::ID3D12Device13>(&host.device).is_err() {
+            return;
+        }
+        const LEN: usize = 64 << 10;
+        // SAFETY: private allocation owned by this test.
+        unsafe {
+            let base = windows_sys::Win32::System::Memory::VirtualAlloc(
+                std::ptr::null(),
+                LEN,
+                windows_sys::Win32::System::Memory::MEM_RESERVE | windows_sys::Win32::System::Memory::MEM_COMMIT,
+                windows_sys::Win32::System::Memory::PAGE_READWRITE,
+            );
+            assert!(!base.is_null());
+            let placed = crate::inplace::place_part(&host.device, base as u64, 4096).expect("placed");
+            crate::inplace::counted(false, 4096);
+            let shadow = std::sync::Arc::new(super::Shadow::placed(placed, base as u64, 4096, false, true));
+            let list = host.new_list().expect("host list");
+            // Calling refresh repeatedly must NOT push any Step::Refresh and must
+            // deduplicate the kept Arc<Shadow> once per list.
+            shadow.refresh(&list, base as u64, 1024);
+            shadow.refresh(&list, base as u64 + 1024, 1024);
+            let (steps, kept) = list.deferred_counts();
+            assert_eq!(steps, 0, "in-place refresh must not enqueue Step::Refresh");
+            assert_eq!(kept, 1, "in-place shadow kept once per list");
+            assert!(list.has_recorded_work(), "kept in-place shadow counts as recorded work");
+            // writing/copy_back_done remain zero-cost no-ops for in-place shadows.
+            shadow.writing(base as usize, 1024);
+            assert!(!shadow.writes_pending());
+            shadow.copy_back_done(&[(base as usize, base as usize + 1024)]);
+            list.close();
+            list.reset();
+            assert_eq!(list.deferred_counts(), (0, 0));
+            drop(shadow);
+            crate::inplace::title_memory_freeing(base as usize, LEN);
+            assert_ne!(
+                windows_sys::Win32::System::Memory::VirtualFree(base, 0, windows_sys::Win32::System::Memory::MEM_RELEASE),
+                0
+            );
         }
     }
 }

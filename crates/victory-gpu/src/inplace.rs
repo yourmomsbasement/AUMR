@@ -86,7 +86,29 @@ pub(crate) fn probe_level() -> u8 {
 /// call before such a call once it takes them over.
 pub(crate) fn level() -> u8 {
     static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *LEVEL.get_or_init(|| std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0))
+    *LEVEL.get_or_init(|| {
+        // Off by default: `OpenExistingHeapFromAddress1` places buffers in a
+        // cross-adapter system-RAM heap, which forces PCIe reads on shaders
+        // (~175 ms GPU frames when windows + hot buffers are placed in it).
+        // Opt-in via `VICTORY_INPLACE=1` (windows) or `2` (windows + small buffers).
+        std::env::var("VICTORY_INPLACE").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0)
+    })
+}
+
+/// Largest title buffer (in bytes) placed in private in-place slabs even when
+/// `VICTORY_CARD_BUFFERS_MIN_KB` marks it `big` (`VICTORY_INPLACE_MAX_KB`,
+/// default 256 KiB: covers ~95% of title buffers totaling ~23 MB inside GPU
+/// L2 cache while keeping large multi-MB streaming buffers in local VRAM).
+/// `0` restricts in-place buffers to `!big`.
+pub(crate) fn max_buffer_bytes() -> u64 {
+    static MAX: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("VICTORY_INPLACE_MAX_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(256)
+            .saturating_mul(1024)
+    })
 }
 
 /// The most title memory in place at once, in bytes
@@ -95,6 +117,60 @@ pub(crate) fn level() -> u8 {
 fn most() -> u64 {
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *MOST.get_or_init(|| std::env::var("VICTORY_INPLACE_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(4096) << 20)
+}
+
+/// Target size of a shared private-memory in-place slab (4 MiB): groups
+/// thousands of small title buffers into ~60-70 `OpenExistingHeapFromAddress1`
+/// heaps instead of opening one 1-3 ms heap per 4 KiB buffer.
+const SLAB_BYTES: u64 = 4 << 20;
+
+struct Slab {
+    device: usize,
+    start: u64,
+    end: u64,
+    heap: ID3D12Heap,
+}
+
+// SAFETY: D3D12 heaps are free-threaded.
+unsafe impl Send for Slab {}
+
+static SLABS: std::sync::Mutex<Vec<Slab>> = std::sync::Mutex::new(Vec::new());
+/// `[min_start, max_end)` of live slabs for lock-free fast rejection on free/protect.
+static SLAB_BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+/// `[live_slabs, live_slab_bytes]`.
+static SLAB_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+fn update_slab_bounds(slabs: &[Slab]) {
+    let lo = slabs.iter().map(|s| s.start).min().unwrap_or(0);
+    let hi = slabs.iter().map(|s| s.end).max().unwrap_or(0);
+    SLAB_BOUNDS[0].store(lo, Ordering::Relaxed);
+    SLAB_BOUNDS[1].store(hi, Ordering::Relaxed);
+}
+
+/// Fast lock-free check for whether any in-place buffers, windows, or slabs exist.
+pub(crate) fn has_any() -> bool {
+    STATS[0].load(Ordering::Relaxed) != 0
+        || STATS[2].load(Ordering::Relaxed) != 0
+        || SLAB_STATS[0].load(Ordering::Relaxed) != 0
+}
+
+/// Committed `MEM_PRIVATE | PAGE_READWRITE` region `[base, end)` holding
+/// `[at, at + len)`, if all of it lies in one such region.
+fn private_region_bounds(at: usize, len: usize) -> Option<(u64, u64)> {
+    // SAFETY: plain data filled in by the query.
+    let mut info: mem::MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid out pointer of the right size.
+    let n = unsafe { mem::VirtualQuery(at as *const c_void, &mut info, size_of_val(&info)) };
+    if n == 0
+        || info.State != mem::MEM_COMMIT
+        || info.Type != mem::MEM_PRIVATE
+        || info.Protect != mem::PAGE_READWRITE
+    {
+        return None;
+    }
+    let base = info.BaseAddress as usize;
+    let end = base.saturating_add(info.RegionSize);
+    (end >= at.saturating_add(len)).then_some((base as u64, end as u64))
 }
 
 /// In place now: windows and their bytes, title buffers and their bytes;
@@ -130,6 +206,55 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     Ok(Placed { buffer, heap, gpu, bias: start - at })
 }
 
+/// Opens the 64 KiB pages that hold title memory `[start, start + len)`
+/// inside a cached 4 MiB private-memory slab (or falls back to [`place_part`]
+/// if larger or straddling a slab boundary) and places one buffer over all of
+/// them. Cached slabs are released by [`title_memory_freeing`].
+pub(crate) fn place_in_slab(device: &ID3D12Device, start: u64, len: u64) -> Result<Placed, Option<windows::core::Error>> {
+    let at = start & !(K64 as u64 - 1);
+    let end = (start + len.max(1)).next_multiple_of(K64 as u64);
+    let bytes = end - at;
+    let dev_key = device.as_raw() as usize;
+    // Try shared 4 MiB slab when the aligned span fits inside one aligned slab.
+    let slab_lo = at & !(SLAB_BYTES - 1);
+    let slab_hi = slab_lo + SLAB_BYTES;
+    if bytes <= SLAB_BYTES && end <= slab_hi {
+        let mut slabs = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(slab) = slabs.iter().find(|s| s.device == dev_key && s.start <= at && end <= s.end) {
+            let heap = slab.heap.clone();
+            let offset = at - slab.start;
+            drop(slabs);
+            let buffer = place(device, &heap, offset, bytes).map_err(Some)?;
+            // SAFETY: a live buffer.
+            let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
+            return Ok(Placed { buffer, heap, gpu, bias: start - at });
+        }
+        let Some((reg_base, reg_end)) = private_region_bounds(at as usize, bytes as usize) else {
+            return Err(None);
+        };
+        let clamped_lo = slab_lo.max(reg_base.next_multiple_of(K64 as u64));
+        let clamped_hi = slab_hi.min(reg_end & !(K64 as u64 - 1));
+        if clamped_lo <= at && end <= clamped_hi {
+            let slab_len = clamped_hi - clamped_lo;
+            if SLAB_STATS[1].load(Ordering::Relaxed) + slab_len <= most() {
+                let heap = open(device, From::Part(clamped_lo as usize, slab_len as usize)).map_err(Some)?;
+                let offset = at - clamped_lo;
+                let buffer = place(device, &heap, offset, bytes).map_err(Some)?;
+                slabs.push(Slab { device: dev_key, start: clamped_lo, end: clamped_hi, heap: heap.clone() });
+                SLAB_STATS[0].fetch_add(1, Ordering::Relaxed);
+                SLAB_STATS[1].fetch_add(slab_len, Ordering::Relaxed);
+                update_slab_bounds(&slabs);
+                drop(slabs);
+                // SAFETY: a live buffer.
+                let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
+                return Ok(Placed { buffer, heap, gpu, bias: start - at });
+            }
+        }
+        drop(slabs);
+    }
+    place_part(device, start, len)
+}
+
 /// Title memory `[start, start + len)` in place, for a window outside
 /// buffers or a title buffer, if [`level`] asks for it and the memory can
 /// be opened; `None` leaves the caller to make a copy, as before.
@@ -147,7 +272,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
         return None;
     }
     let host = crate::host::host()?;
-    match place_part(&host.device, start, len) {
+    match place_in_slab(&host.device, start, len) {
         Ok(placed) => {
             let at = if window { 0 } else { 2 };
             STATS[at].fetch_add(1, Ordering::Relaxed);
@@ -184,18 +309,42 @@ pub(crate) fn gone(window: bool, bytes: u64) {
 
 /// Title memory `[at, at + len)` is about to show something else, or the
 /// title is about to decommit, free or protect it: what is in place there
-/// is let go (the tables forget it; its heap goes when the last list and
-/// slot that hold it do). Called for memory the runtime maps anew; for
-/// the runtime to call before the title's own `VirtualFree` once it takes
-/// that call over.
+/// (and any overlapping cached private slab) is removed, flights are settled
+/// and retired objects flushed if anything overlapped, and the heaps are
+/// dropped immediately so `VirtualFree` / `VirtualProtect` succeeds.
 pub fn title_memory_freeing(at: usize, len: usize) {
     // Renderer port 1's regions there: no longer what the title shows.
     crate::port::forget(at, len);
-    if STATS[0].load(Ordering::Relaxed) + STATS[2].load(Ordering::Relaxed) == 0 {
+    if len == 0 || !has_any() {
         return;
     }
-    let gone = crate::shadow::in_place_let_go(at as u64, len as u64);
-    STATS[7].fetch_add(gone, Ordering::Relaxed);
+    let (from, to) = (at as u64, (at as u64).saturating_add(len as u64));
+    let mut dropped_slabs: Vec<Slab> = Vec::new();
+    let hi = SLAB_BOUNDS[1].load(Ordering::Relaxed);
+    if hi > from && SLAB_BOUNDS[0].load(Ordering::Relaxed) < to {
+        let mut slabs = SLABS.lock().unwrap_or_else(|e| e.into_inner());
+        let mut i = 0;
+        while i < slabs.len() {
+            if slabs[i].start < to && slabs[i].end > from {
+                let removed = slabs.swap_remove(i);
+                SLAB_STATS[0].fetch_sub(1, Ordering::Relaxed);
+                SLAB_STATS[1].fetch_sub(removed.end - removed.start, Ordering::Relaxed);
+                dropped_slabs.push(removed);
+            } else {
+                i += 1;
+            }
+        }
+        if !dropped_slabs.is_empty() {
+            update_slab_bounds(&slabs);
+        }
+    }
+    let dropped_shadows = crate::shadow::in_place_let_go_now(from, len as u64);
+    if !dropped_slabs.is_empty() || !dropped_shadows.is_empty() {
+        STATS[7].fetch_add(dropped_shadows.len() as u64, Ordering::Relaxed);
+        crate::host::flush_for_freeing();
+        drop(dropped_shadows);
+        drop(dropped_slabs);
+    }
 }
 
 /// The line of what is in place, every ten seconds while [`level`] is on.
@@ -207,13 +356,18 @@ fn say() {
         return;
     }
     let s: Vec<u64> = STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect();
+    let (slabs, slab_bytes) = (SLAB_STATS[0].load(Ordering::Relaxed), SLAB_STATS[1].load(Ordering::Relaxed));
     tracing::info!(
-        "title memory in place: {} windows {} MB, {} title buffers {} MB (no copy, no refresh, no copy-back); turned down: {} view memory or not private memory committed whole, \
-         {} refused by the host, {} over VICTORY_INPLACE_MB; {} let go because their memory changed",
+        "title memory in place (VICTORY_INPLACE={}, max {} KiB): {} windows {} MB, {} title buffers {} MB in {} slabs ({} MB) (no copy, no refresh, no copy-back); \
+         turned down: {} view/non-private, {} refused by host, {} over VICTORY_INPLACE_MB; {} let go",
+        level(),
+        max_buffer_bytes() >> 10,
         s[0],
         s[1] >> 20,
         s[2],
         s[3] >> 20,
+        slabs,
+        slab_bytes >> 20,
         s[4],
         s[5],
         s[6],
@@ -1520,6 +1674,96 @@ pub(crate) mod tests {
             assert!(text.contains("census,   view memory, one run of a section (one placed buffer): 1 of"), "{text}");
             views_gone(view as usize, 3 * K64);
             mem::VirtualFree(base as *mut c_void, 0, mem::MEM_RELEASE);
+        }
+    }
+
+    /// Probes the live host GPU for both ReBAR (`D3D12_HEAP_TYPE_GPU_UPLOAD`)
+    /// and zero-copy in-place heaps (`OpenExistingHeapFromAddress1`).
+    #[test]
+    fn host_gpu_upload_and_inplace_probe() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        let gpu_upload = host.mapped_card_memory();
+        let gpu_upload_alloc = if gpu_upload {
+            host.mapped_card_buffer(64 << 10, true).is_some()
+        } else {
+            false
+        };
+        let has_dev13 = host.device.cast::<ID3D12Device13>().is_ok();
+        let probe_res = if has_dev13 {
+            Some(probe(&host.device, &|| None, 4))
+        } else {
+            None
+        };
+        eprintln!(
+            "HOST PROBE: GPUUploadHeapSupported={gpu_upload}, alloc_ok={gpu_upload_alloc}, ID3D12Device13={has_dev13}"
+        );
+        if let Some(p) = probe_res {
+            for line in &p.lines {
+                eprintln!("HOST INPLACE: {line}");
+            }
+        }
+    }
+
+    /// Live GPU test: multiple small private buffers in the same 4 MiB slab
+    /// share a single `OpenExistingHeapFromAddress1` heap, see live CPU writes
+    /// and GPU compute UAV writes directly, and release cleanly before
+    /// `VirtualProtect` / `VirtualFree`.
+    #[test]
+    fn slab_pooled_inplace_buffers_share_one_heap_and_release_before_virtual_free() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        if host.device.cast::<ID3D12Device13>().is_err() {
+            return;
+        }
+        const LEN: usize = 512 << 10;
+        // SAFETY: private write-watched allocation owned exclusively by this test.
+        unsafe {
+            let base = mem::VirtualAlloc(
+                std::ptr::null(),
+                LEN,
+                mem::MEM_RESERVE | mem::MEM_COMMIT | MEM_WRITE_WATCH,
+                mem::PAGE_READWRITE,
+            ) as *mut u8;
+            assert!(!base.is_null());
+            let addr = base as u64;
+            let a = place_in_slab(&host.device, addr + 0x100, 4096).expect("first buffer placed in slab");
+            let b = place_in_slab(&host.device, addr + 2 * K64 as u64 + 0x200, 4096).expect("second buffer placed in slab");
+            // Both buffers lie inside one 4 MiB aligned slab unless `base` straddles
+            // a 4 MiB boundary (handle both cleanly).
+            let same_slab = (addr & !(SLAB_BYTES - 1)) == ((addr + 2 * K64 as u64) & !(SLAB_BYTES - 1));
+            if same_slab {
+                assert_eq!(a.heap.as_raw(), b.heap.as_raw(), "buffers in one 4 MiB slab must share one heap");
+            }
+            assert_eq!(a.bias, 0x100);
+            assert_eq!(b.bias, 0x200);
+            // Live CPU -> GPU read + GPU compute UAV write -> CPU read, zero copies.
+            let mut rig = Rig::new(&host.device).expect("rig");
+            let words_a = (addr + 0x100) as *mut u32;
+            words_a.write(17);
+            words_a.add(1).write(25);
+            words_a.add(2).write(0);
+            rig.shade(a.gpu).expect("compute shader UAV write on slab buffer");
+            assert_eq!(words_a.add(2).read(), 42, "GPU UAV write visible directly in CPU memory");
+            let got_b_before = [0xABu8; 64];
+            std::ptr::copy_nonoverlapping(got_b_before.as_ptr(), (addr + 2 * K64 as u64 + 0x200) as *mut u8, 64);
+            let fetched = rig.fetch(&b.buffer, b.bias, 64).expect("fetch from second slab buffer");
+            assert_eq!(fetched.as_slice(), &got_b_before, "GPU reads live CPU writes from second buffer in same slab");
+            drop((a, b));
+            title_memory_freeing(base as usize, LEN);
+            let mut old = 0u32;
+            assert_ne!(
+                mem::VirtualProtect(base.cast(), LEN, mem::PAGE_READONLY, &mut old),
+                0,
+                "VirtualProtect must succeed after title_memory_freeing releases the slab heap"
+            );
+            assert_ne!(
+                mem::VirtualFree(base.cast(), 0, mem::MEM_RELEASE),
+                0,
+                "VirtualFree must succeed after title_memory_freeing releases the slab heap"
+            );
         }
     }
 }

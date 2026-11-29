@@ -219,13 +219,28 @@ pub(crate) struct Ready {
     pub(crate) base: u32,
 }
 
+/// Whether `memory.rs`'s private directory (128 MiB) and arenas (64 MiB each)
+/// write directly into `Shadow`'s CPU staging buffer and push dirty byte runs
+/// without OS `GetWriteWatch` scans or `Step::Refresh` flushes
+/// (`VICTORY_DIRECT_MEMORY=0` restores the legacy `upload::reserve` path).
+fn direct_memory() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DIRECT_MEMORY").is_none_or(|v| v != "0"))
+}
+
 impl Memory {
     fn new() -> Option<Memory> {
         let host = host()?;
         let bytes = u64::from(MEMORY_PAGES) * 8;
-        // Zeroed, and watched for writes as the title's memory is.
-        let entries = crate::upload::reserve(bytes as usize)?;
-        let directory = crate::shadow::by_address(entries as u64, bytes)?;
+        let (entries, directory) = if direct_memory() {
+            let directory = crate::shadow::by_address_direct(bytes)?;
+            (directory.cpu_ptr() as *mut u32, directory)
+        } else {
+            // Zeroed, and watched for writes as the title's memory is.
+            let entries = crate::upload::reserve(bytes as usize)?;
+            let directory = crate::shadow::by_address(entries as u64, bytes)?;
+            (entries as *mut u32, directory)
+        };
         crate::host::name(&directory.buffer, || "title memory by address: directory".into());
         let (faults, data) = host.shared_buffer(u64::from(MEMORY_FAULTS) * 4)?;
         crate::host::name(&faults, || "title memory by address: faults".into());
@@ -233,9 +248,12 @@ impl Memory {
         unsafe { std::ptr::write_bytes(data, 0, MEMORY_FAULTS as usize * 4) };
         // SAFETY: a live buffer.
         let gpu = unsafe { faults.GetGPUVirtualAddress() };
-        tracing::info!("title memory by address: a shader reads or writes through raw addresses");
+        tracing::info!(
+            direct = directory.is_direct(),
+            "title memory by address: a shader reads or writes through raw addresses"
+        );
         Some(Memory {
-            directory: (entries as *mut u32, directory),
+            directory: (entries, directory),
             faults: (faults, data.cast::<u32>(), gpu),
             copies: Vec::new(),
             numbers: HashMap::new(),
@@ -266,6 +284,37 @@ impl Memory {
         debug_assert!(page < u64::from(MEMORY_PAGES));
         // SAFETY: inside the directory.
         unsafe { self.directory.0.add(page as usize * 2) }
+    }
+
+    /// Writes a directory entry (`fill`) and marks its 8 bytes dirty when
+    /// using a direct-push directory.
+    fn fill_entry(&self, page: u64, n: usize, offset: u64) {
+        fill(self.entry(page), n, offset);
+        if self.directory.1.is_direct() {
+            let byte = page as usize * 8;
+            self.directory.1.push_direct(byte, byte + 8);
+        }
+    }
+
+    /// Writes a read-only directory entry (`close`) and marks its 8 bytes dirty
+    /// when using a direct-push directory.
+    fn close_entry(&self, page: u64, n: usize, offset: u64) {
+        close(self.entry(page), n, offset);
+        if self.directory.1.is_direct() {
+            let byte = page as usize * 8;
+            self.directory.1.push_direct(byte, byte + 8);
+        }
+    }
+
+    /// Clears a directory entry to 0 and marks its 4 bytes dirty when using a
+    /// direct-push directory.
+    fn clear_entry(&self, page: u64) {
+        // SAFETY: an entry of the directory, under the mutex.
+        unsafe { self.entry(page).write_volatile(0) };
+        if self.directory.1.is_direct() {
+            let byte = page as usize * 8;
+            self.directory.1.push_direct(byte, byte + 4);
+        }
     }
 
     /// The place in `copies` of the copy that holds `page`, if one does.
@@ -343,17 +392,17 @@ impl Memory {
                 let (first, len) = shadow.span();
                 let mut at = first.next_multiple_of(PAGE);
                 while at + PAGE <= first + len && at / PAGE < u64::from(MEMORY_PAGES) - 1 {
-                    let entry = self.entry(at / PAGE);
+                    let p = at / PAGE;
                     // SAFETY: an entry of the directory.
-                    if unsafe { entry.read() } == 0 {
-                        close(entry, n, at - first);
+                    if unsafe { self.entry(p).read() } == 0 {
+                        self.close_entry(p, n, at - first);
                     }
                     at += PAGE;
                 }
             }
             // SAFETY: as above.
             if unsafe { self.entry(page).read() } == 0 {
-                close(self.entry(page), n, start - shadow.span().0);
+                self.close_entry(page, n, start - shadow.span().0);
             }
             return true;
         }
@@ -364,7 +413,7 @@ impl Memory {
                 && let Some(n) = self.number(shadow)
             {
                 self.windows += 1;
-                fill(self.entry(page), n, 0);
+                self.fill_entry(page, n, 0);
                 return true;
             }
             return false;
@@ -390,11 +439,23 @@ impl Memory {
 
     /// Another arena's pages.
     fn another(&mut self) -> bool {
-        let Some(at) = crate::upload::reserve(ARENA as usize) else {
-            return false;
-        };
-        let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
-            return false;
+        let (n, at) = if direct_memory() {
+            let Some(shadow) = crate::shadow::by_address_direct(ARENA) else {
+                return false;
+            };
+            let at = shadow.cpu_ptr() as usize;
+            let Some(n) = self.number(shadow) else {
+                return false;
+            };
+            (n, at)
+        } else {
+            let Some(at) = crate::upload::reserve(ARENA as usize) else {
+                return false;
+            };
+            let Some(n) = crate::shadow::by_address(at as u64, ARENA).and_then(|s| self.number(s)) else {
+                return false;
+            };
+            (n, at)
         };
         self.arenas.push((n, at));
         // The lowest first.
@@ -406,7 +467,8 @@ impl Memory {
     fn hold(&mut self, page: u64, at: usize, copy: usize) {
         self.pages.insert(page, Held { at, copy, taken: 0, looked: u64::MAX, born: self.frame, owners: 0, theirs: false });
         self.order.push(page);
-        fill(self.entry(page), copy, at as u64 - self.copies[copy].span().0);
+        let offset = at as u64 - self.copies[copy].span().0;
+        self.fill_entry(page, copy, offset);
     }
 
     /// The packed structure at `address` is gone: the pages it alone had are
@@ -419,11 +481,11 @@ impl Memory {
             if held.owners == 0 && held.theirs {
                 self.free.push((held.copy, held.at));
                 self.pages.remove(&page);
-                // SAFETY: an entry of the directory, under the mutex.
-                unsafe { self.entry(page).write_volatile(0) };
+                self.clear_entry(page);
             }
         }
         self.stats.gone += 1;
+        crate::dxr::mirror::evict_blas(address);
     }
 
     /// Whether the packed structure at `address` is still in title memory.
@@ -482,7 +544,7 @@ impl Memory {
         );
         for page in first.div_ceil(PAGE)..(first + len) / PAGE {
             if self.copy_of(page) == Some(n) {
-                fill(self.entry(page), n, page * PAGE - first);
+                self.fill_entry(page, n, page * PAGE - first);
             }
         }
     }
@@ -528,15 +590,25 @@ impl Memory {
             }
             let never = std::mem::replace(&mut held.taken, now.max(1)) == 0;
             let shadow = &self.copies[held.copy];
+            let direct = shadow.is_direct();
             let base = held.at - shadow.span().0 as usize;
             let mut title = [0u8; PIECE];
+            let mut runs = Vec::new();
             for piece in (0..PAGE as usize).step_by(PIECE) {
                 let from = (page * PAGE) as usize + piece;
                 // (Pages that are not there read as zeros.)
                 crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, PIECE, false);
                 // SAFETY: a page of an arena of ours, under the mutex.
                 let ours = unsafe { std::slice::from_raw_parts_mut((held.at + piece) as *mut u8, PIECE) };
-                self.stats.changed += merge(&title, ours, never) as u64 * 4;
+                if direct && !never {
+                    runs.clear();
+                    self.stats.changed += merge_runs(&title, ours, &mut runs) as u64 * 4;
+                    if !runs.is_empty() {
+                        shadow.push_direct_runs(runs.iter().map(|&(a, b)| (base + piece + a, base + piece + b)));
+                    }
+                } else {
+                    self.stats.changed += merge(&title, ours, never) as u64 * 4;
+                }
             }
             if never {
                 shadow.resend(base, base + PAGE as usize);
@@ -590,6 +662,7 @@ impl Memory {
         if !self.packed.contains_key(&address) {
             self.packed.insert(address, Packed { frame: self.frame, len, header });
             self.packed_order.push(address);
+            crate::dxr::mirror::note_packed_blas(address);
             for page in page..=last {
                 let new = self.copy_of(page).is_none();
                 if new && !self.place(page) {
@@ -625,7 +698,9 @@ impl Memory {
             return false;
         };
         self.hold(page, at, copy);
-        crate::watch::wrote(self.entry(page) as usize, 8);
+        if !self.directory.1.is_direct() {
+            crate::watch::wrote(self.entry(page) as usize, 8);
+        }
         self.take(page, 0, PAGE as usize, true);
         true
     }
@@ -636,17 +711,27 @@ impl Memory {
     fn take(&mut self, page: u64, from: usize, to: usize, whole: bool) {
         let Some(held) = self.pages.get(&page) else { return };
         let shadow = &self.copies[held.copy];
+        let direct = shadow.is_direct();
         let base = held.at - shadow.span().0 as usize;
         let mut title = [0u8; PIECE];
+        let mut runs = Vec::new();
         let mut at = from;
         while at < to {
             let n = (PIECE - at % PIECE).min(to - at);
             crate::host::copy_mapped(title.as_mut_ptr(), (page as usize * PAGE as usize + at) as *const u8, n, false);
             // SAFETY: a page of an arena of ours, under the mutex.
             let ours = unsafe { std::slice::from_raw_parts_mut((held.at + at) as *mut u8, n) };
-            if *ours != title[..n] {
+            if direct && !whole {
+                runs.clear();
+                merge_runs_slice(&title[..n], ours, &mut runs);
+                if !runs.is_empty() {
+                    shadow.push_direct_runs(runs.iter().map(|&(a, b)| (base + at + a, base + at + b)));
+                }
+            } else if *ours != title[..n] {
                 ours.copy_from_slice(&title[..n]);
-                crate::watch::wrote(held.at + at, n);
+                if !direct {
+                    crate::watch::wrote(held.at + at, n);
+                }
             }
             at += n;
         }
@@ -715,9 +800,12 @@ impl Memory {
         let words = unsafe { std::slice::from_raw_parts(from as *const u64, len / 8) };
         let mut seen = std::collections::HashSet::new();
         for &word in words {
-            if word & 0xFF == 0 && (1 << 32..1 << 37).contains(&word) && seen.insert(word / PAGE) && self.map(word / PAGE) {
-                let page = word / PAGE;
-                self.bring(page, page + 1);
+            if word & 0xFF == 0 && (1 << 32..1 << 37).contains(&word) {
+                crate::dxr::mirror::note_tlas_blas(word);
+                if seen.insert(word / PAGE) && self.map(word / PAGE) {
+                    let page = word / PAGE;
+                    self.bring(page, page + 1);
+                }
             }
         }
     }
@@ -743,12 +831,23 @@ impl Memory {
 
     /// Every copy is brought up to date when `list` is submitted, after what
     /// it deferred so far (once until a copy of the title's intervenes).
+    /// Direct-push directory/arenas only need `keep_shadow` (no `Step::Refresh`
+    /// and no OS write-watch scan) because every host write pushes dirty byte
+    /// runs directly to `TOUCHED` for `Host::card_before`.
     fn bring_up(&self, list: &HostList) {
-        let (start, len) = self.directory.1.span();
-        self.directory.1.refresh(list, start, len);
+        if self.directory.1.is_direct() {
+            list.keep_shadow(&self.directory.1);
+        } else {
+            let (start, len) = self.directory.1.span();
+            self.directory.1.refresh(list, start, len);
+        }
         for shadow in &self.copies {
-            let (start, len) = shadow.span();
-            shadow.refresh(list, start, len);
+            if shadow.is_direct() {
+                list.keep_shadow(shadow);
+            } else {
+                let (start, len) = shadow.span();
+                shadow.refresh(list, start, len);
+            }
         }
     }
 
@@ -888,6 +987,127 @@ fn merge(title: &[u8; PIECE], ours: &mut [u8], never: bool) -> usize {
     changed
 }
 
+/// Like [`merge`] for `!never`, also appending coalesced `[from, to)` changed
+/// dword byte spans into `runs` so a direct-push arena uploads only the
+/// mutated dwords without overwriting GPU-built neighbors in VRAM.
+fn merge_runs(title: &[u8; PIECE], ours: &mut [u8], runs: &mut Vec<(usize, usize)>) -> usize {
+    merge_runs_slice(title.as_slice(), ours, runs)
+}
+
+fn merge_runs_slice(title: &[u8], ours: &mut [u8], runs: &mut Vec<(usize, usize)>) -> usize {
+    debug_assert_eq!(title.len(), ours.len());
+    if ours == title {
+        return 0;
+    }
+    let mut changed = 0usize;
+    let mut run_start: Option<usize> = None;
+    let full = title.len() & !3;
+    let mut off = 0usize;
+    while off < full {
+        if title[off..off + 4] != ours[off..off + 4] {
+            ours[off..off + 4].copy_from_slice(&title[off..off + 4]);
+            changed += 1;
+            if run_start.is_none() {
+                run_start = Some(off);
+            }
+        } else if let Some(s) = run_start.take() {
+            runs.push((s, off));
+        }
+        off += 4;
+    }
+    if full < title.len() {
+        let mut tail_changed = false;
+        for i in full..title.len() {
+            if title[i] != ours[i] {
+                ours[i] = title[i];
+                tail_changed = true;
+            }
+        }
+        if tail_changed {
+            changed += 1;
+            let s = run_start.take().unwrap_or(full);
+            runs.push((s, title.len()));
+        } else if let Some(s) = run_start.take() {
+            runs.push((s, full));
+        }
+    } else if let Some(s) = run_start.take() {
+        runs.push((s, full));
+    }
+    changed
+}
+
+/// Returns a snapshot of all currently tracked packed static BLAS addresses so
+/// `dxr::mirror` can warm its hardware BLAS cache even for structures that
+/// streamed in before the first trace dispatch.
+pub(crate) fn packed_snapshot() -> Vec<u64> {
+    let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    guard.as_ref().map_or_else(Vec::new, |m| m.packed.keys().copied().collect())
+}
+
+/// Locates a title address inside either an existing title buffer's host copy
+/// or a contiguous run of 64 KiB pages in a `memory.rs` arena, returning
+/// `(gpu_buffer, byte_offset, contiguous_bytes, packed_header_hash)`.
+/// Used by `dxr::mirror` to read RDNA2 BLAS/TLAS headers directly on the GPU
+/// with zero CPU readback.
+pub(crate) fn locate(address: u64) -> Option<(ID3D12Resource, u32, u32, u64)> {
+    // Check `memory.rs` arenas first so unpacked BLASes held in arena pages
+    // always resolve to their GPU arena copy (with exact `packed.len` and
+    // header hash) rather than any loose CPU window.
+    {
+        let guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(m) = guard.as_ref()
+            && let Some(first) = m.pages.get(&(address / PAGE))
+        {
+            let first_page = address / PAGE;
+            let shadow = &m.copies[first.copy];
+            let (arena_start, arena_len) = shadow.span();
+            let page_off = address % PAGE;
+            if let Some(base_off) = (first.at as u64)
+                .checked_sub(arena_start)
+                .and_then(|o| o.checked_add(page_off))
+                && base_off < arena_len
+                && base_off <= u32::MAX as u64
+            {
+                // Measure how many consecutive 64 KiB title pages are physically contiguous
+                // in this same arena copy so the GPU never reads past the structure.
+                let mut contiguous = PAGE - page_off;
+                let mut prev_at = first.at;
+                let mut cur_page = first_page + 1;
+                let max_limit = m.packed.get(&address).map_or(BUILT, |p| p.len);
+                while contiguous < max_limit {
+                    let Some(next) = m.pages.get(&cur_page) else {
+                        break;
+                    };
+                    if next.copy != first.copy || next.at != prev_at + PAGE as usize {
+                        break;
+                    }
+                    contiguous += PAGE;
+                    prev_at = next.at;
+                    cur_page += 1;
+                }
+                let avail = contiguous.min(arena_len - base_off).min(max_limit).min(u32::MAX as u64) as u32;
+                let header_hash = m.packed.get(&address).map_or(0, |p| p.header);
+                return Some((shadow.buffer.clone(), base_off as u32, avail, header_hash));
+            }
+        }
+    }
+    // Use `peek` (never `find`) so addresses outside existing title buffers
+    // do not create stale 4 MiB loose windows.
+    if let Some(shadow) = crate::shadow::peek(address, 64) {
+        let off = shadow.offset(address);
+        let left = shadow.left(address);
+        if off <= u32::MAX as u64 {
+            return Some((
+                shadow.buffer.clone(),
+                off as u32,
+                left.min(u32::MAX as u64) as u32,
+                0,
+            ));
+        }
+    }
+    None
+}
+
 /// Before a draw whose shader reads title memory by address: what its
 /// root arguments name is made ready (`addresses`: its root views, of them
 /// `written` those it writes; `constants`: its root constants, see the
@@ -915,6 +1135,7 @@ pub(crate) fn ready(
         m.take_faults();
         m.look_again();
         m.report();
+        crate::dxr::mirror::tick(frame);
         #[cfg(feature = "diagnostics")]
         m.trace.look(frame);
     }
@@ -984,7 +1205,9 @@ pub(crate) fn ready(
                     m.land(at);
                 }
             });
-            m.bring_up(list);
+            if !direct_memory() {
+                m.bring_up(list);
+            }
         }
         if builds && written.contains(&at) && list.first_use(usize::MAX - (4 << 33) - (at >> 2 & 0x7FFF_FFFF) as usize) {
             if let Some((start, len)) = crate::shadow::in_buffer(at, 1)
@@ -1288,6 +1511,33 @@ mod tests {
         title[41] = 8;
         assert_eq!(merge(&title, &mut ours, false), 1);
         assert_eq!(ours, title);
+    }
+
+    #[test]
+    fn merge_runs_tracks_exact_changed_dword_spans() {
+        let mut title = [0u8; PIECE];
+        let mut ours = vec![0u8; PIECE];
+        let mut runs = Vec::new();
+        // Identical: zero runs.
+        assert_eq!(merge_runs(&title, &mut ours, &mut runs), 0);
+        assert!(runs.is_empty());
+
+        // Two adjacent changed dwords (bytes 8..16) and a separate dword (bytes 40..44) and tail dword (4092..4096).
+        title[9] = 0xAA;
+        title[12] = 0xBB;
+        title[41] = 0xCC;
+        title[PIECE - 1] = 0xDD;
+        assert_eq!(merge_runs(&title, &mut ours, &mut runs), 4);
+        assert_eq!(ours, title);
+        assert_eq!(runs, vec![(8, 16), (40, 44), (PIECE - 4, PIECE)]);
+
+        // Unaligned tail slice.
+        let src = [1u8, 2, 3, 4, 5, 6];
+        let mut dst = [1u8, 2, 3, 4, 5, 9];
+        runs.clear();
+        assert_eq!(merge_runs_slice(&src, &mut dst, &mut runs), 1);
+        assert_eq!(dst, src);
+        assert_eq!(runs, vec![(4, 6)]);
     }
 
     #[test]

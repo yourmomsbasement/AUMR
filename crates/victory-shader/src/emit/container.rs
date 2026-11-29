@@ -165,6 +165,10 @@ pub(crate) struct Psv<'a> {
 
 /// `PSV0` with runtime info version 2 (validator 1.6).
 pub(crate) fn psv(p: &Psv) -> Vec<u8> {
+    psv_with_payload(p, super::shader::mesh_payload_bytes())
+}
+
+fn psv_with_payload(p: &Psv, mesh_payload: u32) -> Vec<u8> {
     let vectors = |els: &[SigElement]| {
         els.iter()
             .filter_map(|e| e.row)
@@ -204,6 +208,11 @@ pub(crate) fn psv(p: &Psv) -> Vec<u8> {
     info[32] = out_vectors as u8;
     if let Some((mesh, shared)) = p.mesh {
         info[0..4].copy_from_slice(&shared.to_le_bytes());
+        // MSInfo.PayloadSizeInBytes: what an amplification stage in front
+        // must send (D3D12 refuses every launch-stage pipeline while this
+        // stays 0: "The output size of the Amplification shader (4) doesn't
+        // match the input payload size for the mesh shader (0)").
+        info[8..12].copy_from_slice(&mesh_payload.to_le_bytes());
         info[12..14].copy_from_slice(&(mesh.max_vertices as u16).to_le_bytes());
         info[14..16].copy_from_slice(&(mesh.max_primitives as u16).to_le_bytes());
         info[26] = vectors(p.prims) as u8;
@@ -488,5 +497,35 @@ mod tests {
             .map(|b| format!("{b:02x}"))
             .collect();
         assert_eq!(hex, "900150983cd24fb0d6963f7d28e17f72");
+    }
+
+    #[test]
+    fn mesh_psv_writes_payload_size_at_bytes_8_to_12() {
+        let p = Psv {
+            stage: 13,
+            flag: false,
+            inputs: &[],
+            outputs: &[],
+            prims: &[],
+            mesh: Some((
+                super::super::shader::Mesh {
+                    max_vertices: 64,
+                    max_primitives: 126,
+                    topology: 2,
+                },
+                1024,
+            )),
+            geometry: None,
+            bindings: &[],
+            threads: [32, 1, 1],
+            wave_size: Some(32),
+        };
+        let bytes = psv_with_payload(&p, 4);
+        // First 4 bytes are runtime info size (48), followed by `info[0..48]`.
+        assert_eq!(u32::from_le_bytes(bytes[0..4].try_into().unwrap()), 48);
+        assert_eq!(u32::from_le_bytes(bytes[4..8].try_into().unwrap()), 1024);
+        assert_eq!(u32::from_le_bytes(bytes[12..16].try_into().unwrap()), 4);
+        let zero = psv_with_payload(&p, 0);
+        assert_eq!(u32::from_le_bytes(zero[12..16].try_into().unwrap()), 0);
     }
 }

@@ -171,6 +171,68 @@ std::arch::global_asm!(
     "vzeroupper",
     "xor eax, eax",
     "ret",
+    ".globl victory_safe_diff_copy",
+    ".globl victory_safe_diff_at",
+    ".globl victory_safe_diff_after",
+    ".globl victory_safe_diff_failed",
+    // rcx dst (CPU-cached staging), rdx src (title memory), r8 len,
+    // r9 bounds (*mut [usize; 2] = [first_diff, last_diff_end]).
+    // Single-pass AVX2 diff-and-copy: writes only differing 32-byte blocks
+    // (and differing tail bytes) into dst and tracks the tight [lo, hi) span.
+    // Pure leaf using only volatile registers; faults in [at, after) jump to failed.
+    "victory_safe_diff_copy:",
+    "xor r10, r10",
+    "mov r11, -1",
+    "mov qword ptr [r9 + 8], 0",
+    "cmp r8, 32",
+    "jb 3f",
+    "victory_safe_diff_at:",
+    "1:",
+    "vmovdqu ymm0, ymmword ptr [rdx + r10]",
+    "vpcmpeqb ymm1, ymm0, ymmword ptr [rcx + r10]",
+    "vpmovmskb eax, ymm1",
+    "cmp eax, -1",
+    "je 2f",
+    "vmovdqu ymmword ptr [rcx + r10], ymm0",
+    "cmp r11, -1",
+    "jne 6f",
+    "mov r11, r10",
+    "6:",
+    "lea rax, [r10 + 32]",
+    "mov qword ptr [r9 + 8], rax",
+    "2:",
+    "add r10, 32",
+    "sub r8, 32",
+    "cmp r8, 32",
+    "jae 1b",
+    "3:",
+    "test r8, r8",
+    "jz 5f",
+    "4:",
+    "mov al, byte ptr [rdx + r10]",
+    "cmp al, byte ptr [rcx + r10]",
+    "je 7f",
+    "mov byte ptr [rcx + r10], al",
+    "cmp r11, -1",
+    "jne 8f",
+    "mov r11, r10",
+    "8:",
+    "lea rax, [r10 + 1]",
+    "mov qword ptr [r9 + 8], rax",
+    "7:",
+    "inc r10",
+    "dec r8",
+    "jnz 4b",
+    "victory_safe_diff_after:",
+    "5:",
+    "vzeroupper",
+    "mov qword ptr [r9], r11",
+    "mov eax, 1",
+    "ret",
+    "victory_safe_diff_failed:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
 );
 
 unsafe extern "system" {
@@ -190,6 +252,10 @@ unsafe extern "system" {
     fn victory_safe_changed_at();
     fn victory_safe_changed_after();
     fn victory_safe_changed_failed();
+    fn victory_safe_diff_copy(dst: *mut u8, src: *const u8, len: usize, bounds: *mut [usize; 2]) -> u32;
+    fn victory_safe_diff_at();
+    fn victory_safe_diff_after();
+    fn victory_safe_diff_failed();
 }
 
 /// The records of 32 bytes at `title` (`records` of them) that differ from
@@ -401,6 +467,33 @@ pub(crate) unsafe fn copy(dst: *mut u8, src: *const u8, len: usize) -> bool {
     unsafe { victory_safe_copy(dst, src, len) != 0 }
 }
 
+/// Single-pass AVX2 diff-and-copy from title memory `src` into CPU-cached host
+/// staging `dst` (`len` bytes). Writes only differing chunks into `dst` and
+/// returns:
+/// - `Some(None)` if `src` and `dst` are already identical (zero writes)
+/// - `Some(Some((lo, hi)))` covering all bytes written to `dst`
+/// - `None` if a fault occurred reading `src` (caller falls back to full copy)
+///
+/// # Safety
+/// `dst` must be valid, writable, and unaliased for `len` bytes; [`on`] must
+/// have been called.
+pub(crate) unsafe fn diff_copy(dst: *mut u8, src: *const u8, len: usize) -> Option<Option<(usize, usize)>> {
+    if len == 0 {
+        return Some(None);
+    }
+    let mut bounds = [usize::MAX, 0usize];
+    // SAFETY: faults reading `src` leave via `failing_exit`; `dst` and `bounds` are ours.
+    let ok = unsafe { victory_safe_diff_copy(dst, src, len, &mut bounds) != 0 };
+    if !ok {
+        return None;
+    }
+    if bounds[0] == usize::MAX {
+        Some(None)
+    } else {
+        Some(Some((bounds[0], bounds[1])))
+    }
+}
+
 /// For the fault handler: where a fault at instruction `at` is to go on, if
 /// it is [`copy`]'s.
 pub(crate) fn failing_exit(at: usize) -> Option<usize> {
@@ -415,6 +508,10 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     let (from, to) = (victory_safe_changed_at as *const () as usize, victory_safe_changed_after as *const () as usize);
     if (from..to).contains(&at) {
         return Some(victory_safe_changed_failed as *const () as usize);
+    }
+    let (from, to) = (victory_safe_diff_at as *const () as usize, victory_safe_diff_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_diff_failed as *const () as usize);
     }
     let (from, to) = (victory_safe_merge_at as *const () as usize, victory_safe_merge_after as *const () as usize);
     (from..to).contains(&at).then_some(victory_safe_merge_failed as *const () as usize)
@@ -820,5 +917,31 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn diff_copy_matches_and_tracks_bounds() {
+        assert!(on());
+        let src = Pages::new(2 << 12);
+        src.fill();
+        let mut dst = unsafe { std::slice::from_raw_parts(src.0, src.1) }.to_vec();
+        // Identical buffers -> Some(None), zero dirty span.
+        assert_eq!(unsafe { diff_copy(dst.as_mut_ptr(), src.0, dst.len()) }, Some(None));
+        // Mutate interior bytes in middle 32-byte block and tail byte.
+        unsafe {
+            *src.0.add(77) ^= 0x33;
+            *src.0.add(4099) ^= 0x77;
+        }
+        let got = unsafe { diff_copy(dst.as_mut_ptr(), src.0, 4100) };
+        assert_eq!(got, Some(Some((64, 4100))));
+        assert_eq!(&dst[..4100], unsafe { std::slice::from_raw_parts(src.0, 4100) });
+        assert_eq!(unsafe { diff_copy(dst.as_mut_ptr(), src.0, 4100) }, Some(None));
+        // Faulting page returns None cleanly.
+        let mut old = 0;
+        unsafe {
+            VirtualProtect(src.0.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old);
+            assert_eq!(diff_copy(dst.as_mut_ptr(), src.0, 8192), None);
+            VirtualProtect(src.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
+        }
     }
 }
