@@ -198,6 +198,20 @@ pub(crate) extern "system" fn create(
     object::hand_out(ROOT_SIGNATURE, root, iid, &ROOT_SIGNATURE_IIDS, out)
 }
 
+/// The serialized form of a root signature of ours at `this` (the title's
+/// `ID3D12RootSignature`); `None` for null or another object.
+pub(crate) fn blob_of<'a>(this: This) -> Option<&'a [u8]> {
+    if this.is_null() {
+        return None;
+    }
+    // SAFETY: every object of ours begins with its table; only ours with
+    // this table is a root signature, which lives while the title holds it.
+    unsafe {
+        let functions = *this.cast::<*const *const ()>();
+        (functions == FUNCTIONS.0.as_ptr()).then(|| (*this.cast::<RootSignature>()).blob.as_slice())
+    }
+}
+
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     let found = object::is(iid, &ROOT_SIGNATURE_IIDS).then_some(this);
     object::answer(ROOT_SIGNATURE, iid, found, out)
@@ -226,6 +240,18 @@ mod tests {
     /// The shim hands the blob to the host unchanged; `create` keeps it, so
     /// any bytes serve.
     const BLOB: [u8; 4] = [0x01, 0x02, 0x03, 0x04];
+
+    /// `blob_of` gives a root signature's blob, and nothing for null or an
+    /// object that is not one.
+    #[test]
+    fn a_root_signature_gives_its_blob_and_others_none() {
+        let root = created(&ROOT_SIGNATURE_IIDS[0]);
+        assert_eq!(blob_of(root), Some(&BLOB[..]));
+        assert_eq!(blob_of(std::ptr::null()), None);
+        let other = [0usize; 4];
+        assert_eq!(blob_of(other.as_ptr().cast()), None);
+        slot::<extern "system" fn(This) -> u32>(root, 0x10)(root);
+    }
 
     fn created(iid: &Iid) -> This {
         let mut out = std::ptr::null();

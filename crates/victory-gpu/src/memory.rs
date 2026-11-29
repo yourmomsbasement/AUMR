@@ -1123,7 +1123,9 @@ pub(crate) fn ready(
     use_: Use,
     threads: Option<[u32; 3]>,
 ) -> Option<Ready> {
+    let mut timer = crate::draw::phase::Mark::new();
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
+    timer.next(crate::draw::phase::MEMORY_LOCK);
     if guard.is_none() {
         *guard = Memory::new();
     }
@@ -1159,6 +1161,7 @@ pub(crate) fn ready(
     // memory is refused.
     let held = |m: &Memory| m.pages.len() as u64;
     let before = held(m);
+    timer.next(crate::draw::phase::MEMORY_FRAME);
     for (i, &c) in constants.iter().enumerate() {
         if let Some(&high) = constants.get(i + 1)
             && (1..=0x1F).contains(&high)
@@ -1176,6 +1179,7 @@ pub(crate) fn ready(
             }
         }
     }
+    timer.next(crate::draw::phase::MEMORY_CONSTANTS);
     let mut came = [held(m) - before, 0, 0, 0];
     for &at in addresses.iter().filter(|&&a| a >= 1 << 32) {
         // (Several structures to a page.)
@@ -1245,6 +1249,7 @@ pub(crate) fn ready(
             }
         }
     }
+    timer.next(crate::draw::phase::MEMORY_ADDRESSES);
     for (sum, n) in m.stats.came.iter_mut().zip(came) {
         *sum += n;
     }
@@ -1272,6 +1277,7 @@ pub(crate) fn ready(
     // may run after this one's (structures unpacked from zeros, and then
     // written over by the arena's first upload: in frames that stream much in
     // half of them, run light-8).
+    timer.next(crate::draw::phase::MEMORY_VIEWS);
     let first_read = list.first_use(READ);
     if list.first_use(usize::MAX - (6 << 33) - m.copies.len()) {
         m.bring_up(list);
@@ -1286,6 +1292,7 @@ pub(crate) fn ready(
         m.dump.walked(addresses);
     }
     let directory = &m.directory.1;
+    timer.next(crate::draw::phase::MEMORY_FINISH);
     Some(Ready {
         directory: directory.gpu(directory.span().0),
         faults: m.faults.2,

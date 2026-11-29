@@ -122,8 +122,8 @@ pub(super) enum FillTo {
     /// A descriptor slot that shows the fill's memory, and nothing else does
     /// (title heap, slot): it is made to show our buffer instead.
     Slot(usize, u32),
-    /// A buffer the card can write, filled from its beginning.
-    Buffer(ID3D12Resource),
+    /// A buffer the card can write, filled from this offset in it.
+    Buffer(ID3D12Resource, u64),
 }
 
 /// Title memory something in the air writes: the host copy it goes through
@@ -414,8 +414,16 @@ fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'s
 }
 
 /// What the steps of `runs` do, and which step each is (its list by address,
-/// its place in it). `written`: what flights may write.
-fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(usize, usize)>) {
+/// its place in it). `written`: what flights may write. With `fills`, also
+/// where each fill's bytes go ([`FillTo`]; `None` for other steps), read
+/// under the same lock (looked up again for each fill taken before: 7,000
+/// a frame, a lock and a search of the lists each).
+fn does_of(
+    written: &[(usize, usize)],
+    runs: &[&HostList],
+    fills: Option<&mut Vec<Option<FillTo>>>,
+) -> (Vec<Does>, Vec<(usize, usize)>) {
+    let mut fills = fills;
     let mut does = Vec::new();
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
@@ -459,6 +467,12 @@ fn does_of(written: &[(usize, usize)], runs: &[&HostList]) -> (Vec<Does>, Vec<(u
                 Step::GpuWrite(..) | Step::Host(..) => continue,
             });
             steps.push((std::ptr::from_ref::<HostList>(list) as usize, i));
+            if let Some(fills) = fills.as_deref_mut() {
+                fills.push(match step {
+                    Step::Fill(_, _, _, to) => to.clone(),
+                    _ => None,
+                });
+            }
         }
     }
     (does, steps)
@@ -479,7 +493,7 @@ pub(super) fn cut_for(runs: &[&HostList]) -> Option<usize> {
     }
     let written = line().written.clone();
     blocked_by(&written, runs, false)?;
-    let (does, steps) = does_of(&written, runs);
+    let (does, steps) = does_of(&written, runs, None);
     let mut behind = None;
     if plan(&does, stage(), true, &mut behind) != Err(BEHIND_PLACED) {
         return None;
@@ -510,16 +524,6 @@ fn mapped(from: usize, to: usize, known: &mut HashMap<usize, ()>) -> bool {
 /// A table by addresses and numbers of ours.
 type HashMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<AddressHash>>;
 
-/// Where the bytes of the fill that is `step` (its list by address, its place
-/// in it) go.
-fn fill_to(runs: &[&HostList], step: (usize, usize)) -> Option<FillTo> {
-    let list = runs.iter().find(|l| std::ptr::from_ref::<HostList>(l) as usize == step.0)?;
-    match list.deferred().copies.get(step.1)? {
-        Step::Fill(_, _, _, to) => to.clone(),
-        _ => None,
-    }
-}
-
 /// A step done on the card.
 struct Op {
     from: (Arc<Shadow>, usize),
@@ -535,8 +539,8 @@ enum To {
     Copy(Arc<Shadow>, usize),
     /// A descriptor slot (title heap, slot).
     Slot(usize, u32),
-    /// A buffer's beginning.
-    Buffer(ID3D12Resource),
+    /// A buffer, at this offset in it.
+    Buffer(ID3D12Resource, u64),
 }
 
 /// Records a level of what [`stage`] describes into `list` (open): `reads`
@@ -547,11 +551,12 @@ enum To {
 /// as the submission's lists expect them.
 fn record(
     first: bool,
-    list: &ID3D12GraphicsCommandList,
+    own: &HostList,
     between: &ID3D12Resource,
     reads: &[(&ID3D12Resource, u64, u64, u64)],
     writes: &[(&ID3D12Resource, u64, u64, u64)],
 ) {
+    let list = &own.list;
     let common = D3D12_RESOURCE_STATE_COMMON;
     let (source, dest) = (D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
     let mut sources: Vec<&ID3D12Resource> = Vec::new();
@@ -583,13 +588,21 @@ fn record(
                     }),
                 },
             }]);
-        } else {
-            list.ResourceBarrier(&[transition(between, constants, dest)]);
         }
-        for &(buffer, offset, at, len) in reads {
-            list.CopyBufferRegion(between, at, buffer, offset, len);
+        // Many reads: gathered by a shader of ours ([`gather`]), else a copy
+        // each.
+        let gathered = reads.len() >= GATHER_LEAST
+            && gather_on()
+            && gather(own, first, between, reads, &sources, &|b: &ID3D12Resource| both(b));
+        if !gathered {
+            if !first {
+                list.ResourceBarrier(&[transition(between, constants, dest)]);
+            }
+            for &(buffer, offset, at, len) in reads {
+                list.CopyBufferRegion(between, at, buffer, offset, len);
+            }
+            list.ResourceBarrier(&barriers);
         }
-        list.ResourceBarrier(&barriers);
         for &(buffer, offset, at, len) in writes {
             list.CopyBufferRegion(buffer, offset, between, at, len);
         }
@@ -597,6 +610,174 @@ fn record(
             list.ResourceBarrier(&done);
         }
     }
+}
+
+/// The fewest reads of a level that [`gather`] does (fewer: a copy each).
+const GATHER_LEAST: usize = 32;
+
+/// Whether the reads of a level, when many, are done by a shader of ours in
+/// one dispatch per buffer read ([`gather`]; `VICTORY_CARD_GATHER=0`: a copy
+/// each).
+fn gather_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_GATHER").is_none_or(|v| v != "0"))
+}
+
+/// Reads [`gather`] did, since the last line.
+static GATHERED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// One group per read: the table's entry `first` + the group's number, three
+/// words (offset in `from`, offset in `between`, bytes). Each thread writes
+/// every 64th word of the read's place, out of the two words of `from` that
+/// hold it (only those with bytes of the read: there is no bound on a root
+/// view). The last word of a place may carry bytes past the read's end: the
+/// place is ours to its next multiple of 256.
+const GATHER_SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=1, b0), SRV(t0), SRV(t1), UAV(u0)"
+cbuffer Gather : register(b0) { uint first; };
+ByteAddressBuffer from : register(t0);
+ByteAddressBuffer table : register(t1);
+RWByteAddressBuffer between : register(u0);
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 group : SV_GroupID, uint thread : SV_GroupIndex) {
+    uint3 e = table.Load3((first + group.x) * 12u);
+    uint shift = (e.x & 3u) * 8u, base = e.x & ~3u, end = e.x + e.z;
+    uint words = (e.z + 3u) / 4u;
+    for (uint i = thread; i < words; i += 64u) {
+        uint a = base + i * 4u;
+        uint w = from.Load(a);
+        if (shift != 0u) {
+            uint high = (a + 4u < end) ? from.Load(a + 4u) : 0u;
+            w = (w >> shift) | (high << (32u - shift));
+        }
+        between.Store(e.y + i * 4u, w);
+    }
+}
+"#;
+
+struct GatherPass {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+}
+
+fn gather_pass(host: &Host) -> Option<&'static GatherPass> {
+    static PASS: std::sync::OnceLock<Option<GatherPass>> = std::sync::OnceLock::new();
+    PASS.get_or_init(|| {
+        let code = super::compile(GATHER_SOURCE, windows::core::s!("main"), windows::core::s!("cs_5_1")).ok()?;
+        // SAFETY: the code lives through the calls; the root signature is
+        // inside it.
+        unsafe {
+            let root: ID3D12RootSignature = host.device.CreateRootSignature(0, &code).ok()?;
+            let pso: ID3D12PipelineState = host
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: code.as_ptr().cast(),
+                        BytecodeLength: code.len(),
+                    },
+                    ..Default::default()
+                })
+                .ok()?;
+            Some(GatherPass { root, pso })
+        }
+    })
+    .as_ref()
+}
+
+/// The reads of a level (as [`record`] has them) done by a shader of ours,
+/// one dispatch per buffer read, its table in `own`'s upload memory; `false`
+/// if not (nothing recorded then). Leaves `between` as [`record`] would after
+/// its copies, readable as constants, and `sources` in the common state, or
+/// as copy destinations where `both`.
+///
+/// Fills are some 7,000 a frame, a few hundred bytes each, each a place of its
+/// own on 256 bytes (a constant buffer's beginning) out of places in title
+/// memory that are not: a copy each was 0.8 ms a frame of the submitting
+/// thread, in the driver (run card-plan-slots, 2026-11-29).
+///
+/// # Safety
+/// An open list; live buffers, the callers' ranges inside them; the sources
+/// in the common state, `between` too if `first`, else readable as constants.
+unsafe fn gather(
+    own: &HostList,
+    first: bool,
+    between: &ID3D12Resource,
+    reads: &[(&ID3D12Resource, u64, u64, u64)],
+    sources: &[&ID3D12Resource],
+    both: &dyn Fn(&ID3D12Resource) -> bool,
+) -> bool {
+    let Some(host) = host() else { return false };
+    let Some(pass) = gather_pass(host) else { return false };
+    // Per buffer read: where its view begins (256 bytes below its first
+    // read), and its reads.
+    let mut groups: Vec<(&ID3D12Resource, u64, Vec<usize>)> = Vec::new();
+    for (i, &(buffer, offset, at, len)) in reads.iter().enumerate() {
+        if len == 0 || len > u64::from(u32::MAX) || at + len > u64::from(u32::MAX) {
+            return false;
+        }
+        match groups.iter_mut().find(|g| g.0.as_raw() == buffer.as_raw()) {
+            Some(g) => {
+                g.1 = g.1.min(offset & !255);
+                g.2.push(i);
+            }
+            None => groups.push((buffer, offset & !255, vec![i])),
+        }
+    }
+    if groups.iter().any(|(_, base, of)| of.iter().any(|&i| reads[i].1 + reads[i].3 - base > u64::from(u32::MAX))) {
+        return false;
+    }
+    let Some((table, data)) = own.scratch(reads.len() as u64 * 12) else {
+        return false;
+    };
+    let mut words: Vec<u32> = Vec::with_capacity(reads.len() * 3);
+    for (_, base, of) in &groups {
+        for &i in of {
+            let (_, offset, at, len) = reads[i];
+            words.extend([(offset - base) as u32, at as u32, len as u32]);
+        }
+    }
+    let common = D3D12_RESOURCE_STATE_COMMON;
+    let (read, write) = (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    let constants = D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+    let list = &own.list;
+    let mut before = vec![transition(between, if first { common } else { constants }, write)];
+    before.extend(sources.iter().map(|b| transition(b, common, read)));
+    let mut after = vec![transition(between, write, constants)];
+    after.extend(sources.iter().map(|b| transition(b, read, if both(b) { D3D12_RESOURCE_STATE_COPY_DEST } else { common })));
+    // SAFETY: upload memory of the list's, of the table's bytes; the
+    // caller's list and buffers.
+    unsafe {
+        std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), data, words.len() * 4);
+        list.ResourceBarrier(&before);
+        list.SetComputeRootSignature(&pass.root);
+        list.SetPipelineState(&pass.pso);
+        list.SetComputeRootShaderResourceView(2, table);
+        list.SetComputeRootUnorderedAccessView(3, between.GetGPUVirtualAddress());
+        let mut first_entry = 0u32;
+        for (buffer, base, of) in &groups {
+            list.SetComputeRootShaderResourceView(1, buffer.GetGPUVirtualAddress() + base);
+            for chunk in (0..of.len() as u32).step_by(65_535) {
+                let n = (of.len() as u32 - chunk).min(65_535);
+                list.SetComputeRoot32BitConstant(0, first_entry + chunk, 0);
+                list.Dispatch(n, 1, 1);
+            }
+            first_entry += of.len() as u32;
+        }
+        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                    pResource: std::mem::transmute_copy(between),
+                }),
+            },
+        }]);
+        list.ResourceBarrier(&after);
+    }
+    GATHERED.fetch_add(reads.len() as u64, Ordering::Relaxed);
+    true
 }
 
 /// The list in front of a submission's, and its buffer ([`BETWEEN`] bytes).
@@ -621,6 +802,7 @@ static DONE: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::Ato
 /// for the submission to run first, and the steps the CPU leaves out (their
 /// list by address, their place in it).
 pub(super) struct Taken {
+    _timing: Option<gpu_samples::Sample>,
     own: Own,
     steps: std::collections::HashSet<(usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
     copied: Vec<(Arc<Shadow>, usize, usize)>,
@@ -654,6 +836,32 @@ impl Taken {
     }
 }
 
+// The decision and the conditional landing wait belong to the same submit
+// call and thread. Attribute only waits that actually entered that branch.
+thread_local! {
+    pub(super) static REFUSAL: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+static WAIT_REASONS: std::sync::Mutex<std::collections::BTreeMap<&'static str, (u64, u64)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+pub(super) fn waited(ns: u64) {
+    if !crate::draw::phase::on() { return; }
+    let why = REFUSAL.take().unwrap_or("no recorded refusal");
+    let mut reasons = WAIT_REASONS.lock().unwrap_or_else(|e| e.into_inner());
+    let (time, count) = reasons.entry(why).or_default();
+    *time += ns;
+    *count += 1;
+}
+
+pub(super) fn report_waits(frames: f64) {
+    if !crate::draw::phase::on() { return; }
+    let mut reasons = WAIT_REASONS.lock().unwrap_or_else(|e| e.into_inner());
+    for (why, totals) in reasons.iter_mut() {
+        let (ns, n) = std::mem::take(totals);
+        tracing::info!("conditional flight waits per frame: {why}; {:.3} ms, {:.4} waits", ns as f64 / 1e6 / frames, n as f64 / frames);
+    }
+}
+
 impl Host {
     /// With flights in the air: if what keeps `runs` from being prepared
     /// now is reads of title memory that can all be done on the card
@@ -679,6 +887,7 @@ impl Host {
         match taken {
             Ok(taken) => taken,
             Err(why) => {
+                if crate::draw::phase::on() { REFUSAL.set(Some(why)); }
                 let n = DONE[3].fetch_add(1, Ordering::Relaxed) + 1;
                 #[cfg(feature = "diagnostics")]
                 refused(why);
@@ -691,10 +900,17 @@ impl Host {
     }
 
     fn take_steps(&self, written: &[(usize, usize)], runs: &[&HostList]) -> Result<Option<Taken>, &'static str> {
+        let _timing = crate::draw::phase::span(crate::draw::phase::CARD_TAKE_STEPS);
         let mut spent = crate::timeline::span("steps on the card: chosen");
-        let (does, steps) = does_of(written, runs);
+        let mut mark = crate::draw::phase::Mark::new();
+        let mut fills = Vec::new();
+        let (does, steps) = does_of(written, runs, Some(&mut fills));
+        mark.next(crate::draw::phase::CARD_DOES);
+        crate::draw::phase::count(crate::draw::phase::CARD_STEPS_SEEN, does.len() as u64);
         let mut behind_diag = None;
-        let chosen = match plan(&does, stage(), placed_order(), &mut behind_diag) {
+        let planned = plan(&does, stage(), placed_order(), &mut behind_diag);
+        mark.next(crate::draw::phase::CARD_PLANNED);
+        let chosen = match planned {
             Ok(c) => c,
             Err(why) => {
                 if why == BEHIND_PLACED
@@ -732,6 +948,7 @@ impl Host {
             }));
             all
         };
+        mark.next(crate::draw::phase::CARD_WRITERS);
         let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
         // The places read (host copy, address, bytes, level): where in the
         // buffer between their bytes are.
@@ -795,9 +1012,9 @@ impl Host {
                     held.clear();
                     To::Copy(to, dst)
                 }
-                _ => match fill_to(runs, steps[i]) {
+                _ => match fills[i].clone() {
                     Some(FillTo::Slot(heap, index)) => To::Slot(heap, index),
-                    Some(FillTo::Buffer(buffer)) => To::Buffer(buffer),
+                    Some(FillTo::Buffer(buffer, at)) => To::Buffer(buffer, at),
                     None => continue,
                 },
             };
@@ -810,6 +1027,8 @@ impl Host {
             });
         }
         spent.next("steps on the card: the list");
+        mark.next(crate::draw::phase::CARD_OPS);
+        crate::draw::phase::count(crate::draw::phase::CARD_STEPS_DONE, ops.len() as u64);
         let Some(own) = self.own_list() else {
             return Err("no host list or buffer for it");
         };
@@ -838,9 +1057,11 @@ impl Host {
                 copied.push((to.clone(), *dst, *dst + op.len));
             }
         }
+        mark.next(crate::draw::phase::CARD_REFRESH);
         #[cfg(feature = "diagnostics")]
         own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes (VICTORY_CARD_STEPS)", ops.len()));
         let levels = ops.iter().map(|op| op.level).max().unwrap_or(0);
+        let timing = gpu_samples::begin(3, &own.list.list);
         for level in 0..=levels {
             let mut reads = Vec::new();
             let mut writes = Vec::new();
@@ -853,13 +1074,15 @@ impl Host {
                 }
                 match &op.to {
                     To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
-                    To::Buffer(buffer) => writes.push((buffer, 0, op.at, len)),
+                    To::Buffer(buffer, offset) => writes.push((buffer, *offset, op.at, len)),
                     To::Slot(..) => {}
                 }
             }
-            record(level == 0, &own.list.list, &own.between, &reads, &writes);
+            record(level == 0, &own.list, &own.between, &reads, &writes);
         }
+        if let Some(s) = &timing { s.end(&own.list.list); }
         own.list.close();
+        mark.next(crate::draw::phase::CARD_RECORD);
         // SAFETY: a live buffer.
         let gpu = unsafe { own.between.GetGPUVirtualAddress() };
         spent.next("steps on the card: the slots");
@@ -868,15 +1091,20 @@ impl Host {
         // order.)
         let parts = if ops.len() < 256 { 1 } else { 8 };
         crate::land::each_under(parts, &|part| {
-            for op in &ops {
-                if let To::Slot(heap, index) = &op.to
-                    && *index as usize / 4 % parts == part
-                {
-                    // (A heap that is gone: nothing can read the slot.)
-                    crate::descriptor::constant_slot(*heap, *index, &own.between, gpu + op.at, op.len as u32);
-                }
-            }
+            crate::descriptor::host::copy_batch::retiring_together(|| {
+                // (A heap that is gone: nothing can read the slot.)
+                crate::descriptor::constant_slots(
+                    &own.between,
+                    ops.iter().filter_map(|op| match op.to {
+                        To::Slot(heap, index) if index as usize / 4 % parts == part => {
+                            Some((heap, index, gpu + op.at, op.len as u32))
+                        }
+                        _ => None,
+                    }),
+                );
+            });
         });
+        mark.next(crate::draw::phase::CARD_SLOTS);
         let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
@@ -885,6 +1113,7 @@ impl Host {
         noted(&ops);
         spent.end();
         Ok(Some(Taken {
+            _timing: timing,
             own,
             steps: chosen.iter().map(|&(i, _)| steps[i]).collect(),
             copied,
@@ -920,7 +1149,7 @@ fn noted(ops: &[Op]) {
     for op in ops {
         let (to, dst) = match &op.to {
             To::Copy(to, dst) => (to.span(), *dst),
-            To::Slot(..) | To::Buffer(_) => ((0, 0), 0),
+            To::Slot(..) | To::Buffer(..) => ((0, 0), 0),
         };
         let e = noted.entry((op.len, op.from.0.span(), to)).or_default();
         *e = (e.0 + 1, op.from.1, dst);
@@ -935,13 +1164,24 @@ pub(super) fn log(frames: f64) {
     let d: Vec<f64> = DONE.iter().map(|d| d.swap(0, Ordering::Relaxed) as f64 / frames).collect();
     tracing::info!(
         "steps done on the card instead of waiting for flights, per frame (VICTORY_CARD_STEPS={}): {:.2} fills, {:.2} buffer \
-         copies, {:.1} KB; {:.2} submissions refused and waited",
+         copies, {:.1} KB; {:.2} submissions refused and waited; {:.2} fills read through a copy at its place to its source \
+         when recorded and {:.2} at submission (VICTORY_FORWARD_FILLS); {:.2} reads gathered by a shader (VICTORY_CARD_GATHER)",
         stage(),
         d[0],
         d[1],
         d[2] / 1024.0,
         d[3],
+        super::FORWARDED_FILLS.swap(0, Ordering::Relaxed) as f64 / frames,
+        super::FORWARDED_AT_SUBMISSION.swap(0, Ordering::Relaxed) as f64 / frames,
+        GATHERED.swap(0, Ordering::Relaxed) as f64 / frames,
     );
+    {
+        let w: Vec<f64> = super::place::forward::WHY.iter().map(|w| w.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        tracing::info!(
+            "fills the flights stop, at submission, per frame: {:.2} with no copy at its place over them, {:.2} not wholly in              it, {:.2} whose copy's source the flights write, {:.2} whose copy's source shaders ahead of it write, {:.2} read              through to it",
+            w[0], w[1], w[2], w[3], w[4]
+        );
+    }
     #[cfg(feature = "diagnostics")]
     {
         let noted = NOTED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
@@ -1202,13 +1442,13 @@ mod tests {
         // Within `a` (there and back), from `a` to `b`, and a read alone.
         record(
             true,
-            &own.list.list,
+            &own.list,
             &own.between,
             &[(&a, 33, 0, 100), (&a, 2000, 256, 100), (&a, 5001, 512, 7), (&a, 9, 1024, 4)],
             &[(&a, 2000, 0, 100), (&a, 33, 256, 100), (&b, 77, 512, 7)],
         );
         // A level behind it, of what it wrote.
-        record(false, &own.list.list, &own.between, &[(&b, 77, 2048, 7)], &[(&b, 1077, 2048, 7)]);
+        record(false, &own.list, &own.between, &[(&b, 77, 2048, 7)], &[(&b, 1077, 2048, 7)]);
         own.list.close();
         // A list behind it that uses the buffers in other ways.
         let next = host.new_list().unwrap();
@@ -1237,6 +1477,57 @@ mod tests {
         POOL.lock().unwrap().push(own);
         let own = host.own_list().unwrap();
         own.list.close();
+    }
+
+    /// Many reads (gathered by the shader when [`gather_on`]): out of two
+    /// buffers, at offsets of every alignment, of lengths that are not whole
+    /// words, into places on 256 bytes; then written on as a copy each would
+    /// be. Every byte of each place up to the read's end is the source's.
+    #[test]
+    fn many_reads_land_where_a_copy_each_would_put_them() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        let (a, a_data) = host.shared_buffer(1 << 16).unwrap();
+        let (b, b_data) = host.shared_buffer(1 << 20).unwrap();
+        let (out, out_data) = host.shared_buffer(1 << 20).unwrap();
+        // SAFETY: mappings of these sizes.
+        let (a_bytes, b_bytes, out_bytes) = unsafe {
+            (
+                std::slice::from_raw_parts_mut(a_data, 1 << 16),
+                std::slice::from_raw_parts_mut(b_data, 1 << 20),
+                std::slice::from_raw_parts_mut(out_data, 1 << 20),
+            )
+        };
+        for (i, x) in a_bytes.iter_mut().enumerate() {
+            *x = (i * 7 + i / 256) as u8;
+        }
+        for (i, x) in b_bytes.iter_mut().enumerate() {
+            *x = (i * 13 + i / 97) as u8 ^ 0x5a;
+        }
+        out_bytes.fill(0xee);
+        let mut reads = Vec::new();
+        let mut at = 0u64;
+        for k in 0..200u64 {
+            let (buffer, offset) = if k % 3 == 0 { (&a, 1 + k * 301 % 60_000) } else { (&b, 900_000 - k * 4_001) };
+            let len = 1 + (k * 37) % 700;
+            reads.push((buffer, offset, at, len));
+            at = (at + len).next_multiple_of(256);
+        }
+        let writes: Vec<_> = reads.iter().map(|&(_, _, at, len)| (&out, at, at, len)).collect();
+        let own = host.own_list().unwrap();
+        let before = GATHERED.load(Ordering::Relaxed);
+        record(true, &own.list, &own.between, &reads, &writes);
+        assert_eq!(GATHERED.load(Ordering::Relaxed) > before, gather_on(), "gathered by the shader");
+        own.list.close();
+        host.execute(&[&own.list]);
+        assert_eq!(host.log_messages(), None);
+        for &(buffer, offset, at, len) in &reads {
+            let from = if buffer.as_raw() == a.as_raw() { &a_bytes[..] } else { &b_bytes[..] };
+            let (offset, at, len) = (offset as usize, at as usize, len as usize);
+            assert_eq!(out_bytes[at..at + len], from[offset..offset + len], "read at {offset:#x}, {len} bytes");
+        }
+        POOL.lock().unwrap().push(own);
     }
 
     /// The whole way, in a process of its own with the relay on:
@@ -1316,8 +1607,8 @@ mod tests {
             // What depends on them: a copy of the first copy, upload memory
             // filled from that, and the first one's bytes copied over.
             b.defer_copy((start + 1_500_000) as *mut u8, (start + HALF + 600) as *const u8, 700);
-            let (staging, staged) = b.upload(host, 4096).unwrap();
-            b.defer_fill_buffer(&staging, staged, (start + 1_500_100) as *const u8, 500);
+            let (staging, at, staged) = b.upload(host, 4096).unwrap();
+            b.defer_fill_buffer(&staging, at, staged, (start + 1_500_100) as *const u8, 500);
             b.defer_copy((start + HALF + 300) as *mut u8, (start + 8000) as *const u8, 64);
             b.close();
             host.execute_own(&b);

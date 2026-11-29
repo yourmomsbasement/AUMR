@@ -324,6 +324,9 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         // SAFETY: the answer buffer holds `count` entries.
+        use crate::draw::phase;
+        let in_submit = phase::on() && phase::SUBMISSION.get();
+        let mut timer = phase::Mark::new();
         let failed = unsafe {
             GetWriteWatch(
                 WRITE_WATCH_FLAG_RESET,
@@ -334,6 +337,14 @@ fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
                 &mut granularity,
             )
         } != 0;
+        timer.next(if in_submit { phase::SUBMIT_WATCH_KERNEL } else { phase::WATCH_KERNEL });
+        if phase::on() {
+            let requested = ((last - first) * PAGE / KERNEL_PAGE) as u64;
+            phase::count(if in_submit { phase::SUBMIT_WATCH_PAGES } else { phase::WATCH_PAGES_REQUESTED }, requested);
+            if !failed {
+                phase::count(if in_submit { phase::SUBMIT_WATCH_DIRTY } else { phase::WATCH_PAGES_DIRTY }, count as u64);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         {
             tally(10, u64::from(failed));
@@ -1953,6 +1964,7 @@ impl std::hash::Hasher for PageHash {
 
 /// What shaders wrote is about to go into title memory at `[at, at + len)`.
 pub(crate) fn landing(at: usize, len: usize) {
+    crate::queue::landed_range(at, len);
     {
         let frame = crate::frame::current();
         let (first, last) = (at / KERNEL_PAGE, (at + len.max(1) - 1) / KERNEL_PAGE);

@@ -9,6 +9,9 @@ use crate::resource::PAGEABLE_IIDS;
 
 #[cfg(windows)]
 mod behind;
+#[cfg(windows)]
+mod writer;
+pub(crate) use behind::going;
 
 const QUEUE_IIDS: [Iid; 4] = [
     guid(
@@ -590,10 +593,23 @@ extern "system" fn release(this: This) -> u32 {
 
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
+/// Lists the title sent since the last frame line, by its queue's list
+/// type: direct, compute, copy, other. (All go to our one direct queue.)
+pub(crate) static LISTS_BY_KIND: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
+    #[cfg(windows)]
+    let _caller = crate::host::title_cpu::enter(false, false);
     if lists.is_null() {
         return;
     }
+    let slot = match queue(this).kind {
+        0 => 0,
+        2 => 1,
+        3 => 2,
+        _ => 3,
+    };
+    LISTS_BY_KIND[slot].fetch_add(u64::from(count), std::sync::atomic::Ordering::Relaxed);
     let _called = crate::timeline::span("the title's ExecuteCommandLists");
     #[cfg(all(windows, feature = "diagnostics"))]
     crate::timeline::title_thread();
@@ -838,9 +854,49 @@ pub(crate) enum Written {
     SystemTimestamp,
 }
 
+/// The last of our writes into title memory ([`Written::write`]: the values
+/// lists leave once they have run): where, and when. For the submit lane's
+/// idle times, which waits for memory our writes met (`behind`).
+static OURS: std::sync::Mutex<std::collections::VecDeque<(usize, std::time::Instant)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+/// So many of them are kept.
+const OURS_KEPT: usize = 1024;
+
+/// The last ranges of title memory landings wrote (what shaders wrote,
+/// copied back: `crate::watch::landing`): from, to, when.
+static OURS_BACK: std::sync::Mutex<std::collections::VecDeque<(usize, usize, std::time::Instant)>> =
+    std::sync::Mutex::new(std::collections::VecDeque::new());
+
+/// A landing wrote `[at, at + len)` of title memory (for [`ours_since`]).
+pub(crate) fn landed_range(at: usize, len: usize) {
+    let mut back = OURS_BACK.lock().unwrap_or_else(|e| e.into_inner());
+    if back.len() == OURS_KEPT {
+        back.pop_front();
+    }
+    back.push_back((at, at.saturating_add(len), std::time::Instant::now()));
+}
+
+/// Whether one of our writes put a value at `at` since `since`: a list's
+/// value written once it had run (0), or what shaders wrote copied back by a
+/// landing (1); `None`: neither.
+pub(crate) fn ours_since(at: usize, since: std::time::Instant) -> Option<usize> {
+    if OURS.lock().unwrap_or_else(|e| e.into_inner()).iter().rev().take_while(|w| w.1 >= since).any(|w| w.0 == at) {
+        return Some(0);
+    }
+    let back = OURS_BACK.lock().unwrap_or_else(|e| e.into_inner());
+    back.iter().rev().take_while(|w| w.2 >= since).any(|w| w.0 <= at && at < w.1).then_some(1)
+}
+
 impl Written {
     /// Stores the low `bytes` (4 or 8) of the value at `at`.
     pub(crate) fn write(self, at: *mut u8, bytes: usize) {
+        if matches!(self, Written::Value(_)) {
+            let mut ours = OURS.lock().unwrap_or_else(|e| e.into_inner());
+            if ours.len() == OURS_KEPT {
+                ours.pop_front();
+            }
+            ours.push_back((at as usize, std::time::Instant::now()));
+        }
         let value = match self {
             Written::Value(v) => v,
             Written::GpuTimestamp => {
@@ -923,6 +979,8 @@ extern "system" fn present(
     plane_parameters: *const Plane,
     _parameters: *const u8,
 ) -> HRESULT {
+    #[cfg(windows)]
+    let _caller = crate::host::title_cpu::enter(true, false);
     #[cfg(not(windows))]
     let _ = this;
     #[cfg(all(windows, feature = "diagnostics"))]

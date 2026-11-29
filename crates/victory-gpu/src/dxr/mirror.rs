@@ -319,6 +319,29 @@ const TABLE_RING: usize = 8;
 /// traces never race with subsequent TLAS rebuilds under `VICTORY_LATE_WAIT=3`.
 const TLAS_RING: usize = 4;
 
+/// The most instances a title TLAS is mirrored with (`mirror_tlas_from_header`).
+const MOST_INSTANCES: u32 = 8_192;
+
+/// Whether the scene TLAS is one buffer rebuilt in place, behind all work
+/// ahead of each build, and BLASes let go of wait for the next build
+/// (`VICTORY_TLAS_IN_PLACE=0`: a ring of [`TLAS_RING`], as before).
+///
+/// A trace binds the TLAS `CURRENT_TLAS_VA` names when its list is
+/// translated, and lists are translated on several threads in an order of
+/// their own, not the card's. With the ring a trace could name a slot that a
+/// build behind it on the card had not made yet (the TLAS of four builds
+/// before, over BLASes let go of since), or one whose BLASes were retired
+/// while it still ran: shader page faults, and the device hung in one run of
+/// five (runs of 2026-11-28/29; the two captured stopped at a BLAS compaction
+/// copy and at an indirect dispatch of a shader tracing rays). In place, a
+/// trace reads what the last build ahead of it on the card made, as on the
+/// console, and every BLAS that TLAS names is alive until the next build has
+/// run.
+fn tlas_in_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TLAS_IN_PLACE").is_none_or(|v| v != "0"))
+}
+
 /// Hard upper bound on cached BLAS count so the 16384-slot open-addressed lookup
 /// table stays at `<= 62.5%` load factor and holds full scene working sets
 /// without prematurely evicting active reflection geometry.
@@ -537,9 +560,15 @@ pub(crate) struct Mirror {
     scratch: Option<(ID3D12Resource, u64)>,
     /// Growable pooled UAV buffer for converted 64-byte DXR instance descs.
     instance_descs: Option<(ID3D12Resource, u64)>,
-    /// Ring-buffered hardware TLAS outputs so in-flight reads stay valid.
+    /// Ring-buffered hardware TLAS outputs so in-flight reads stay valid
+    /// (with [`tlas_in_place`]: slot 0 alone, rebuilt in place).
     tlas: [Option<(ID3D12Resource, u64)>; TLAS_RING],
     tlas_flip: usize,
+    /// BLASes let go of (replaced, compacted, evicted) since the last TLAS
+    /// build: the TLAS traces read until the next build names them.
+    retired_blas: Vec<ID3D12Resource>,
+    /// Bytes for a TLAS of [`MOST_INSTANCES`] instances (0: not asked yet).
+    tlas_most: u64,
     /// Valid zero-instance hardware TLAS used before the first scene TLAS arrives.
     empty_tlas: Option<(ID3D12Resource, u64)>,
     /// Telemetry counters.
@@ -685,6 +714,8 @@ impl Mirror {
             instance_descs: None,
             tlas: std::array::from_fn(|_| None),
             tlas_flip: 0,
+            retired_blas: Vec::new(),
+            tlas_most: 0,
             empty_tlas: None,
             blas_built: 0,
             blas_evicted: 0,
@@ -715,6 +746,19 @@ impl Mirror {
         }
     }
 
+    /// A BLAS no entry names any more. With [`tlas_in_place`] it waits for the
+    /// next TLAS build, whose list keeps it until that build has run: the TLAS
+    /// traces read until then (in place, whichever list recorded them) may
+    /// name it. Retired at once before, while traces translated before or
+    /// after the TLAS that named it still ran.
+    fn retire_blas(&mut self, blas: ID3D12Resource) {
+        if tlas_in_place() {
+            self.retired_blas.push(blas);
+        } else {
+            crate::host::retire_resource(blas);
+        }
+    }
+
     /// Removes `key` from the BLAS cache, updates `blas_bytes_total`, and
     /// safely retires its GPU resource so in-flight TLASes never page-fault.
     fn remove_entry(&mut self, key: u32) -> bool {
@@ -722,7 +766,7 @@ impl Mirror {
             return false;
         };
         self.blas_bytes_total = self.blas_bytes_total.saturating_sub(old.size_bytes);
-        crate::host::retire_resource(old.blas);
+        self.retire_blas(old.blas);
         self.note_global_cached(key, false);
         self.table_dirty = true;
         self.blas_evicted += 1;
@@ -908,7 +952,7 @@ impl Mirror {
                 self.blas_compacted += 1;
                 self.blas_compacted_saved += saved;
                 self.table_dirty = true;
-                crate::host::retire_resource(old_blas);
+                self.retire_blas(old_blas);
                 compacted_now += 1;
             }
         }
@@ -1313,7 +1357,7 @@ impl Mirror {
             },
         ) {
             self.blas_bytes_total = self.blas_bytes_total.saturating_sub(old.size_bytes);
-            crate::host::retire_resource(old.blas);
+            self.retire_blas(old.blas);
         }
         self.blas_bytes_total = self.blas_bytes_total.saturating_add(alloc_bytes);
         self.note_global_cached(key, true);
@@ -1388,9 +1432,26 @@ impl Mirror {
         // SAFETY: valid prebuild query.
         unsafe { self.device5.GetRaytracingAccelerationStructurePrebuildInfo(&inputs, &mut info) };
 
-        let slot = self.tlas_flip;
+        let in_place = tlas_in_place();
+        let slot = if in_place { 0 } else { self.tlas_flip };
         self.tlas_flip = (self.tlas_flip + 1) % TLAS_RING;
-        let need = info.ResultDataMaxSizeInBytes.max(64 << 10).next_power_of_two();
+        let mut need = info.ResultDataMaxSizeInBytes.max(64 << 10).next_power_of_two();
+        if in_place {
+            // Big enough for the most instances a title TLAS is read with, so
+            // that its address stays (a new one would leave lists translated
+            // before naming the old).
+            if self.tlas_most == 0 {
+                let most = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
+                    NumDescs: MOST_INSTANCES,
+                    ..inputs
+                };
+                let mut most_info = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO::default();
+                // SAFETY: valid prebuild query.
+                unsafe { self.device5.GetRaytracingAccelerationStructurePrebuildInfo(&most, &mut most_info) };
+                self.tlas_most = most_info.ResultDataMaxSizeInBytes.max(64 << 10).next_power_of_two();
+            }
+            need = need.max(self.tlas_most);
+        }
         let (tlas, tlas_va) = match self.tlas[slot] {
             Some((ref buf, cap)) if cap >= need => {
                 // SAFETY: live resource.
@@ -1413,6 +1474,10 @@ impl Mirror {
             }
         };
         let (scratch, scratch_va) = self.ensure_scratch(info.ScratchDataSizeInBytes)?;
+        if in_place {
+            // Not over a TLAS that traces ahead of this build still read.
+            crate::host::barrier_all(&list.list);
+        }
         let build = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
             DestAccelerationStructureData: tlas_va,
             Inputs: inputs,
@@ -1436,6 +1501,12 @@ impl Mirror {
         list.keep(&descs);
         list.keep(&scratch);
         list.keep(&tlas);
+        // BLASes let go of since the last build: until this one has run, the
+        // TLAS that traces ahead of it read may name them.
+        for blas in self.retired_blas.drain(..) {
+            list.keep(&blas);
+            crate::host::retire_resource(blas);
+        }
 
         self.tlas_built += 1;
         self.tlas_instances_total += u64::from(instance_count);

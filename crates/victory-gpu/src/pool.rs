@@ -61,9 +61,14 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
         };
         pool.reclaim(tick, staging_limit, true);
     }
-    for pool in [&CARD_BUFFERS, &SHARED_BUFFERS] {
+    // Spare blocks stay under host memory pressure, as staging's does: with
+    // none kept, the blocks emptied each second were made again within it
+    // (about two a second, each waited for, all of run listpool-run2). The
+    // card's side is not the PC's memory at all.
+    let shared_limit = if crate::residency::critical_commit() { 0 } else { BUFFER_SPARE };
+    for (pool, most) in [(&CARD_BUFFERS, BUFFER_SPARE), (&SHARED_BUFFERS, shared_limit)] {
         if let Ok(mut pool) = pool.try_lock() {
-            pool.reclaim(tick, if pressure { 0 } else { BUFFER_SPARE }, true);
+            pool.reclaim(tick, most, true);
         }
     }
 }
@@ -770,6 +775,48 @@ pub(crate) unsafe fn texture(
 pub(crate) fn buffers_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_POOL").is_some_and(|v| v == "1"))
+}
+
+/// Whether lists' own uploads are cut from the blocks too (with
+/// [`buffers_on`]; off unless `VICTORY_POOL_LIST_UPLOADS=1`). With them
+/// pooled, a texture showed other bytes (run three-run1, 2026-11-28; clean
+/// with them off, run nolistpool-run1) and the device hung once (run
+/// listpool-run1): something reads a list's upload after the list lets it
+/// go, which a buffer of its own hid. Not found yet.
+pub(crate) fn list_uploads_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| buffers_on() && std::env::var_os("VICTORY_POOL_LIST_UPLOADS").is_some_and(|v| v == "1"))
+}
+
+/// Whether the hashes of title buffers' copies on the card are cut from the
+/// blocks too (with [`buffers_on`]; off unless `VICTORY_POOL_CARD_HASHES=1`:
+/// not run on its own yet since the list uploads' trouble, [`list_uploads_on`]).
+pub(crate) fn card_hashes_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| buffers_on() && std::env::var_os("VICTORY_POOL_CARD_HASHES").is_some_and(|v| v == "1"))
+}
+
+/// Whether a host list's own buffers (its indirect budget, arguments and
+/// batches, kept while the list lives) are cut from the blocks too (with
+/// [`buffers_on`]; off unless `VICTORY_POOL_LIST_OWN=1`). While the idle
+/// lists' pool fills, at world entry, each new list waited for each of its
+/// own: some 2,300 waits, 5 s (runs three-run1/2, 2026-11-28); pooled, those
+/// went, but gameplay fell from about 20 to 17.7 fps in every run with them
+/// (listown-run2, gdk-measure), why not known yet.
+pub(crate) fn list_own_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| buffers_on() && std::env::var_os("VICTORY_POOL_LIST_OWN").is_some_and(|v| v == "1"))
+}
+
+/// A host list's own buffer in the card's memory ([`list_own_on`]): its
+/// piece is a used one's as it was left (the list writes it before reading).
+pub(crate) fn list_own_card(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
+    list_own_on().then(|| card_buffer(host, size).map(|(b, _)| b)).flatten()
+}
+
+/// A host list's own buffer in the PC's memory ([`list_own_on`]), all zeros.
+pub(crate) fn list_own_shared(host: &crate::host::Host, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    list_own_on().then(|| shared_buffer(host, size)).flatten()
 }
 
 /// Empty blocks of each kind of buffer side that are kept, and made ahead

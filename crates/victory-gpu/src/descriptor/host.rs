@@ -3465,6 +3465,7 @@ impl HostHeap {
         if self.sampler {
             return None;
         }
+        let mut mark = crate::draw::phase::Mark::sampled();
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
             if views.is_none() {
@@ -3495,6 +3496,7 @@ impl HostHeap {
                 views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
             }
             let made = &views.made[&words];
+            mark.next(crate::draw::phase::L_LOOKUP);
             self.copy_from(index, views.slot(made.at));
             if made.twin && twins {
                 self.copy_from(self.raw + index, views.slot(made.at + 1));
@@ -3503,7 +3505,9 @@ impl HostHeap {
                 self.clear_twin(index);
             }
             self.write_stride(index, made.stride_word);
+            mark.next(crate::draw::phase::L_COPY);
             self.keep(index, made.kept.clone());
+            mark.next(crate::draw::phase::L_KEEP);
             Some(made.listed)
         })
     }
@@ -3515,9 +3519,13 @@ impl HostHeap {
         if let Some(written) = self.written.get(to as usize) {
             written.store(crate::host::coarse_ms() as u32, std::sync::atomic::Ordering::Relaxed);
         }
+        let dst = self.cpu(to);
+        if copy_batch::add(dst, from) {
+            return;
+        }
         let Some(host) = host() else { return };
         // SAFETY: a slot of our heap, and one of this thread's heap.
-        unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        unsafe { host.device.CopyDescriptorsSimple(1, dst, from, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
     }
 
     /// Makes slot `index` read nothing: a null view, or a plain sampler.
@@ -3570,6 +3578,7 @@ impl HostHeap {
             let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
             // The same again: nothing to retire.
             if slot.as_ref().map(Interface::as_raw) == resource.as_ref().map(Interface::as_raw) {
+                crate::draw::phase::count(crate::draw::phase::C_KEEP_SAME, 1);
                 return;
             }
             std::mem::replace(&mut *slot, resource)
@@ -3577,7 +3586,11 @@ impl HostHeap {
         // A running submission may still read the old resource through
         // this slot.
         if let Some(old) = old {
-            crate::host::retire_resource(old);
+            crate::draw::phase::count(crate::draw::phase::C_RETIRED, 1);
+            // While a table is made, retired with the table's others.
+            if let Some(old) = copy_batch::retire(old) {
+                crate::host::retire_resource(old);
+            }
         }
     }
 
@@ -5947,6 +5960,60 @@ mod tests {
         assert_eq!(constant_bytes(u32::MAX), 64 << 10);
     }
 
+    /// Copies gathered while a table is made land as one by one copies do,
+    /// in any order, and copies go one by one again after it.
+    #[test]
+    fn batched_descriptor_copies_land_where_single_ones_would() {
+        let Some(host) = host() else {
+            return; // no host GPU
+        };
+        // SAFETY: plain object creation and queries on the host device.
+        let (heap, start, step) = unsafe {
+            let heap: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 16,
+                    ..Default::default()
+                })
+                .expect("a heap");
+            let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+            let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+            (heap, start, step)
+        };
+        let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i * step };
+        let (buffer, _) = host.upload_buffer(1 << 20).expect("an upload buffer");
+        // SAFETY: a live buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        for i in 0..4usize {
+            let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC { BufferLocation: gpu + (i as u64) * 256, SizeInBytes: 256 * (i as u32 + 1) };
+            // SAFETY: a slot of the heap.
+            unsafe { host.device.CreateConstantBufferView(Some(&desc), at(i)) };
+        }
+        let bytes = |i: usize| -> Vec<u8> {
+            // SAFETY: a CPU-only heap's slot is CPU memory of `step` bytes.
+            unsafe { std::slice::from_raw_parts(at(i).ptr as *const u8, step).to_vec() }
+        };
+        // Sources 0..4 to 11, 9, 10, 8 (out of order), gathered.
+        let to = [11usize, 9, 10, 8];
+        copy_batch::begin();
+        for (from, &dst) in to.iter().enumerate() {
+            assert!(copy_batch::add(at(dst), at(from)), "gathered while a table is made");
+        }
+        copy_batch::end();
+        for (from, &dst) in to.iter().enumerate() {
+            assert_eq!(bytes(dst), bytes(from), "slot {dst} holds what slot {from} does");
+        }
+        assert!(!copy_batch::add(at(12), at(0)), "after the table, copies go one by one");
+        // What a slot lets go of while a table is made waits for its end
+        // (with `VICTORY_BATCH_RETIRE=1`).
+        copy_batch::begin();
+        assert_eq!(copy_batch::retire(buffer.clone()).is_none(), copy_batch::retire_on(), "held for the table if on");
+        copy_batch::end();
+        assert!(copy_batch::retire(buffer.clone()).is_some(), "after the table, retired at once by the caller");
+        drop(heap);
+    }
+
     /// A null 3D UAV made on the real device leaves it alive.
     #[test]
     fn null_3d_uav_is_accepted_by_the_device() {
@@ -7030,5 +7097,163 @@ mod bake_flip_tests {
         assert_eq!(cb1(), None);
         drop(cb2);
         assert!(take_pending_list_flip(id2).is_none(), "dropping uncalled closure cleans up entry");
+    }
+}
+
+
+/// The descriptor copies of a table being made, gathered and done in one
+/// `CopyDescriptors` call at its end (`VICTORY_BATCH_COPIES=0`: one
+/// `CopyDescriptorsSimple` each, as before). A table of views the list had
+/// made before was one driver call per entry, two with a raw twin: some
+/// 60,000 a frame, 50 ms of the threads that translate lists (run
+/// entry-split, 2026-11-29), for copies of 32 bytes. Nothing reads a slot of
+/// the table before it is bound, after its end; the sources (this thread's
+/// slots of views the list made, [`ListViews`]) are not written again while
+/// the table is made.
+pub(crate) mod copy_batch {
+    use std::cell::RefCell;
+
+    use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV};
+
+    /// The most copies in one call.
+    const MOST: usize = 1024;
+
+    thread_local! {
+        /// Whether a table is being made, and its copies (destination,
+        /// source); the vector is kept from table to table.
+        static BATCH: RefCell<(bool, Vec<(usize, usize)>)> = const { RefCell::new((false, Vec::new())) };
+        /// While a table is made: what its slots let go of, retired together
+        /// at its end (one lock of the retired line for the table, not one
+        /// for each of its entries: 71,000 a frame, run keep-timing).
+        static RETIRING: RefCell<Vec<windows::Win32::Graphics::Direct3D12::ID3D12Resource>> = const { RefCell::new(Vec::new()) };
+        /// Inside [`retiring_together`].
+        static TOGETHER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    /// Runs `f`, and retires what the slots it writes let go of together at
+    /// its end, under one lock of the retired line (each waits for every
+    /// submission running then: at least as long as when its slot let go of
+    /// it). For the slots the card's steps fill, some 7,000 a frame on
+    /// several threads at once, one lock each before.
+    pub(crate) fn retiring_together(f: impl FnOnce()) {
+        let was = TOGETHER.with(|t| t.replace(true));
+        f();
+        TOGETHER.with(|t| t.set(was));
+        if was {
+            return;
+        }
+        // (Taken out of the cell first: retiring may drop resources.)
+        let mut retiring = RETIRING.with(|r| std::mem::take(&mut *r.borrow_mut()));
+        crate::host::retire_resources(&mut retiring);
+        RETIRING.with(|r| {
+            let mut r = r.borrow_mut();
+            if r.capacity() < retiring.capacity() {
+                *r = retiring;
+            }
+        });
+    }
+
+    /// Holds `old` for the table being made, if one is; else gives it back
+    /// for the caller to retire.
+    pub(super) fn retire(
+        old: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    ) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+        if !TOGETHER.with(std::cell::Cell::get) && (!retire_on() || !BATCH.with(|b| b.borrow().0)) {
+            return Some(old);
+        }
+        RETIRING.with(|r| r.borrow_mut().push(old));
+        None
+    }
+
+    /// Whether what a table's slots let go of is retired at the table's end
+    /// (off unless `VICTORY_BATCH_RETIRE=1`): it halved the time keeping a
+    /// slot's resource (28.8 to 14.2 ms a frame), but the run that tried it
+    /// (batch-retire, 2026-11-29) lost the device 80 s in, and whether that
+    /// was it is not known (two other runs that day lost it without).
+    pub(super) fn retire_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_BATCH_RETIRE").is_some_and(|v| v == "1"))
+    }
+
+    fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_BATCH_COPIES").is_none_or(|v| v != "0"))
+    }
+
+    /// A table begins: copies are gathered until [`end`].
+    pub(crate) fn begin() {
+        if on() {
+            BATCH.with(|b| {
+                let mut b = b.borrow_mut();
+                b.0 = true;
+                b.1.clear();
+            });
+        }
+    }
+
+    /// Gathers a copy if a table is being made; `false`: the caller copies.
+    pub(super) fn add(dst: D3D12_CPU_DESCRIPTOR_HANDLE, src: D3D12_CPU_DESCRIPTOR_HANDLE) -> bool {
+        BATCH.with(|b| {
+            let mut b = b.borrow_mut();
+            if b.0 {
+                b.1.push((dst.ptr, src.ptr));
+            }
+            b.0
+        })
+    }
+
+    /// The table is made: its copies are done, and copies go one by one
+    /// again.
+    pub(crate) fn end() {
+        let copies = BATCH.with(|b| {
+            let mut b = b.borrow_mut();
+            b.0 = false;
+            std::mem::take(&mut b.1)
+        });
+        if !copies.is_empty()
+            && let Some(host) = crate::host::host()
+        {
+            do_copies(&host.device, &copies);
+        }
+        // (Taken out of the cell first: retiring may drop resources.)
+        let mut retiring = RETIRING.with(|r| std::mem::take(&mut *r.borrow_mut()));
+        crate::host::retire_resources(&mut retiring);
+        RETIRING.with(|r| {
+            let mut r = r.borrow_mut();
+            if r.capacity() < retiring.capacity() {
+                *r = retiring;
+            }
+        });
+        BATCH.with(|b| {
+            let mut b = b.borrow_mut();
+            if b.1.capacity() < copies.capacity() {
+                b.1 = copies;
+                b.1.clear();
+            }
+        });
+    }
+
+    /// `copies` (destination, source; one descriptor each) in as few calls
+    /// as there are [`MOST`] of them.
+    pub(super) fn do_copies(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, copies: &[(usize, usize)]) {
+        let ones = [1u32; MOST];
+        for chunk in copies.chunks(MOST) {
+            let dst: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = chunk.iter().map(|&(d, _)| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: d }).collect();
+            let src: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = chunk.iter().map(|&(_, s)| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: s }).collect();
+            let n = chunk.len() as u32;
+            // SAFETY: live CPU descriptor handles of views (destinations of
+            // our heaps, sources of this thread's), one descriptor each.
+            unsafe {
+                device.CopyDescriptors(
+                    n,
+                    dst.as_ptr(),
+                    Some(ones.as_ptr()),
+                    n,
+                    src.as_ptr(),
+                    Some(ones.as_ptr()),
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            }
+        }
     }
 }

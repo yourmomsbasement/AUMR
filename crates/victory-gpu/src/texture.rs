@@ -248,6 +248,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                 if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
                     return false;
                 }
+                let _kind = crate::host::waiting_for(crate::host::wait_kind::ALIAS);
                 let Some(buffer) = host.uav_buffer(bytes[0]) else {
                     return false;
                 };
@@ -776,6 +777,8 @@ thread_local! {
 }
 
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
+    let from_copy = crate::draw::phase::on() && crate::draw::phase::COPY.get();
+    let _upload = from_copy.then(|| crate::draw::phase::span(crate::draw::phase::COPY_UPLOAD));
     let first = if crate::resource::held_only() { first } else { 0 };
     let host_written = HOST_WRITTEN
         .lock()
@@ -804,6 +807,17 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         return;
     };
     UPLOAD_STAGED.set(true);
+    if from_copy {
+        use crate::draw::phase;
+        phase::count(phase::COPY_STAGED, 1);
+        phase::count(phase::COPY_STAGING_BYTES, staging.bytes);
+        phase::count(phase::COPY_MIPS, u64::from(staging.mips));
+        phase::count(phase::COPY_SUBRESOURCES, staging.footprints.len() as u64);
+        if let Some(first) = staging.footprints.first() {
+            phase::count(phase::COPY_WIDTH, u64::from(first.Footprint.Width));
+            phase::count(phase::COPY_HEIGHT, u64::from(first.Footprint.Height));
+        }
+    }
     use std::sync::atomic::Ordering::Relaxed;
     let baking = BAKING.get();
     if baking {
@@ -1073,6 +1087,17 @@ fn record_upload(
 ) {
     use std::sync::atomic::Ordering::Relaxed;
     const COPY_DEST: u32 = 0x400;
+    use crate::draw::phase;
+    let from_copy = phase::on() && phase::COPY.get();
+    let _timing = from_copy.then(|| phase::span(phase::COPY_RECORD_UPLOAD));
+    if from_copy {
+        phase::count(phase::COPY_RECORD_BYTES, staging.bytes);
+        phase::count(phase::COPY_RECORD_MIPS, u64::from(staging.mips));
+        if let Some(first) = staging.footprints.first() {
+            phase::count(phase::COPY_RECORD_WIDTH, u64::from(first.Footprint.Width));
+            phase::count(phase::COPY_RECORD_HEIGHT, u64::from(first.Footprint.Height));
+        }
+    }
     // A texture cut from a block may lie where another did: what the card
     // holds of that one is done with before the first upload into this one.
     if crate::pool::on() && !staging.uploaded.load(Relaxed) {
@@ -1212,12 +1237,13 @@ pub(crate) fn zeros(list: &HostList, host: &crate::host::Host, texture: &ID3D12R
     if bytes == 0 || bytes == u64::MAX {
         return;
     }
-    let Some((buffer, data)) = list.upload(host, bytes) else {
+    let Some((buffer, at, data)) = list.upload(host, bytes) else {
         return;
     };
-    // SAFETY: a mapped buffer of `bytes` bytes, just made.
+    // SAFETY: a mapped place of `bytes` bytes, the list's alone.
     unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
-    for (i, footprint) in footprints.iter().enumerate() {
+    for (i, footprint) in footprints.iter_mut().enumerate() {
+        footprint.Offset += at;
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
             pResource: unsafe { std::mem::transmute_copy(texture) },
@@ -1278,13 +1304,14 @@ pub(crate) fn card_writes(list: &HostList, resource: This, texture: &ID3D12Resou
                 host.device
                     .GetCopyableFootprints(&d, level, 1, 0, Some(&mut footprint), None, None, Some(&mut bytes));
             }
-            let Some((buffer, data)) = list.upload(host, bytes) else {
+            let Some((buffer, at, data)) = list.upload(host, bytes) else {
                 // (With the levels that share its tiles, if it is one of
                 // the small ones.)
                 unzeroed |= tiled.with_level(level);
                 continue;
             };
-            // SAFETY: a mapped buffer of `bytes` bytes, just made.
+            footprint.Offset += at;
+            // SAFETY: a mapped place of `bytes` bytes, the list's alone.
             unsafe { std::ptr::write_bytes(data, 0, bytes as usize) };
             let to = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: a borrowed pointer the location never releases.
@@ -2192,6 +2219,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
                 crate::residency::note_staging_deferred();
                 return None;
             }
+            let _kind = crate::host::waiting_for(crate::host::wait_kind::STAGING);
             let (buffer, data) = host.upload_buffer(total)?;
             crate::host::name(&buffer, || {
                 format!(

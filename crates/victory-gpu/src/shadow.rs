@@ -420,6 +420,7 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// host has what it takes (`Host::card_ready`). With it, whether it lies
 /// where a copy was before (`crate::pool::card_buffer`): not zeros.
 fn card_for(size: u64) -> Option<(ID3D12Resource, bool)> {
+    let _kind = crate::host::waiting_for(crate::host::wait_kind::TITLE_COPY);
     let there = card_room_for(size);
     if there.is_some() || !card_all() || size >= 1 << 30 {
         return there;
@@ -450,6 +451,7 @@ fn card_all() -> bool {
 
 /// [`card_for`] in the card's own memory.
 fn card_room_for(size: u64) -> Option<(ID3D12Resource, bool)> {
+    let _kind = crate::host::waiting_for(crate::host::wait_kind::TITLE_COPY);
     if !cards() {
         return None;
     }
@@ -557,6 +559,7 @@ static WINDOW_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
 /// A buffer in the card's memory for a window of `size` bytes, if it is to
 /// be there ([`window_card_most`]).
 fn window_card_for(size: u64) -> Option<ID3D12Resource> {
+    let _kind = crate::host::waiting_for(crate::host::wait_kind::WINDOW);
     let there = window_room_for(size);
     if there.is_some() || !windows_own() || !cards() {
         return there;
@@ -595,6 +598,7 @@ static WINDOW_MAPPED_BYTES: AtomicU64 = AtomicU64::new(0);
 /// A buffer for a window of `size` bytes in card memory the CPU maps, if it is
 /// to be there ([`window_mapped_most`]).
 fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let _kind = crate::host::waiting_for(crate::host::wait_kind::WINDOW);
     let most = window_mapped_most();
     if most == 0 {
         return None;
@@ -628,6 +632,7 @@ fn windows_own() -> bool {
 
 /// [`window_card_for`] in the card's own memory.
 fn window_room_for(size: u64) -> Option<ID3D12Resource> {
+    let _kind = crate::host::waiting_for(crate::host::wait_kind::WINDOW);
     let most = window_card_most();
     if most == 0 || !cards() {
         return None;
@@ -2451,6 +2456,7 @@ fn wc_bar() -> bool {
 /// A buffer of `size` bytes in card memory the CPU maps, for [`wc_bar`],
 /// counted with the card sides of copies ([`card_limits`]).
 fn wc_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+    let _kind = crate::host::waiting_for(crate::host::wait_kind::TITLE_COPY);
     let (_, most) = card_limits();
     if size >= 1 << 30 {
         return None;
@@ -4708,7 +4714,10 @@ impl Shadow {
             Some(v) => v != "0",
             None => !cfg!(test),
         });
-        self.copy_inner(from, to, known && skip)
+        let _timer = crate::draw::phase::span(crate::draw::phase::REFRESH_COPY);
+        let copied = self.copy_inner(from, to, known && skip);
+        crate::draw::phase::count(crate::draw::phase::REFRESH_COPIED_BYTES, copied as u64);
+        copied
     }
 
     fn copy_inner(&self, from: usize, to: usize, diff: bool) -> usize {
@@ -5624,6 +5633,7 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
 }
 
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    let _kind = crate::host::waiting_for(crate::host::wait_kind::TITLE_COPY);
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
         return Some(shadow);
@@ -5976,6 +5986,7 @@ fn reserve_within(counter: &AtomicU64, len: u64, most: u64) -> bool {
 }
 
 fn by_address_inner(start: Option<u64>, len: u64, direct: bool) -> Option<Arc<Shadow>> {
+    let _kind = crate::host::waiting_for(crate::host::wait_kind::BY_ADDRESS);
     let host = host()?;
     if !cards() || !host.card_ready() {
         return None;
@@ -6041,6 +6052,7 @@ fn by_address_inner(start: Option<u64>, len: u64, direct: bool) -> Option<Arc<Sh
 static LOOSE: std::sync::RwLock<BTreeMap<(u64, u64), Arc<Shadow>>> = std::sync::RwLock::new(BTreeMap::new());
 
 fn loose(address: u64, end: u64, unsized_ask: bool, any: bool) -> Option<Arc<Shadow>> {
+    let _kind = crate::host::waiting_for(crate::host::wait_kind::WINDOW);
     let (cell, _) = window_of(address, end, WINDOW);
     let named = window_of(address, end, if unsized_ask { WINDOW } else { window() });
     // Under the lock, with the handing out: see `let_go_idle`.
@@ -6173,6 +6185,7 @@ static EXACT_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// those not asked for lately go once there are many (ring positions
 /// change every frame).
 pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
+    let _kind = crate::host::waiting_for(crate::host::wait_kind::VIEW);
     /// Copies kept before the idle ones are looked for, and the askings an
     /// idle one stays for.
     const MANY: usize = 256;

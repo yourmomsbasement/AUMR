@@ -1165,6 +1165,9 @@ pub(crate) extern "system" fn create_heap(
     if desc.alignment != 0 && !desc.alignment.is_power_of_two() {
         return E_INVALIDARG;
     }
+    if desc.flags & XBOX_HEAP_ALLOW_INDIRECT != 0 {
+        HEAPS_ALLOW_INDIRECT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
     let info = AllocationInfo {
         size: desc.size,
         alignment: desc.alignment.max(KIB_64),
@@ -2906,6 +2909,63 @@ fn resource<'a>(this: This) -> &'a Resource {
 
 // The creation methods' own arguments, passed on.
 #[allow(clippy::too_many_arguments)]
+/// The console's own resource flags (`D3D12XBOX_RESOURCE_FLAG_*`,
+/// d3d12_xs.h): prefer an index buffer, allow (prefer) an indirect
+/// argument buffer, prefer a predication buffer.
+pub(crate) const XBOX_PREFER_INDEX: u32 = 0x1_0000;
+pub(crate) const XBOX_ALLOW_INDIRECT: u32 = 0x2_0000;
+pub(crate) const XBOX_PREFER_PREDICATION: u32 = 0x4_0000;
+/// `D3D12XBOX_HEAP_FLAG_ALLOW_INDIRECT_BUFFERS` (0x2 is no PC heap flag).
+pub(crate) const XBOX_HEAP_ALLOW_INDIRECT: u32 = 0x2;
+
+/// Title resources since the start: buffers with [`XBOX_PREFER_INDEX`],
+/// [`XBOX_ALLOW_INDIRECT`], [`XBOX_PREFER_PREDICATION`], other console
+/// bits (0xffff0000), textures with any console bit, those in or made
+/// with heap flag [`XBOX_HEAP_ALLOW_INDIRECT`], and all of them; the
+/// bytes of the first three. For the frame line: whether the title says
+/// which buffers hold indices and indirect arguments.
+/// Title heaps made with [`XBOX_HEAP_ALLOW_INDIRECT`], since the start.
+pub(crate) static HEAPS_ALLOW_INDIRECT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) static XBOX_FLAGS: [std::sync::atomic::AtomicU64; 10] = [const { std::sync::atomic::AtomicU64::new(0) }; 10];
+
+fn count_xbox_flags(desc: &ResourceDesc, heap_flags: u32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let console = desc.flags & 0xffff_0000;
+    let bump = |i: usize| XBOX_FLAGS[i].fetch_add(1, Relaxed);
+    bump(6);
+    if heap_flags & XBOX_HEAP_ALLOW_INDIRECT != 0 {
+        bump(5);
+    }
+    if console == 0 {
+        return;
+    }
+    let new = console & !SEEN.fetch_or(console, Relaxed);
+    if new != 0 {
+        tracing::info!(
+            flags = format_args!("{:#x}", desc.flags),
+            heap_flags = format_args!("{heap_flags:#x}"),
+            dimension = desc.dimension,
+            width = desc.width,
+            "a title resource with console resource flags (D3D12XBOX_RESOURCE_FLAG_*) first seen"
+        );
+    }
+    if desc.dimension != BUFFER {
+        bump(4);
+        return;
+    }
+    for (i, bit) in [XBOX_PREFER_INDEX, XBOX_ALLOW_INDIRECT, XBOX_PREFER_PREDICATION].into_iter().enumerate() {
+        if desc.flags & bit != 0 {
+            bump(i);
+            XBOX_FLAGS[7 + i].fetch_add(desc.width, Relaxed);
+        }
+    }
+    if console & !(XBOX_PREFER_INDEX | XBOX_ALLOW_INDIRECT | XBOX_PREFER_PREDICATION) != 0 {
+        bump(3);
+    }
+}
+
 fn hand_out_resource(
     desc: ResourceDesc,
     heap: HeapProperties,
@@ -2918,6 +2978,7 @@ fn hand_out_resource(
 ) -> HRESULT {
     #[cfg(not(windows))]
     let _ = (state, clear);
+    count_xbox_flags(&desc, heap_flags);
     let resource = Box::new(Resource {
         object: Object::new(&RESOURCE_FUNCTIONS),
         desc,

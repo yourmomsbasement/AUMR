@@ -309,6 +309,7 @@ pub(crate) fn begin_sync_heaps() -> SyncedHeaps {
                 });
                 let _round =
                     crate::timeline::span(if asked { "the heaps' records, for a submission" } else { "the heaps' records, early" });
+                let _timer = crate::draw::phase::span(crate::draw::phase::HEAP_THREAD);
                 let _ = std::panic::catch_unwind(sync_heaps);
             }
         });
@@ -874,23 +875,33 @@ pub(crate) fn with_view_heap<T>(f: impl FnOnce(&host::HostHeap) -> T) -> Option<
     Some(f(host))
 }
 
-/// Makes dynamic slot `index` of the host heap behind the title heap at
-/// `heap`, if that heap still exists, the constant buffer view of `size`
-/// bytes of `buffer` at `gpu`.
-#[cfg(windows)]
-pub(crate) fn constant_slot(
-    heap: usize,
-    index: u32,
+/// [`constant_slot`] for each of `slots` (heap, slot, address, bytes), all
+/// showing `buffer`: the heaps looked up under one hold of the heaps' lock
+/// (one each before, on several threads at once).
+pub(crate) fn constant_slots(
     buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
-    gpu: u64,
-    size: u32,
+    slots: impl Iterator<Item = (usize, u32, u64, u32)>,
 ) {
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    if heaps.iter().any(|&(_, _, h)| h == heap)
-        // SAFETY: registered heaps are live (removed when dropped).
-        && let Some(Some(host)) = unsafe { &*(heap as *const Heap) }.host.get()
-    {
-        host.constant_at(index, buffer, gpu, size);
+    let mut last: Option<(usize, Option<&host::HostHeap>)> = None;
+    for (heap, index, gpu, size) in slots {
+        let found = match last {
+            Some((at, found)) if at == heap => found,
+            _ => {
+                let found = if heaps.iter().any(|&(_, _, h)| h == heap) {
+                    // SAFETY: registered heaps are live (removed when dropped,
+                    // under the lock held here).
+                    unsafe { &*(heap as *const Heap) }.host.get().and_then(Option::as_ref)
+                } else {
+                    None
+                };
+                last = Some((heap, found));
+                found
+            }
+        };
+        if let Some(host) = found {
+            host.constant_at(index, buffer, gpu, size);
+        }
     }
 }
 

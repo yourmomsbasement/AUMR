@@ -56,6 +56,44 @@ pub(super) trait Work: Send {
     /// What has to be met before it goes.
     type Ask;
     fn ask(&self) -> Option<Self::Ask>;
+    /// What kind of wait `ask` is, for the idle times ([`Lane::idle`]):
+    /// [`IDLE_FENCE`], [`IDLE_VALUE`], [`IDLE_LISTS`] (else [`IDLE_OTHER`]).
+    fn why(_ask: &Self::Ask) -> usize {
+        IDLE_OTHER
+    }
+    /// For a wait for memory: its address (0: none).
+    fn key(_ask: &Self::Ask) -> usize {
+        0
+    }
+    /// Whether a write of ours put a value at `key` since `since`: a value
+    /// written once a list had run (0), what shaders wrote copied back (1).
+    fn ours_since(_key: usize, _since: Instant) -> Option<usize> {
+        None
+    }
+    /// What `key` is, for the log.
+    fn describe(_key: usize) -> String {
+        String::new()
+    }
+    /// What `ask` waits for, for the log (when the lane begins to stand at it).
+    fn ask_text(_ask: &Self::Ask) -> String {
+        String::new()
+    }
+    /// For the log: whether it writes a value at `key` once it has run
+    /// (`None`: not known yet, its lists are being translated).
+    fn writes_at(&self, _key: usize) -> Option<bool> {
+        Some(false)
+    }
+    /// For the log: whether work in the air writes a value at `key`.
+    fn in_air(_key: usize) -> bool {
+        false
+    }
+    /// For the log: the kind of queue `queue` is.
+    fn queue_kind(_queue: usize) -> String {
+        String::new()
+    }
+    /// The lane stands, and `ask` is what a queue's first entry waits for:
+    /// whatever it waits for is to be done first where that can be asked.
+    fn hurry(_ask: &Self::Ask) {}
     fn met(ask: &Self::Ask) -> bool;
     /// Whether it is a present: everything before it goes first, met or not.
     fn shows(&self) -> bool;
@@ -114,6 +152,22 @@ struct Entry<W> {
     what: W,
     /// [`Work::mark_now`] when it was put in the line.
     mark: u64,
+    /// When the title put it in the line, and when what it stood for was
+    /// known (its lists translated, [`Lane::unfold`]); for [`going`].
+    at: Instant,
+    unfolded: Option<Instant>,
+}
+
+thread_local! {
+    /// While our thread does an entry ([`Work::go`]): when the title put it
+    /// in the line (the latest of those taken along), when its lists were
+    /// translated, and when it began to be done.
+    static GOING: std::cell::Cell<Option<(Instant, Option<Instant>, Instant)>> = const { std::cell::Cell::new(None) };
+}
+
+/// [`GOING`]: for the flight a submission becomes (`crate::host`).
+pub(crate) fn going() -> Option<(Instant, Option<Instant>, Instant)> {
+    GOING.with(std::cell::Cell::get)
 }
 
 struct State<W> {
@@ -157,7 +211,67 @@ pub(super) struct Lane<W: Work> {
     work: Condvar,
     /// Something was done, or a look at the line ended.
     moved: Condvar,
+    /// Why the last look found nothing to do ([`IDLE_EMPTY`]...), and the
+    /// microseconds our thread stood idle for each reason since the last line.
+    why: std::sync::atomic::AtomicUsize,
+    idle: [std::sync::atomic::AtomicU64; IDLE_KINDS],
+    /// The wait for memory the lane stands at: its address, since when, and
+    /// the microseconds it stood idle at it, put in [`IDLE_VALUE_OURS`] or
+    /// [`IDLE_VALUE`] once it is past (by who met it).
+    pending: Mutex<Pending>,
 }
+
+/// Why the lane stood idle: nothing in the line; its oldest entry waits for a
+/// fence, for a value in memory, for lists still being translated
+/// (`crate::list::thin`); anything else (a present behind something).
+pub(super) const IDLE_EMPTY: usize = 0;
+pub(super) const IDLE_FENCE: usize = 1;
+pub(super) const IDLE_VALUE: usize = 2;
+pub(super) const IDLE_LISTS: usize = 3;
+pub(super) const IDLE_OTHER: usize = 4;
+/// A wait for memory that a write of ours met (a list's value, written when
+/// the list had run: a flight landed); [`IDLE_VALUE`] is then the others
+/// (the title's CPU, or nothing yet).
+pub(super) const IDLE_VALUE_OURS: usize = 5;
+/// A wait for memory that what shaders wrote, copied back by a landing, met.
+pub(super) const IDLE_VALUE_BACK: usize = 6;
+const IDLE_KINDS: usize = 7;
+
+/// Since the last line: the memory waits our writes did not meet, by
+/// address: microseconds stood idle at it, times, and of the last: its
+/// queue and what it waited for.
+static STALLED_AT: Mutex<Vec<(usize, u64, u64, usize, String)>> = Mutex::new(Vec::new());
+
+/// [`Lane::pending`]: the address, since when, microseconds idle, the queue
+/// that waits, and what it waits for.
+struct Pending {
+    key: usize,
+    since: Option<Instant>,
+    us: u64,
+    queue: usize,
+    text: String,
+    /// What the line held when the lane began to stand at it
+    /// (`VICTORY_STALL_HEADS=1`).
+    heads: String,
+}
+
+impl Pending {
+    const fn none() -> Self {
+        Pending { key: 0, since: None, us: 0, queue: 0, text: String::new(), heads: String::new() }
+    }
+}
+
+/// Whether the lane's log says, for its longest memory stalls, what each
+/// queue's first entry stood at and where in the line the write waited for
+/// was (`VICTORY_STALL_HEADS=1`; off by default: it looks at every entry).
+fn heads_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_STALL_HEADS").is_some_and(|v| v == "1"))
+}
+
+/// Since the last line: the longest memory stalls with what the line held
+/// (microseconds, address, the snapshot).
+static STALL_HEADS: Mutex<Vec<(u64, usize, String)>> = Mutex::new(Vec::new());
 
 impl<W: Work> Lane<W> {
     pub(super) const fn new() -> Self {
@@ -174,7 +288,119 @@ impl<W: Work> Lane<W> {
             }),
             work: Condvar::new(),
             moved: Condvar::new(),
+            why: std::sync::atomic::AtomicUsize::new(IDLE_EMPTY),
+            idle: [const { std::sync::atomic::AtomicU64::new(0) }; IDLE_KINDS],
+            pending: Mutex::new(Pending::none()),
         }
+    }
+
+    /// For [`heads_on`]: each queue's first entry and what it stands at, and
+    /// the first entry of the line that writes `key` once it has run (its
+    /// place, queue, whether it is its queue's first, what it stands at);
+    /// the entries whose lists are still being translated ahead of it; and
+    /// whether work in the air writes it.
+    fn snapshot(&self, heads: &[(u64, usize, Option<W::Ask>, bool)], key: usize) -> String {
+        let mut out = String::new();
+        for (number, queue, ask, shows) in heads {
+            let what = match ask {
+                Some(ask) if W::met(ask) => "free".to_string(),
+                Some(ask) => match W::why(ask) {
+                    IDLE_FENCE => "a fence's wait".into(),
+                    IDLE_VALUE => format!("memory at {:#x}", W::key(ask)),
+                    IDLE_LISTS => "lists being translated".into(),
+                    _ => "something".into(),
+                },
+                None if *shows => "a present".into(),
+                None => "nothing".into(),
+            };
+            out += &format!("[queue {queue:#x} {} #{number}: {what}] ", W::queue_kind(*queue));
+        }
+        let state = self.lock();
+        let mut unknown = 0;
+        let mut found = None;
+        for (i, e) in state.items.iter().enumerate() {
+            match e.what.writes_at(key) {
+                None => unknown += 1,
+                Some(true) => {
+                    found = Some((i, e));
+                    break;
+                }
+                Some(false) => {}
+            }
+        }
+        match found {
+            Some((i, e)) => {
+                let first = heads.iter().any(|h| h.0 == e.number && h.1 == e.queue);
+                let stands = e.what.ask().map_or("nothing".to_string(), |a| {
+                    if W::met(&a) { "free".into() } else { format!("waits ({})", W::ask_text(&a)) }
+                });
+                out += &format!(
+                    "| written by entry {i} of {} (#{}), queue {:#x} {}, {} of its queue, which stands at {stands}; \
+                     {unknown} entries ahead of it still being translated",
+                    state.items.len(),
+                    e.number,
+                    e.queue,
+                    W::queue_kind(e.queue),
+                    if first { "the first" } else { "not the first" }
+                );
+            }
+            None => {
+                out += &format!(
+                    "| no entry of the {} in the line writes it ({unknown} still being translated); in the air: {}",
+                    state.items.len(),
+                    W::in_air(key)
+                );
+            }
+        }
+        out
+    }
+
+    /// The wait for memory the lane stood at is past (or another): its idle
+    /// time goes to who met it.
+    fn flush_pending(&self, p: &mut Pending) {
+        if p.us > 0 {
+            let ours = p.since.and_then(|since| W::ours_since(p.key, since));
+            let kind = match ours {
+                Some(0) => IDLE_VALUE_OURS,
+                Some(_) => IDLE_VALUE_BACK,
+                None => IDLE_VALUE,
+            };
+            self.idle[kind].fetch_add(p.us, Relaxed);
+            if p.us >= 3000 && !p.heads.is_empty() {
+                let mut kept = STALL_HEADS.lock().unwrap_or_else(|e| e.into_inner());
+                kept.push((p.us, p.key, std::mem::take(&mut p.heads)));
+                kept.sort_unstable_by_key(|k| std::cmp::Reverse(k.0));
+                kept.truncate(3);
+            }
+            if ours.is_none() {
+                #[cfg(windows)]
+                if p.us >= 3000 {
+                    super::writer::arm(p.key);
+                }
+                let mut at = STALLED_AT.lock().unwrap_or_else(|e| e.into_inner());
+                let text = std::mem::take(&mut p.text);
+                match at.iter_mut().find(|s| s.0 == p.key) {
+                    Some(s) => (s.1, s.2, s.3, s.4) = (s.1 + p.us, s.2 + 1, p.queue, text),
+                    None => at.push((p.key, p.us, 1, p.queue, text)),
+                }
+            }
+        }
+        *p = Pending::none();
+    }
+
+    /// Microseconds our thread stood idle since the last call, by reason
+    /// ([`IDLE_EMPTY`]...).
+    pub(super) fn idle(&self) -> [u64; IDLE_KINDS] {
+        std::array::from_fn(|i| self.idle[i].swap(0, Relaxed))
+    }
+
+    /// The addresses of the memory waits our writes did not meet that kept
+    /// the lane idle longest since the last call: address, microseconds,
+    /// times, what it is.
+    pub(super) fn stalled_at(&self, most: usize) -> Vec<(usize, u64, u64, String, usize, String)> {
+        let mut all = std::mem::take(&mut *STALLED_AT.lock().unwrap_or_else(|e| e.into_inner()));
+        all.sort_unstable_by_key(|s| std::cmp::Reverse(s.1));
+        all.into_iter().take(most).map(|(a, us, n, queue, text)| (a, us, n, W::describe(a), queue, text)).collect()
     }
 
     fn lock(&self) -> MutexGuard<'_, State<W>> {
@@ -186,7 +412,7 @@ impl<W: Work> Lane<W> {
         state.runs += usize::from(what.runs());
         let number = state.next;
         state.next += 1;
-        state.items.push_back(Entry { number, queue, what, mark });
+        state.items.push_back(Entry { number, queue, what, mark, at: Instant::now(), unfolded: None });
     }
 
     /// Adds to the end of the line, and has it looked at.
@@ -268,7 +494,10 @@ impl<W: Work> Lane<W> {
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();
+                let idle_from = Instant::now();
+                let mut idled = false;
                 while state.asked == state.served {
+                    idled = true;
                     if state.items.is_empty() {
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
                     } else {
@@ -280,6 +509,15 @@ impl<W: Work> Lane<W> {
                         if out.timed_out() {
                             break;
                         }
+                    }
+                }
+                if idled {
+                    let why = self.why.load(Relaxed).min(IDLE_KINDS - 1);
+                    let us = idle_from.elapsed().as_micros() as u64;
+                    if why == IDLE_VALUE {
+                        self.pending.lock().unwrap_or_else(|e| e.into_inner()).us += us;
+                    } else {
+                        self.idle[why].fetch_add(us, Relaxed);
                     }
                 }
                 (state.asked, state.next)
@@ -301,12 +539,13 @@ impl<W: Work> Lane<W> {
     fn unfold(state: &mut State<W>, at: usize, entry: Entry<W>) {
         let began = Instant::now();
         let (number, queue, runs, mark) = (entry.number, entry.queue, usize::from(entry.what.runs()), entry.mark);
+        let (put_at, unfolded) = (entry.at, Some(began));
         let parts = entry.what.unfold();
         STATS[UNFOLDING].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         state.runs -= runs;
         state.runs += parts.iter().filter(|p| p.runs()).count();
         for (i, what) in parts.into_iter().enumerate() {
-            state.items.insert(at + i, Entry { number, queue, what, mark });
+            state.items.insert(at + i, Entry { number, queue, what, mark, at: put_at, unfolded });
         }
     }
 
@@ -327,6 +566,8 @@ impl<W: Work> Lane<W> {
             }
         }
         let Some(&(first, ..)) = heads.first() else {
+            self.why.store(IDLE_EMPTY, Relaxed);
+            self.flush_pending(&mut self.pending.lock().unwrap_or_else(|e| e.into_inner()));
             return false;
         };
         let ready = heads.iter().find(|(number, _, ask, shows)| match ask {
@@ -335,8 +576,32 @@ impl<W: Work> Lane<W> {
             None => !shows || *number == first || !super::forces(),
         });
         let (number, forced) = match ready {
-            Some(head) => (head.0, false),
+            Some(head) => {
+                self.flush_pending(&mut self.pending.lock().unwrap_or_else(|e| e.into_inner()));
+                (head.0, false)
+            }
             None => {
+                // Whatever the queues' first entries wait for, first.
+                for (_, _, ask, _) in &heads {
+                    if let Some(ask) = ask {
+                        W::hurry(ask);
+                    }
+                }
+                // (For the idle times: what the oldest entry waits for.)
+                let why = heads[0].2.as_ref().map_or(IDLE_OTHER, W::why);
+                self.why.store(why, Relaxed);
+                {
+                    let mut p = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                    let key = heads[0].2.as_ref().map_or(0, W::key);
+                    if why != IDLE_VALUE || p.key != key {
+                        self.flush_pending(&mut p);
+                        if why == IDLE_VALUE {
+                            let text = heads[0].2.as_ref().map(W::ask_text).unwrap_or_default();
+                            let snapshot = if heads_on() { self.snapshot(&heads, key) } else { String::new() };
+                            *p = Pending { key, since: Some(Instant::now()), us: 0, queue: heads[0].1, text, heads: snapshot };
+                        }
+                    }
+                }
                 // Nothing is free to run. With a present in the line the
                 // oldest goes on regardless: a wait is not kept across
                 // frames (`super::present`). (Not while there is work whose
@@ -405,19 +670,24 @@ impl<W: Work> Lane<W> {
                 state.items.insert(at, next);
                 break;
             }
-            let Entry { number, queue, what, mark: theirs } = next;
+            let Entry { number, queue, what, mark: theirs, at: their_at, unfolded: their_unfolded } = next;
             let waits = what.ask().is_some() && what.raises();
             match entry.what.take_along(what) {
                 Ok(run) => {
                     runs += usize::from(run);
                     mark = mark.max(theirs);
+                    // (The latest submission taken along is the one a
+                    // signal behind them all waits for longest.)
+                    if their_at > entry.at {
+                        (entry.at, entry.unfolded) = (their_at, their_unfolded);
+                    }
                     if waits {
                         let later = W::mark_later();
                         self.lock().raise(queue, later);
                     }
                 }
                 Err(what) => {
-                    self.lock().items.insert(at, Entry { number, queue, what, mark: theirs });
+                    self.lock().items.insert(at, Entry { number, queue, what, mark: theirs, at: their_at, unfolded: their_unfolded });
                     break;
                 }
             }
@@ -426,7 +696,9 @@ impl<W: Work> Lane<W> {
             let floor = self.lock().floor(entry.queue);
             entry.what.marked(mark.max(floor));
         }
+        GOING.with(|g| g.set(Some((entry.at, entry.unfolded, Instant::now()))));
         entry.what.go(forced);
+        GOING.with(|g| g.set(None));
         {
             let mut state = self.lock();
             state.running = None;
@@ -491,6 +763,78 @@ impl Work for Job {
 
     fn folded(&self) -> bool {
         matches!(self, Job::Lists(..))
+    }
+
+    fn why(ask: &Ask) -> usize {
+        match ask {
+            Ask::Wait(..) => IDLE_FENCE,
+            Ask::Value(_) => IDLE_VALUE,
+            Ask::Lists(_) => IDLE_LISTS,
+        }
+    }
+
+    fn key(ask: &Ask) -> usize {
+        match ask {
+            Ask::Value(wait) => wait.place().0,
+            _ => 0,
+        }
+    }
+
+    fn ours_since(key: usize, since: Instant) -> Option<usize> {
+        super::ours_since(key, since)
+    }
+
+    fn ask_text(ask: &Ask) -> String {
+        match ask {
+            Ask::Value(wait) => wait.describe(),
+            _ => String::new(),
+        }
+    }
+
+    fn writes_at(&self, key: usize) -> Option<bool> {
+        match self {
+            Job::Run(_, lists, order) | Job::Joined(_, lists, order, ..) => {
+                Some(order.iter().any(|&i| crate::host::writes_at(lists[i].host(), key)))
+            }
+            Job::Lists(..) => None,
+            _ => Some(false),
+        }
+    }
+
+    fn in_air(key: usize) -> bool {
+        crate::host::late_writes_at(key)
+    }
+
+    fn hurry(ask: &Ask) {
+        if let Ask::Lists(recordings) = ask {
+            crate::list::thin::hurry(recordings);
+        }
+    }
+
+    fn queue_kind(queue: usize) -> String {
+        match super::kind_of(queue) {
+            Some(0) => "(direct)".into(),
+            Some(2) => "(compute)".into(),
+            Some(3) => "(copy)".into(),
+            Some(k) => format!("(kind {k})"),
+            None => "(?)".into(),
+        }
+    }
+
+    fn describe(key: usize) -> String {
+        let mut raw = [0u8; 8];
+        let now = if crate::host::read_into(key as *const u8, &mut raw) {
+            format!("{:#x} there now", u64::from_le_bytes(raw))
+        } else {
+            "not readable now".into()
+        };
+        now + ", " + &match crate::shadow::find(key as u64, 8) {
+            Some(copy) => {
+                let (start, len) = copy.span();
+                format!("in the host copy of {start:#x}+{len:#x}")
+            }
+            None => "in no host copy".into(),
+        }
     }
 
     fn unfold(self) -> Vec<Self> {
@@ -944,13 +1288,14 @@ pub(super) fn present(
 /// For the frame-rate line.
 pub(super) fn line(frames: f64) {
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64).collect();
+    let idle = LANE.idle();
     let ms = |i: usize| s[i] / 1000.0 / frames;
     tracing::info!(
         "submissions prepared by a thread of ours, per frame (VICTORY_ASYNC_SUBMIT): {:.1} in {:.1} presents, {:.1} in the line \
          when one was added (at most {:.0}); that thread worked {:.1} ms, and {:.2} ms more taking translated lists out of the \
          line (under its lock); threads of the title waited {:.1} ms for room in the \
          line, {:.1} ms at presents, {:.1} ms in {:.1} drains; waits not met at a present {:.2}; {:.1} of the \
-         submissions were prepared together with the one before them (VICTORY_JOIN_PARTS)",
+         submissions were prepared together with the one before them (VICTORY_JOIN_PARTS); that thread stood idle {:.1} ms          with the line empty, {:.1} ms at a fence's wait, {:.1} ms at a wait for memory that a list's value written once it had run met, {:.1} ms at one that what shaders wrote, copied back, met, and {:.1} ms at one neither did (the title's CPU), {:.1} ms for lists still being translated, {:.1} ms otherwise",
         s[RUNS] / frames,
         s[PRESENTS] / frames,
         s[DEPTH] / s[RUNS].max(1.0),
@@ -962,8 +1307,29 @@ pub(super) fn line(frames: f64) {
         ms(DRAINING),
         s[DRAINS] / frames,
         s[FORCED] / frames,
-        s[JOINED] / frames
+        s[JOINED] / frames,
+        idle[IDLE_EMPTY] as f64 / 1000.0 / frames,
+        idle[IDLE_FENCE] as f64 / 1000.0 / frames,
+        idle[IDLE_VALUE_OURS] as f64 / 1000.0 / frames,
+        idle[IDLE_VALUE_BACK] as f64 / 1000.0 / frames,
+        idle[IDLE_VALUE] as f64 / 1000.0 / frames,
+        idle[IDLE_LISTS] as f64 / 1000.0 / frames,
+        idle[IDLE_OTHER] as f64 / 1000.0 / frames
     );
+    #[cfg(windows)]
+    super::writer::log(frames);
+    for (us, at, heads) in std::mem::take(&mut *STALL_HEADS.lock().unwrap_or_else(|e| e.into_inner())) {
+        tracing::info!("the submit lane stood {:.1} ms at memory at {at:#x}; the line when it began: {heads}", us as f64 / 1000.0);
+    }
+    for (at, us, n, what, queue, asked) in LANE.stalled_at(4) {
+        tracing::info!(
+            "the submit lane stood idle at a wait for memory at {at:#x} ({what}): {:.2} ms a frame in {:.1} waits; the last: \
+             queue {queue:#x} (kind {:?}), {asked}",
+            us as f64 / 1000.0 / frames,
+            n as f64 / frames,
+            super::kind_of(queue),
+        );
+    }
 }
 
 #[cfg(test)]

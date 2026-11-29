@@ -88,6 +88,7 @@ impl Front {
 
     /// Begins a recording, with `pipeline` bound.
     pub(super) fn begin(&mut self, kind: u32, pipeline: This) {
+        let _caller = crate::host::title_cpu::enter(false, false);
         self.leave();
         self.recording = Some(Arc::new(Recording::new(kind)));
         self.closed = false;
@@ -97,6 +98,7 @@ impl Front {
 
     #[inline]
     fn put(&mut self, op: u64, args: &[u64]) {
+        let _caller = crate::host::title_cpu::enter(false, true);
         if self.closed || self.recording.is_none() {
             return;
         }
@@ -109,6 +111,7 @@ impl Front {
 
     /// [`Self::put`] of some words and then the bytes of some things.
     fn put_with(&mut self, op: u64, args: &[u64], blobs: &[&[u8]]) {
+        let _caller = crate::host::title_cpu::enter(false, true);
         if self.closed || self.recording.is_none() {
             return;
         }
@@ -150,6 +153,7 @@ impl Front {
     }
 
     fn close(&mut self) {
+        let _caller = crate::host::title_cpu::enter(false, false);
         if self.closed {
             return;
         }
@@ -343,11 +347,68 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
         .collect()
 }
 
+/// Whether the submit lane, when it cannot go on, has the lists the first
+/// entry of each queue stands for translated first ([`hurry`]; off unless
+/// `VICTORY_THIN_HURRY=1`). It changed nothing in run thin-hurry
+/// (2026-11-29): of the lists the lane stood at, 80-97% were already being
+/// translated when it looked, and the frame rate and the lane's idle time
+/// stayed as they were.
+pub(crate) fn hurry_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_HURRY").is_some_and(|v| v == "1"))
+}
+
+/// Since the last line: of the recordings [`hurry`] was asked for that were
+/// not translated yet, those it moved to the front of [`READY`], those already
+/// there, those being translated or with nothing handed over yet.
+static HURRIED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+/// The submit lane stands until `recordings` are translated: those among
+/// [`READY`] go to its front (in their order), ahead of lists submitted later
+/// or not submitted yet. The title hands its lists over in pieces as it
+/// records them, so lists it records for the next frames fill [`READY`]
+/// while the first entry of the line, which the lane needs now, waits behind
+/// them (runs stall-heads, 2026-11-29: the main queue's first entry stood at
+/// its lists' translation at every long stall of the lane).
+pub(crate) fn hurry(recordings: &[Arc<Recording>]) {
+    if !hurry_on() {
+        return;
+    }
+    let mut ready = held(&READY);
+    let mut front = 0;
+    for r in recordings.iter().filter(|r| !r.done()) {
+        match ready.iter().position(|q| Arc::ptr_eq(q, r)) {
+            Some(at) if at == front => {
+                front += 1;
+                HURRIED[1].fetch_add(1, Relaxed);
+            }
+            Some(at) => {
+                if let Some(q) = ready.remove(at) {
+                    ready.insert(front, q);
+                }
+                front += 1;
+                HURRIED[0].fetch_add(1, Relaxed);
+            }
+            None => {
+                HURRIED[2].fetch_add(1, Relaxed);
+            }
+        }
+    }
+}
+
 /// For the frame-rate line.
 pub(crate) fn line(frames: f64) {
     if !wanted() || !on() {
         return;
     }
+    let h: Vec<f64> = HURRIED.iter().map(|h| h.swap(0, Relaxed) as f64 / frames).collect();
+    tracing::info!(
+        "lists the submit lane stood at, per frame, counted at each of its looks (VICTORY_THIN_HURRY): {:.1} moved to the front of the line of lists to \
+         translate, {:.1} already at its front, {:.1} being translated or with nothing handed over yet",
+        h[0],
+        h[1],
+        h[2]
+    );
     let s: Vec<f64> = STATS.iter().map(|s| s.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
         "list calls translated by threads of ours per frame (VICTORY_THIN): {:.0} in {:.1} ms (all threads), {:.1} lists, {:.1} pieces; left in the middle {:.2}",
@@ -357,6 +418,8 @@ pub(crate) fn line(frames: f64) {
         CHUNKS.swap(0, Relaxed) as f64 / frames,
         s[3]
     );
+    op_stats::line(frames);
+    crate::draw::phase::line(frames);
 }
 
 #[inline]
@@ -396,8 +459,11 @@ impl Word for f32 {
 macro_rules! plain {
     ($($op:ident $name:ident = $was:path, ($($a:ident: $t:ty),*);)*) => {
         #[allow(clippy::upper_case_acronyms, non_camel_case_types)]
+        #[derive(Clone, Copy)]
         #[repr(u64)]
         enum Plain { $($op),* , END }
+        /// The plain methods' names, by op.
+        const PLAIN_NAMES: &[&str] = &[$(stringify!($name)),*];
         $(extern "system" fn $name(this: This $(, $a: $t)*) {
             front(this).put(Plain::$op as u64, &[$(Word::word($a)),*]);
         })*
@@ -712,11 +778,26 @@ extern "system" fn copy_texture_region_x(
 fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool) {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = left();
+    let stats = op_stats::on();
+    let timed_piece = stats && crate::draw::phase::pick_eighth();
+    if timed_piece { op_stats::start_piece(); }
+    let mut timed: Option<(u64, std::time::Instant, u64)> = None;
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
         i += 1 + len;
         calls += 1;
+        let full_rate = stats && (matches!(op, COPY_TEXTURE | RESET | CLOSE) || op == Plain::DISPATCH_X as u64);
+        if timed_piece || full_rate || timed.is_some() {
+            let now = std::time::Instant::now();
+            if let Some((was, began, weight)) = timed.take() {
+                op_stats::spent(was, (now - began).as_nanos() as u64, weight);
+            }
+            if timed_piece || full_rate {
+                timed = Some((op, now, if full_rate { 1 } else { 8 }));
+            }
+        }
+        if timed_piece { op_stats::seen(list, op, w); }
         if calls % 64 == 0 {
             skip = left();
         }
@@ -740,7 +821,12 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         if skip && op != CLOSE && op != RESET {
             continue;
         }
-        if run_plain(op, list, w) {
+        if stats && op == Plain::DISPATCH_X as u64 {
+            crate::draw::phase::XBOX.set(true);
+            let handled = run_plain(op, list, w);
+            crate::draw::phase::XBOX.set(false);
+            if handled { continue; }
+        } else if run_plain(op, list, w) {
             continue;
         }
         let n = w.first().map_or(0, |&n| n as usize);
@@ -819,6 +905,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                 );
             }
             COPY_TEXTURE => {
+                if stats { crate::draw::phase::COPY.set(true); }
                 let step = size_of::<CopyLocation>().div_ceil(8);
                 let boxed = (w[1] >> 32) as usize;
                 super::copy_texture_region(
@@ -830,11 +917,168 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
                     at_or(w, 2 + step),
                     at(w, 2 + 2 * step, boxed),
                 );
+                if stats { crate::draw::phase::COPY.set(false); }
             }
             _ => {}
         }
     }
+    if let Some((was, began, weight)) = timed {
+        op_stats::spent(was, began.elapsed().as_nanos() as u64, weight);
+    }
     (calls, closed)
+}
+
+/// With `VICTORY_THIN_STATS=1`: per op of the stream, the calls, the time
+/// translating them, and the calls that repeat the op's last call with the
+/// same arguments (and slot, where it has one) in the same list: work that
+/// could be left out, a state set to what it already was. (Approximate: a
+/// list whose pieces go to several threads restarts its count on each, and
+/// a repeat after a call that resets that state, such as another root
+/// signature, is not one.)
+mod op_stats {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    const OPS: usize = 64;
+    static STATS: [[AtomicU64; 3]; OPS] = [const { [const { AtomicU64::new(0) }; 3] }; OPS];
+
+    pub(super) fn on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_STATS").is_some_and(|v| v == "1"))
+    }
+
+    pub(super) fn spent(op: u64, ns: u64, weight: u64) {
+        let at = (op as usize).min(OPS - 1);
+        STATS[at][0].fetch_add(weight, Relaxed);
+        STATS[at][1].fetch_add(ns * weight, Relaxed);
+    }
+
+    /// The key a call's state is kept under: its op, and its slot for the
+    /// methods that set one of several.
+    fn key(op: u64, w: &[u64]) -> u64 {
+        let slotted = [
+            Plain::COMPUTE_TABLE,
+            Plain::GRAPHICS_TABLE,
+            Plain::COMPUTE_CONSTANT,
+            Plain::GRAPHICS_CONSTANT,
+            Plain::COMPUTE_VIEW,
+            Plain::GRAPHICS_VIEW,
+        ]
+        .iter()
+        .any(|p| *p as u64 == op)
+            || op == COMPUTE_CONSTANTS
+            || op == GRAPHICS_CONSTANTS
+            || op == VERTEX_BUFFERS;
+        let slot = if slotted { w.first().map_or(0, |&v| v & 0xffff_ffff) } else { 0 };
+        op | slot << 16
+    }
+
+    /// Whether repeating it can be left out at all: state, not work.
+    fn state(op: u64) -> bool {
+        [
+            Plain::TOPOLOGY,
+            Plain::STENCIL_REF,
+            Plain::DEPTH_BOUNDS,
+            Plain::COMPUTE_TABLE,
+            Plain::GRAPHICS_TABLE,
+            Plain::COMPUTE_CONSTANT,
+            Plain::GRAPHICS_CONSTANT,
+            Plain::COMPUTE_VIEW,
+            Plain::GRAPHICS_VIEW,
+            Plain::SET_PIPELINE,
+        ]
+        .iter()
+        .any(|p| *p as u64 == op)
+            || [VIEWPORTS, SCISSORS, BLEND_FACTOR, HEAPS, COMPUTE_CONSTANTS, GRAPHICS_CONSTANTS, INDEX_BUFFER, VERTEX_BUFFERS, TARGETS]
+                .contains(&op)
+    }
+
+    thread_local! {
+        static LAST: std::cell::RefCell<(usize, std::collections::HashMap<u64, u64>)> =
+            std::cell::RefCell::new((0, std::collections::HashMap::new()));
+    }
+
+    pub(super) fn start_piece() {
+        LAST.with(|l| l.borrow_mut().1.clear());
+    }
+
+    pub(super) fn seen(list: This, op: u64, w: &[u64]) {
+        if !state(op) {
+            if op == RESET {
+                LAST.with(|l| l.borrow_mut().1.clear());
+            }
+            return;
+        }
+        let hash = w.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &v| (h ^ v).wrapping_mul(0x100_0000_01b3));
+        let repeat = LAST.with(|l| {
+            let mut l = l.borrow_mut();
+            if l.0 != list as usize {
+                l.0 = list as usize;
+                l.1.clear();
+            }
+            l.1.insert(key(op, w), hash) == Some(hash)
+        });
+        if repeat {
+            STATS[(op as usize).min(OPS - 1)][2].fetch_add(8, Relaxed);
+        }
+    }
+
+    fn name(op: u64) -> &'static str {
+        const AFTER: [&str; 18] = [
+            "reset", "close", "upload", "barrier", "barrier groups", "viewports", "scissors", "blend factor", "heaps",
+            "compute constants", "graphics constants", "index buffer", "vertex buffers", "targets", "clear rtv",
+            "clear dsv", "copy texture", "external",
+        ];
+        let op = op as usize;
+        PLAIN_NAMES.get(op).copied().or_else(|| AFTER.get(op.wrapping_sub(Plain::END as usize)).copied()).unwrap_or("?")
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn ops_are_named_as_the_stream_numbers_them() {
+        assert_eq!(name(Plain::DRAW as u64), "draw");
+        assert_eq!(name(Plain::SET_PIPELINE as u64), "set_pipeline");
+        assert_eq!(name(RESET), "reset");
+        assert_eq!(name(COPY_TEXTURE), "copy texture");
+        assert_eq!(name(EXTERNAL), "external");
+        assert!(state(Plain::GRAPHICS_TABLE as u64) && !state(Plain::DRAW as u64));
+        assert_ne!(key(Plain::GRAPHICS_TABLE as u64, &[1, 5]), key(Plain::GRAPHICS_TABLE as u64, &[2, 5]));
+    }
+
+    pub(super) fn line(frames: f64) {
+        if !on() {
+            return;
+        }
+        let mut rows: Vec<(usize, [u64; 3])> = STATS
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i, [0, 1, 2].map(|k| s[k].swap(0, Relaxed))))
+            .filter(|(_, s)| s[0] > 0)
+            .collect();
+        rows.sort_by_key(|(_, s)| std::cmp::Reverse(s[1]));
+        let calls: u64 = rows.iter().map(|r| r.1[0]).sum();
+        let repeats: u64 = rows.iter().map(|r| r.1[2]).sum();
+        let ns: u64 = rows.iter().map(|r| r.1[1]).sum();
+        let text: Vec<String> = rows
+            .iter()
+            .map(|(op, s)| {
+                format!(
+                    "{} {:.0} calls {:.1} ms ({:.0}% repeats)",
+                    name(*op as u64),
+                    s[0] as f64 / frames,
+                    s[1] as f64 / 1e6 / frames,
+                    100.0 * s[2] as f64 / s[0].max(1) as f64
+                )
+            })
+            .collect();
+        tracing::info!(
+            "list calls by op per frame (VICTORY_THIN_STATS=1): {:.0} calls, {:.1} ms, {:.0} of them repeats of the same state; {}",
+            calls as f64 / frames,
+            ns as f64 / 1e6 / frames,
+            repeats as f64 / frames,
+            text.join("; ")
+        );
+    }
 }
 
 /// The table of a list whose calls are written down: that of the others with

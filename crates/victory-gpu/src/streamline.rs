@@ -1120,10 +1120,16 @@ pub fn upscaler_destroyed(context: usize) {
 const INTERFACE_COMPOSITE: [&str; 2] = ["0602c2384acbb3b2", "a78d088fa55aa495"];
 
 /// Whether draws are looked at for the colour without the interface: frame
-/// generation runs on our swap chain and `VICTORY_FRAMEGEN_HUDLESS` is not 0.
+/// generation runs on our swap chain, `VICTORY_FRAMEGEN_HUDLESS` is not 0,
+/// and frame generation is asked for now ([`framegen_wanted`]). Ready but
+/// off (`VICTORY_FRAMEGEN_X=0` until the settings menu asks), a copy of the
+/// whole frame went in front of every interface composite for nothing
+/// (about 17 a frame at 2560x1440, run send-parts 2026-11-29: 0 presents
+/// with frame generation on). The present it is switched on at may then
+/// find none (counted as "had none").
 #[inline]
 pub(crate) fn hudless_wanted() -> bool {
-    HUDLESS_WANTED.load(Relaxed)
+    HUDLESS_WANTED.load(Relaxed) && framegen_wanted() != 0
 }
 
 static HUDLESS_WANTED: AtomicBool = AtomicBool::new(false);

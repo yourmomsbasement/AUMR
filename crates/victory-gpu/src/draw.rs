@@ -1726,6 +1726,7 @@ impl State {
         compute: bool,
         use_: crate::memory::Use,
     ) -> Option<crate::memory::Ready> {
+        let mut timer = crate::draw::phase::Mark::new();
         let heap = match self.heaps[0] {
             0 => None,
             h => crate::descriptor::heap(h as This).host(),
@@ -1755,6 +1756,7 @@ impl State {
                 addresses.push(self.view_address(compute, u.slot, u.dword));
             }
         }
+        timer.next(crate::draw::phase::MEMORY_ROOTS);
         crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads)
     }
 
@@ -1871,8 +1873,10 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let l = &list.list;
+        let mut mark = phase::Mark::sampled();
         // Textures picked by index, before anything asks for them.
         self.early_textures(list, p, compute);
+        mark.next(phase::EARLY);
         if crate::host::walls_trace() {
             self.walls_census(p, compute);
         }
@@ -1926,6 +1930,7 @@ impl State {
             self.host_heaps_set = true;
             self.host_roots = [0; 2];
         }
+        mark.next(phase::HEAPS);
         // The depth target a draw only tests, for the views of it that the
         // draw's shaders read (`readable`).
         let tested = if !compute && self.depth_state == DEPTH_READ {
@@ -1955,13 +1960,16 @@ impl State {
             // The title may release the pipeline before it submits the list.
             list.bind_pipeline(&p.name, &p.pso, &p.root);
         }
+        mark.next(phase::ROOT);
         for stage in &p.stages {
             let t = stage.translated();
             STORES.set(t.stores);
             if t.stores && crate::picked::on() && crate::picked::picks(&stage.shader, &t.picks) {
                 crate::picked::runs_in(list);
             }
+            mark.next(phase::STAGE);
             let made = self.tables(list, &t.tables, compute);
+            mark.next(phase::TABLES);
             STORES.set(true);
             if made.iter().any(|m| m.1 == u32::MAX) {
                 once!("a draw whose descriptor table found no free slots is dropped");
@@ -1984,7 +1992,10 @@ impl State {
                 } else {
                     crate::memory::Use::Reads
                 };
-                let Some(ready) = self.memory_ready(list, &t, compute, use_) else {
+                mark.next(phase::STAGE);
+                let ready = self.memory_ready(list, &t, compute, use_);
+                mark.next(phase::MEMORY);
+                let Some(ready) = ready else {
                     once!("a shader that reads title memory by address without a view heap to hold its views: the draw is dropped");
                     return false;
                 };
@@ -2171,10 +2182,12 @@ impl State {
                     return false;
                 }
             }
+            mark.next(phase::ROOT_ARGS);
         }
         // Depth textures it writes through unordered access: their colour
         // twins hold what they lack from here on.
         list.twins_written();
+        mark.next(phase::TAIL);
         true
     }
 
@@ -3704,6 +3717,8 @@ impl State {
 
     /// Runs a dispatch on the host.
     pub(crate) fn dispatch(&mut self, list: &HostList, x: u32, y: u32, z: u32, flags: u32) {
+        let xbox = phase::on() && phase::XBOX.get();
+        let mut timer = phase::Mark::new();
         // It may write the arguments a window holds clamped.
         self.window = None;
         #[cfg(feature = "diagnostics")]
@@ -3768,7 +3783,11 @@ impl State {
                 self.host_roots[1] = 0;
             }
         }
-        if !self.bind(list, p, true) {
+        timer.next(if xbox { phase::XBOX_FRONT } else { phase::DISPATCH_FRONT });
+        let bound = self.bind(list, p, true);
+        timer.next(if xbox { phase::XBOX_BIND } else { phase::DISPATCH_BIND });
+        let _tail = phase::span(if xbox { phase::XBOX_TAIL } else { phase::DISPATCH_TAIL });
+        if !bound {
             DROPPED.fetch_add(1, Ordering::Relaxed);
             // A stage of the structure builder that cannot be bound is a
             // dropped stage: the others stop too.
@@ -4537,6 +4556,7 @@ impl State {
         plan: &TablePlan,
         compute: bool,
     ) -> Few<(u8, u32), 16> {
+        let mut mark = phase::Mark::sampled();
         let mut fresh = [0u64; 4];
         let selected_slot = |mask: &[u64; 4], slot: u8| mask[usize::from(slot / 64)] & (1u64 << (slot % 64)) != 0;
         for group in &plan.groups {
@@ -4559,6 +4579,7 @@ impl State {
                 self.table_entry(list, &group.entries[e], compute);
             }
         }
+        mark.next(phase::T_DIRECT);
         let mut made = Few::default();
         for group in &plan.groups {
             let slot = group.slot;
@@ -4612,6 +4633,8 @@ impl State {
                 }
                 (table, n, h.0)
             };
+            mark.next(phase::T_KEY);
+            phase::count(phase::C_ENTRIES_HASHED, u64::from(n));
             // Who reads of it, and as what, as far as [`readable`] goes by it.
             let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
@@ -4627,8 +4650,20 @@ impl State {
                         TESTED_DEPTH.set((reader.3, true));
                     }
                     made.push((slot, first * 32));
+                    mark.next(phase::T_HIT_READY);
                     continue;
                 }
+                // Why the quick way was not taken.
+                phase::count(
+                    if !once {
+                        phase::C_HIT_NOT_ONCE
+                    } else if known.epoch != list.epoch() {
+                        phase::C_HIT_EPOCH
+                    } else {
+                        phase::C_HIT_READER
+                    },
+                    1,
+                );
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
@@ -4663,8 +4698,10 @@ impl State {
                     }
                 }
                 made.push((slot, first * 32));
+                mark.next(phase::T_HIT_CHECK);
                 continue;
             }
+            phase::count(phase::C_MISS_ENTRIES, u64::from(n));
             let Some(first) = host.dynamic(n).or_else(|| {
                 crate::host::settle_for_fence();
                 host.dynamic(n)
@@ -4694,6 +4731,9 @@ impl State {
                 self.recording = NEXT.fetch_add(1, Ordering::Relaxed);
             }
             let recording = self.recording;
+            mark.next(phase::E_SETUP);
+            // Its copies of views the list made before go in one call.
+            crate::descriptor::host::copy_batch::begin();
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
             for k in 0..n {
@@ -4704,6 +4744,8 @@ impl State {
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
                     && let Some(mut listed) = host.make_listed(recording, words, index)
                 {
+                    mark.next(phase::E_LISTED);
+                    phase::count(phase::C_LISTED, 1);
                     let kind = group
                         .entry(k)
                         .map(|u| u.kind)
@@ -4726,6 +4768,7 @@ impl State {
                             }
                         }
                     }
+                    mark.next(phase::E_READABLE);
                     // (Told once per record and recording; with
                     // `VICTORY_TABLED_REREAD=1` also of a slot the queue
                     // holds again since: written after its first read.)
@@ -4745,11 +4788,24 @@ impl State {
                     if was != (listed.ready, listed.tabled) {
                         crate::descriptor::host::note_listed(recording, words, listed);
                     }
+                    mark.next(phase::E_TABLED);
                     continue;
                 }
+                mark.next(phase::E_LISTED);
                 let used = group.entry(k);
-                match crate::descriptor::view(table + u64::from(k) * 32) {
+                let decoded = crate::descriptor::view(table + u64::from(k) * 32);
+                mark.next(phase::E_VIEW);
+                match decoded {
                     Some(View::Constant(address, size)) => {
+                        phase::count(phase::C_CONSTANT, 1);
+                        // Bytes a copy at its place earlier in the list
+                        // wrote: the card fills them here (no CPU fill to
+                        // wait for the flights).
+                        if let Some((buffer, gpu)) = list.place_constants(address as usize, size as usize) {
+                            host.constant_at(index, &buffer, gpu, size);
+                            mark.next(phase::E_CONSTANT);
+                            continue;
+                        }
                         let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
                             host.make_null(index);
                             continue;
@@ -4757,15 +4813,19 @@ impl State {
                         let slot = (std::ptr::from_ref(heap) as usize, index);
                         list.defer_constants(to, address as *const u8, size as usize, slot);
                         host.constant_at(index, &buffer, gpu, size);
+                        mark.next(phase::E_CONSTANT);
                     }
                     Some(view) => {
+                        phase::count(phase::C_NEW_VIEW, 1);
                         host.make_at(index, &view);
+                        mark.next(phase::E_MAKE);
                         let kind = used.map(|u| u.kind).or_else(|| {
                             selected.binary_search(&k).ok().and_then(|_| view_kind(&view))
                         });
                         if let Some(kind) = kind {
                             readable(list, kind, &view);
                         }
+                        mark.next(phase::E_READABLE);
                         // The title's slot is a table's: out of the queue
                         // of textures picked by index if the draw read it
                         // (its texture is up to date now), and made in
@@ -4779,6 +4839,7 @@ impl State {
                                 host.mirror_after(list, title + k, table + u64::from(k) * 32);
                             }
                         }
+                        mark.next(phase::E_TABLED);
                     }
                     None => {
                         host.make_null(index);
@@ -4788,7 +4849,9 @@ impl State {
                     }
                 }
             }
+            crate::descriptor::host::copy_batch::end();
             made.push((slot, first * 32));
+            mark.next(phase::T_MISS);
         }
         made
     }
@@ -5177,6 +5240,7 @@ impl State {
         arguments: u64,
         count: Option<u64>,
     ) -> bool {
+        let mut mark = phase::Mark::sampled();
         // Skip before the argument clamp can mutate the indirect buffer.
         #[cfg(feature = "diagnostics")]
         if crate::pipeline::is_skipped(self.pipeline as This) {
@@ -5229,6 +5293,7 @@ impl State {
             ));
             return false;
         }
+        mark.next(phase::IND_FRONT);
         let len = u64::from(stride) * u64::from(max.max(1));
         let Some(args) = crate::shadow::find_any(arguments, len) else {
             why("arguments outside title buffers");
@@ -5244,6 +5309,7 @@ impl State {
             },
             None => None,
         };
+        mark.next(phase::IND_ARGS);
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
             .then(|| host_signature(kind, stride))
             .flatten()
@@ -5395,6 +5461,7 @@ impl State {
                 (bounded, 0, step, true)
             }
         };
+        mark.next(phase::IND_RECORD);
         // Joined to the run before it, or weighed for the frame line
         // (`crate::indirect::merge`).
         use crate::indirect::merge;
@@ -5565,6 +5632,7 @@ impl State {
         } else {
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
+        mark.next(phase::IND_BIND);
         true
     }
 }
@@ -6156,5 +6224,377 @@ mod record_hash_tests {
         // (One record of zeros is among the above.)
         let zeros: Vec<u64> = (2..100).map(|n| of(&vec![[0; 3]; n])).collect();
         assert!(zeros.iter().all(|h| seen.insert(*h)));
+    }
+}
+
+
+/// With `VICTORY_THIN_STATS=1`: where [`State::bind`] and indirect executions
+/// spend their time, summed over all threads (nanoseconds and counts), for
+/// the frame line. A part left early by a dropped draw is not counted.
+pub(crate) mod phase {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    use std::time::Instant;
+
+    pub(crate) const EARLY: usize = 0;
+    pub(crate) const HEAPS: usize = 1;
+    pub(crate) const ROOT: usize = 2;
+    /// A stage's own steps between the timed parts.
+    pub(crate) const STAGE: usize = 3;
+    pub(crate) const TABLES: usize = 4;
+    pub(crate) const MEMORY: usize = 5;
+    /// Root values, constants and views of a stage, after its tables.
+    pub(crate) const ROOT_ARGS: usize = 6;
+    pub(crate) const TAIL: usize = 7;
+    /// Indirect executions: before the binding, the binding, the arguments
+    /// found, the recording of the execution.
+    pub(crate) const IND_FRONT: usize = 8;
+    pub(crate) const IND_BIND: usize = 9;
+    pub(crate) const IND_ARGS: usize = 10;
+    pub(crate) const IND_RECORD: usize = 11;
+    /// Inside `State::tables`: the entries taken directly, a table's key,
+    /// a table made before and ready for this reader, one made before whose
+    /// entries were looked at again, one made now.
+    pub(crate) const T_DIRECT: usize = 12;
+    pub(crate) const T_KEY: usize = 13;
+    pub(crate) const T_HIT_READY: usize = 14;
+    pub(crate) const T_HIT_CHECK: usize = 15;
+    pub(crate) const T_MISS: usize = 16;
+    /// Counts: tables made before looked at again because the quick way is
+    /// off for them (indexed or unordered access), because the list changed
+    /// since (its epoch), or for another reader; entries hashed for keys;
+    /// entries of tables made now.
+    pub(crate) const C_HIT_NOT_ONCE: usize = 17;
+    pub(crate) const C_HIT_EPOCH: usize = 18;
+    pub(crate) const C_HIT_READER: usize = 19;
+    pub(crate) const C_ENTRIES_HASHED: usize = 20;
+    pub(crate) const C_MISS_ENTRIES: usize = 21;
+    /// A table made now, by entry: before the entries (a dynamic range, its
+    /// title slots noted), the look for a view the list made before (and the
+    /// copy of its descriptor), the record decoded, a constant buffer's
+    /// scratch and fill, a new view made, the readiness of what it shows
+    /// (`readable`), the texture slot told and mirrored.
+    pub(crate) const E_SETUP: usize = 22;
+    pub(crate) const E_LISTED: usize = 23;
+    pub(crate) const E_VIEW: usize = 24;
+    pub(crate) const E_CONSTANT: usize = 25;
+    pub(crate) const E_MAKE: usize = 26;
+    pub(crate) const E_READABLE: usize = 27;
+    pub(crate) const E_TABLED: usize = 28;
+    /// Counts of entries: a view the list made before, a constant buffer,
+    /// a new view.
+    pub(crate) const C_LISTED: usize = 29;
+    pub(crate) const C_CONSTANT: usize = 30;
+    pub(crate) const C_NEW_VIEW: usize = 31;
+    /// Inside `HostHeap::make_listed`: the look for the view (and its
+    /// making, the first time in a list), the descriptor's copy (gathered,
+    /// with the twin and the stride), the resource kept for the slot.
+    pub(crate) const L_LOOKUP: usize = 32;
+    pub(crate) const L_COPY: usize = 33;
+    pub(crate) const L_KEEP: usize = 34;
+    /// Counts in `HostHeap::keep` (every slot, not only tables'): the slot
+    /// held that resource already; another one was retired.
+    pub(crate) const C_KEEP_SAME: usize = 35;
+    pub(crate) const C_RETIRED: usize = 36;
+    pub(crate) const MEMORY_ROOTS: usize = 37;
+    pub(crate) const MEMORY_LOCK: usize = 38;
+    pub(crate) const MEMORY_FRAME: usize = 39;
+    pub(crate) const MEMORY_CONSTANTS: usize = 40;
+    pub(crate) const MEMORY_ADDRESSES: usize = 41;
+    pub(crate) const MEMORY_VIEWS: usize = 42;
+    pub(crate) const MEMORY_FINISH: usize = 43;
+    pub(crate) const COPY_UPLOAD: usize = 44;
+    pub(crate) const COPY_STAGING_BYTES: usize = 45;
+    pub(crate) const COPY_SUBRESOURCES: usize = 46;
+    pub(crate) const COPY_WIDTH: usize = 47;
+    pub(crate) const COPY_HEIGHT: usize = 48;
+    pub(crate) const DISPATCH_FRONT: usize = 49;
+    pub(crate) const DISPATCH_BIND: usize = 50;
+    pub(crate) const DISPATCH_TAIL: usize = 51;
+    pub(crate) const XBOX_FRONT: usize = 52;
+    pub(crate) const XBOX_BIND: usize = 53;
+    pub(crate) const XBOX_TAIL: usize = 54;
+    pub(crate) const RESET_CLEANUP: usize = 55;
+    pub(crate) const RESET_SCRATCH: usize = 56;
+    pub(crate) const RESET_DRIVER: usize = 57;
+    pub(crate) const CLOSE_RESOLVE: usize = 58;
+    pub(crate) const CLOSE_DRIVER: usize = 59;
+    pub(crate) const WATCH_KERNEL: usize = 60;
+    pub(crate) const WATCH_PAGES_REQUESTED: usize = 61;
+    pub(crate) const WATCH_PAGES_DIRTY: usize = 62;
+    pub(crate) const SUBMIT_COUNT: usize = 63;
+    pub(crate) const COPY_SPANS: usize = 64;
+    pub(crate) const STALE_BATCH: usize = 65;
+    pub(crate) const STALE_DIRECT: usize = 66;
+    pub(crate) const REFRESH_FRONT: usize = 67;
+    pub(crate) const RUN_DEFERRED: usize = 68;
+    pub(crate) const REFRESH_FLUSH: usize = 69;
+    pub(crate) const CARD_FRONT: usize = 70;
+    pub(crate) const CARD_RECORD_SEND: usize = 71;
+    pub(crate) const CARD_PLAN: usize = 72;
+    pub(crate) const CARD_RECORD_COMPARE: usize = 73;
+    pub(crate) const CARD_TAKE_STEPS: usize = 74;
+    pub(crate) const HEAP_THREAD: usize = 75;
+    pub(crate) const COPY_NATIVE: usize = 76;
+    pub(crate) const COPY_MIPS: usize = 77;
+    pub(crate) const REFRESH_COPY: usize = 78;
+    pub(crate) const REFRESH_COPIED_BYTES: usize = 79;
+    pub(crate) const COPY_STAGED: usize = 80;
+    pub(crate) const SUBMIT_WATCH_KERNEL: usize = 81;
+    pub(crate) const SUBMIT_WATCH_PAGES: usize = 82;
+    pub(crate) const SUBMIT_WATCH_DIRTY: usize = 83;
+    pub(crate) const COPY_READBACK: usize = 84;
+    pub(crate) const COPY_READBACK_ALLOC: usize = 85;
+    pub(crate) const COPY_ZERO_INIT: usize = 86;
+    pub(crate) const COPY_RECORD_UPLOAD: usize = 87;
+    pub(crate) const COPY_RECORD_BYTES: usize = 88;
+    pub(crate) const COPY_RECORD_MIPS: usize = 89;
+    pub(crate) const COPY_RECORD_WIDTH: usize = 90;
+    pub(crate) const COPY_RECORD_HEIGHT: usize = 91;
+    pub(crate) const XBOX_TABLES: usize = 92;
+    pub(crate) const XBOX_MEMORY: usize = 93;
+    pub(crate) const COPY_DESTINATION_LOOKUP: usize = 94;
+    pub(crate) const COPY_SOURCE_PLACE: usize = 95;
+    pub(crate) const COPY_FOOTPRINT_FALLBACK: usize = 96;
+    pub(crate) const COPY_SOURCE_TEXTURE: usize = 97;
+    pub(crate) const COPY_DESTINATION_STATE: usize = 98;
+    pub(crate) const COPY_UAV_ALLOC: usize = 99;
+    pub(crate) const COPY_UAV_BYTES: usize = 100;
+    pub(crate) const COPY_UPLOAD_ALLOC: usize = 101;
+    pub(crate) const COPY_UPLOAD_BYTES: usize = 102;
+    pub(crate) const CARD_DOES: usize = 103;
+    pub(crate) const CARD_PLANNED: usize = 104;
+    pub(crate) const CARD_WRITERS: usize = 105;
+    pub(crate) const CARD_OPS: usize = 106;
+    pub(crate) const CARD_REFRESH: usize = 107;
+    pub(crate) const CARD_RECORD: usize = 108;
+    pub(crate) const CARD_SLOTS: usize = 109;
+    pub(crate) const CARD_STEPS_SEEN: usize = 110;
+    pub(crate) const CARD_STEPS_DONE: usize = 111;
+    pub(crate) const SEND_TAKE: usize = 112;
+    pub(crate) const SEND_OWN_RECORD: usize = 113;
+    pub(crate) const SEND_COPIES: usize = 114;
+    pub(crate) const SEND_PASSES: usize = 115;
+    pub(crate) const SEND_CLOSE_EXECUTE: usize = 116;
+    const NAMES: [&str; 117] = [
+        "early textures", "heaps", "root signature and pipeline", "stages' other steps", "descriptor tables",
+        "title memory by address", "root values and views", "after the stages", "indirect: checks",
+        "indirect: binding and the execution (bind's parts above among it)", "indirect: arguments found",
+        "indirect: clamping (batch, window or pass)",
+        "tables: direct entries",
+        "tables: keys",
+        "tables: made before and ready",
+        "tables: made before, entries looked at again",
+        "tables: made now",
+        "count: looked at again, quick way off (indexed or unordered access)",
+        "count: looked at again, the list changed since",
+        "count: looked at again, another reader",
+        "count: entries hashed",
+        "count: entries of tables made now",
+        "entries: setup",
+        "entries: view the list made before (lookup and copy)",
+        "entries: record decoded",
+        "entries: constant buffer",
+        "entries: new view made",
+        "entries: readiness (readable)",
+        "entries: texture slot told and mirrored",
+        "count: entries from a view the list made before",
+        "count: entries that are constant buffers",
+        "count: entries made as new views",
+        "listed: lookup",
+        "listed: copy, twin, stride",
+        "listed: keep",
+        "count: kept, the same resource",
+        "count: kept, another retired",
+        "memory_roots",
+        "memory_lock",
+        "memory_frame",
+        "memory_constants",
+        "memory_addresses",
+        "memory_views",
+        "memory_finish",
+        "copy_upload",
+        "copy_staging_bytes",
+        "copy_subresources",
+        "copy_width",
+        "copy_height",
+        "dispatch_front",
+        "dispatch_bind",
+        "dispatch_tail",
+        "xbox_front",
+        "xbox_bind",
+        "xbox_tail",
+        "reset_cleanup",
+        "reset_scratch",
+        "reset_driver",
+        "close_resolve",
+        "close_driver",
+        "watch_kernel",
+        "watch_pages_requested",
+        "watch_pages_dirty",
+        "submit_count",
+        "copy_spans",
+        "stale_batch",
+        "stale_direct",
+        "refresh_front",
+        "run_deferred",
+        "refresh_flush",
+        "card_front",
+        "card_record_send",
+        "card_plan",
+        "card_record_compare",
+        "card_take_steps",
+        "heap_thread",
+        "copy_native",
+        "copy_mips",
+        "refresh_copy",
+        "refresh_copied_bytes",
+        "copy_staged",
+        "submit_watch_kernel",
+        "submit_watch_pages",
+        "submit_watch_dirty",
+        "copy_readback",
+        "copy_readback_alloc",
+        "copy_zero_init",
+        "copy_record_upload",
+        "copy_record_bytes",
+        "copy_record_mips",
+        "copy_record_width",
+        "copy_record_height",
+        "xbox_tables",
+        "xbox_memory",
+        "copy_destination_lookup",
+        "copy_source_place",
+        "copy_footprint_fallback",
+        "copy_source_texture",
+        "copy_destination_state",
+        "copy_uav_alloc",
+        "copy_uav_bytes",
+        "copy_upload_alloc",
+        "copy_upload_bytes",
+        "card_does",
+        "card_planned",
+        "card_writers",
+        "card_ops",
+        "card_refresh",
+        "card_record",
+        "card_slots",
+        "card_steps_seen",
+        "card_steps_done",
+        "send_take",
+        "send_own_record",
+        "send_copies",
+        "send_passes",
+        "send_close_execute",
+    ];
+    static NS: [[AtomicU64; 2]; 117] = [const { [const { AtomicU64::new(0) }; 2] }; 117];
+
+    /// Adds `n` to a count (kept in the time column, shown as a number).
+    pub(crate) fn count(what: usize, n: u64) {
+        if on() {
+            NS[what][1].fetch_add(n, Relaxed);
+        }
+    }
+
+    pub(crate) fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_STATS").is_some_and(|v| v == "1"))
+    }
+
+    /// Counts the time since the last mark into a part.
+    pub(crate) struct Mark(Option<Instant>, u64);
+
+    thread_local! {
+        static SEED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    }
+
+    pub(crate) fn pick_eighth() -> bool {
+        SEED.with(|cell| {
+            let mut state = cell.get();
+            if state == 0 {
+                // Distinct TLS addresses seed workers independently.
+                state = ((cell as *const _ as usize >> 4) as u32) | 1;
+            }
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            cell.set(state);
+            state & 7 == 0
+        })
+    }
+
+    impl Mark {
+        pub(crate) fn new() -> Mark {
+            Mark(on().then(Instant::now), 1)
+        }
+
+        /// Time a random eighth of common binding operations. Rare Xbox
+        /// dispatches retain full detail. One selection covers all parts of
+        /// a call so its accounting still follows the original nesting.
+        pub(crate) fn sampled() -> Mark {
+            if !on() { return Mark(None, 0); }
+            if XBOX.get() { return Mark(Some(Instant::now()), 1); }
+            if pick_eighth() { Mark(Some(Instant::now()), 8) } else { Mark(None, 0) }
+        }
+
+        pub(crate) fn next(&mut self, part: usize) {
+            if let Some(was) = self.0 {
+                let now = Instant::now();
+                let ns = (now - was).as_nanos() as u64 * self.1;
+                if matches!(part, TABLES | MEMORY) && XBOX.get() {
+                    let variant = if part == TABLES { XBOX_TABLES } else { XBOX_MEMORY };
+                    NS[variant][0].fetch_add(ns, Relaxed);
+                    NS[variant][1].fetch_add(1, Relaxed);
+                }
+                NS[part][0].fetch_add(ns, Relaxed);
+                NS[part][1].fetch_add(self.1, Relaxed);
+                self.0 = Some(now);
+            }
+        }
+    }
+
+    pub(crate) struct Span(usize, Mark);
+
+    pub(crate) fn span(part: usize) -> Span {
+        Span(part, Mark::new())
+    }
+
+    impl Drop for Span {
+        fn drop(&mut self) {
+            self.1.next(self.0);
+        }
+    }
+
+    thread_local! {
+        pub(crate) static COPY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(crate) static SUBMISSION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        pub(crate) static XBOX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    pub(crate) struct Submission(bool);
+
+    pub(crate) fn submission() -> Option<Submission> {
+        on().then(|| Submission(SUBMISSION.replace(true)))
+    }
+
+    impl Drop for Submission {
+        fn drop(&mut self) {
+            SUBMISSION.set(self.0);
+        }
+    }
+
+    pub(crate) fn line(frames: f64) {
+        if !on() {
+            return;
+        }
+        let v: Vec<[u64; 2]> = NS.iter().map(|p| [p[0].swap(0, Relaxed), p[1].swap(0, Relaxed)]).collect();
+        if v.iter().all(|p| p[1] == 0) {
+            return;
+        }
+        let text: Vec<String> = v
+            .iter()
+            .enumerate()
+            .map(|(i, p)| format!("{} {:.3} ms ({:.3} times)", NAMES[i], p[0] as f64 / 1e6 / frames, p[1] as f64 / frames))
+            .collect();
+        tracing::info!("binding per frame, all threads (VICTORY_THIN_STATS=1): {}", text.join("; "));
     }
 }

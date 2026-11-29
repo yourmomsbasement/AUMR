@@ -1186,7 +1186,10 @@ extern "system" fn copy_texture_region(
         else {
             return;
         };
-        let Some(to) = crate::resource::host_resource(dst.resource) else {
+        let mut timer = crate::draw::phase::Mark::new();
+        let destination = crate::resource::host_resource(dst.resource);
+        timer.next(crate::draw::phase::COPY_DESTINATION_LOOKUP);
+        let Some(to) = destination else {
             // Texture to buffer: a read back. The list copies the texels
             // into a host buffer of ours; once it has run they go to the
             // title's buffer (`HostList::defer_read_back`).
@@ -1196,7 +1199,9 @@ extern "system" fn copy_texture_region(
             // before.
             static COUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            let mut timer = crate::draw::phase::Mark::new();
             let made = read_back(list, dst, x, y, z, src, source_box);
+            timer.next(crate::draw::phase::COPY_READBACK);
             if n <= 16 || n.is_multiple_of(4096) || made.is_err() {
                 static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 if made.is_err() && REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) >= 16 {
@@ -1236,29 +1241,35 @@ extern "system" fn copy_texture_region(
             let Some(data) = buffer_range(src.resource, src.footprint.offset, bytes) else {
                 return;
             };
-            let buffer = match list.place_source(data as usize, bytes as usize) {
+            let mut timer = crate::draw::phase::Mark::new();
+            let placed = list.place_source(data as usize, bytes as usize);
+            timer.next(crate::draw::phase::COPY_SOURCE_PLACE);
+            let buffer = match placed {
                 // What shaders wrote to it, at this place of the list.
-                Some(buffer) => buffer,
+                Some(buffer) => (buffer, 0),
                 None => {
-                    let Some((buffer, staging)) = list.upload(host, bytes) else {
+                    let _timing = crate::draw::phase::span(crate::draw::phase::COPY_FOOTPRINT_FALLBACK);
+                    let Some((buffer, at, staging)) = list.upload(host, bytes) else {
                         return;
                     };
                     // The list owns this mapped D3D12 upload buffer. Wine can
                     // report its address as MEM_FREE, so use the host-upload
                     // path.
-                    list.defer_fill_buffer(&buffer, staging, data, bytes as usize);
-                    buffer
+                    list.defer_fill_buffer(&buffer, at, staging, data, bytes as usize);
+                    (buffer, at)
                 }
             };
+            let (buffer, at) = buffer;
             from.resource = buffer.as_raw().cast_const().cast();
-            from.footprint.offset = 0;
+            from.footprint.offset = at;
             #[cfg(feature = "diagnostics")]
             {
                 // SAFETY: a live buffer.
-                read = Some((unsafe { buffer.GetGPUVirtualAddress() }, bytes));
+                read = Some((unsafe { buffer.GetGPUVirtualAddress() } + at, bytes));
             }
             _upload = buffer;
         } else {
+            let _timing = crate::draw::phase::span(crate::draw::phase::COPY_SOURCE_TEXTURE);
             let Some(texture) = crate::resource::host_resource(src.resource) else {
                 return;
             };
@@ -1281,6 +1292,7 @@ extern "system" fn copy_texture_region(
         }
         // A depth texture shaders also write: what they wrote, first (the
         // source above too).
+        let destination_state = crate::draw::phase::span(crate::draw::phase::COPY_DESTINATION_STATE);
         list.twin_use(dst.resource, false, true);
         // The first copy into a texture of the title's: what it does not
         // write is zeros, as in a texture that was an allocation of its own
@@ -1305,6 +1317,7 @@ extern "system" fn copy_texture_region(
                 if let Some(host) = crate::host::host() {
                     ensure_state(list, dst.resource, COPY_DEST);
                     let _ = list.first_use(dst.resource as usize);
+                    let _timing = crate::draw::phase::span(crate::draw::phase::COPY_ZERO_INIT);
                     crate::texture::zeros(list, host, to);
                 }
             } else {
@@ -1326,6 +1339,7 @@ extern "system" fn copy_texture_region(
             return;
         }
         ensure_state(list, dst.resource, COPY_DEST);
+        drop(destination_state);
         let mut to_location = dst;
         to_location.resource = to.as_raw().cast_const().cast();
         let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
@@ -1355,6 +1369,7 @@ extern "system" fn copy_texture_region(
             assert!(size_of::<CopyLocation>() == size_of::<D3D12_TEXTURE_COPY_LOCATION>());
         // SAFETY: an open list; both locations in the host's layout, naming
         // live resources; the box is the title's (same layout).
+        let mut timer = crate::draw::phase::Mark::new();
         unsafe {
             list.list.CopyTextureRegion(
                 (&raw const to_location).cast(),
@@ -1364,7 +1379,8 @@ extern "system" fn copy_texture_region(
                 (&raw const from).cast(),
                 host_box,
             )
-        };
+        }
+        timer.next(crate::draw::phase::COPY_NATIVE);
     }
     #[cfg(not(windows))]
     let _ = (this, dst, x, y, z, src, source_box);
@@ -1402,7 +1418,9 @@ fn read_back(
     let bytes = pitch * (rows - 1) + row;
     let data = buffer_range(dst.resource, dst.footprint.offset, bytes).ok_or("a destination outside its buffer")?;
     let texture = crate::resource::host_resource(src.resource).ok_or("no host texture")?;
+    let mut timer = crate::draw::phase::Mark::new();
     let buffer = host.read_back_buffer(size).ok_or("no read-back buffer")?;
+    timer.next(crate::draw::phase::COPY_READBACK_ALLOC);
     // As a texture source of any copy: what shaders wrote to a depth twin
     // and what the title wrote itself first, then the state.
     list.twin_use(src.resource, false, false);
@@ -1426,10 +1444,12 @@ fn read_back(
     // SAFETY: an open list; both locations in the host's layout (asserted
     // in `copy_texture_region`), naming a live texture and our buffer, which
     // the list keeps until it is reset; the box is the title's.
+    let mut native = crate::draw::phase::Mark::new();
     unsafe {
         list.list
             .CopyTextureRegion((&raw const to).cast(), 0, 0, 0, (&raw const from).cast(), host_box)
     };
+    native.next(crate::draw::phase::COPY_NATIVE);
     list.defer_read_back(buffer, data, [row as usize, rows as usize, pitch as usize]);
     Ok(())
 }
@@ -2197,6 +2217,30 @@ impl ValueWait {
             return true;
         }
         self.holds_for(u64::from_le_bytes(raw))
+    }
+
+    /// For the log: the comparison, the reference, the width, and the value
+    /// there now.
+    pub(crate) fn describe(&self) -> String {
+        let bytes = if self.wide { 8 } else { 4 };
+        let mut raw = [0u8; 8];
+        let now = if self.address != 0 && crate::host::read_into(self.address as *const u8, &mut raw[..bytes]) {
+            format!("{:#x}", u64::from_le_bytes(raw))
+        } else {
+            "not readable".into()
+        };
+        let comparison = match self.comparison {
+            1 => "never",
+            2 => "<",
+            3 => "==",
+            4 => "<=",
+            5 => ">",
+            6 => "!=",
+            7 => ">=",
+            8 => "always",
+            _ => "?",
+        };
+        format!("waits for the value {comparison} {:#x} ({} bits), {now} there when it began", self.reference, bytes * 8)
     }
 
     /// Where the value waited for is: address and bytes.

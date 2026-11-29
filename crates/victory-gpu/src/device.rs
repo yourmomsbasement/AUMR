@@ -365,6 +365,8 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
     use std::sync::atomic::{AtomicU32, Ordering};
     static CALLS: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
     let calls = CALLS[usize::from(SLOT == 0x218)].fetch_add(1, Ordering::Relaxed) + 1;
+    #[cfg(windows)]
+    deserialized::save(SLOT, desc);
     if !out.is_null() {
         // SAFETY: the title's out pointer (a local of its own).
         unsafe { *out = std::ptr::null() };
@@ -397,6 +399,118 @@ extern "system" fn unknown_pipeline<const SLOT: usize>(
         );
     }
     E_NOTIMPL
+}
+
+/// Saves what the title hands `DeserializeGraphicsPipelineStateX` (0x1c8)
+/// and `DeserializeComputePipelineStateX` (0x218), as d3d12_xs.h lays it
+/// out, to study the packet and metadata formats: a root signature, the
+/// packet and metadata (pointer, size each), then per shader (graphics: PS,
+/// VS, GS, ES, HS, LS, FS; compute: CS) its GPU instructions and metadata.
+/// Each distinct description once, at most [`MOST`] per method, in a
+/// folder beside the shader cache (`VICTORY_DESERIALIZE_DUMP=0`: not).
+#[cfg(windows)]
+pub mod deserialized {
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::{Mutex, OnceLock};
+
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    const MOST: u32 = 256;
+    /// The largest blob read (GPU instructions are tens of KiB).
+    const LARGEST: u64 = 16 << 20;
+    const GRAPHICS: [&str; 7] = ["ps", "vs", "gs", "es", "hs", "ls", "fs"];
+
+    /// Saves descriptions in `dir` from now on.
+    pub fn use_dir(dir: PathBuf) {
+        if std::env::var_os("VICTORY_DESERIALIZE_DUMP").is_none_or(|v| v != "0") {
+            let _ = DIR.set(dir);
+        }
+    }
+
+    fn read(at: u64, len: u64) -> Option<Vec<u8>> {
+        if at == 0 || len == 0 || len > LARGEST {
+            return None;
+        }
+        let mut bytes = vec![0u8; len as usize];
+        crate::host::read_into(at as *const u8, &mut bytes).then_some(bytes)
+    }
+
+    pub(super) fn save(slot: usize, desc: *const u8) {
+        static SAVED: [AtomicU32; 2] = [const { AtomicU32::new(0) }; 2];
+        static SEEN: Mutex<Option<std::collections::HashSet<[u8; 32]>>> = Mutex::new(None);
+        let Some(dir) = DIR.get() else { return };
+        let saved = &SAVED[usize::from(slot == 0x218)];
+        if saved.load(Ordering::Relaxed) >= MOST {
+            return;
+        }
+        let stages: &[&str] = if slot == 0x218 { &["cs"] } else { &GRAPHICS };
+        let count = 5 + 4 * stages.len();
+        let Some(raw) = read(desc as u64, 8 * count as u64) else { return };
+        let words: Vec<u64> = raw.as_chunks::<8>().0.iter().map(|c| u64::from_le_bytes(*c)).collect();
+        // (name, address, size, bytes)
+        let mut blobs = vec![
+            ("packet".to_owned(), words[1], words[2]),
+            ("metadata".to_owned(), words[3], words[4]),
+        ];
+        for (i, stage) in stages.iter().enumerate() {
+            let w = &words[5 + 4 * i..9 + 4 * i];
+            blobs.push((format!("{stage}.isa"), w[0], w[1]));
+            blobs.push((format!("{stage}.meta"), w[2], w[3]));
+        }
+        let read: Vec<_> = blobs.iter().map(|(name, at, len)| (name, *at, *len, read(*at, *len))).collect();
+        let root = crate::root::blob_of(words[0] as crate::object::This).map(<[u8]>::to_vec);
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&slot.to_le_bytes());
+        for (name, _, len, bytes) in &read {
+            hasher.update(name.as_bytes());
+            hasher.update(&len.to_le_bytes());
+            hasher.update(bytes.as_deref().unwrap_or(&[]));
+        }
+        hasher.update(root.as_deref().unwrap_or(&[]));
+        let hash = *hasher.finalize().as_bytes();
+        if !SEEN.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_default().insert(hash) {
+            return;
+        }
+        let n = saved.fetch_add(1, Ordering::Relaxed);
+        if n >= MOST {
+            return;
+        }
+        let kind = if slot == 0x218 { "compute" } else { "graphics" };
+        let hex: String = hash[..8].iter().map(|b| format!("{b:02x}")).collect();
+        let to = dir.join(format!("{kind}-{hex}"));
+        let written = (|| -> std::io::Result<()> {
+            std::fs::create_dir_all(&to)?;
+            let mut text = format!(
+                "method {slot:#x} ({kind}), call saved {n}
+words: {words:#x?}
+root signature at {:#x}: {}
+",
+                words[0],
+                root.as_ref().map_or("not ours or null".to_owned(), |r| format!("{} bytes (root.bin)", r.len())),
+            );
+            if let Some(root) = &root {
+                std::fs::write(to.join("root.bin"), root)?;
+            }
+            for (name, at, len, bytes) in &read {
+                let what = match bytes {
+                    Some(b) => {
+                        std::fs::write(to.join(format!("{name}.bin")), b)?;
+                        "saved"
+                    }
+                    None if *at == 0 || *len == 0 => "none",
+                    None => "not readable or too large",
+                };
+                text += &format!("{name}: at {at:#x}, {len} bytes, {what}
+");
+            }
+            std::fs::write(to.join("desc.txt"), text)
+        })();
+        match written {
+            Ok(()) if n == 0 => tracing::info!(dir = %dir.display(), "saving what the title deserializes pipelines from"),
+            Ok(()) => {}
+            Err(e) => tracing::warn!(error = %e, dir = %to.display(), "a deserialized pipeline's description not saved"),
+        }
+    }
 }
 
 /// The host device's state: the console's device is removed when the host's is

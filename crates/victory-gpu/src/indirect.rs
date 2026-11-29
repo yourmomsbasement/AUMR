@@ -440,7 +440,9 @@ fn clamp_into(
     ahead: bool,
 ) -> bool {
     let before = list.indirect_state(dst);
+    let timing = crate::host::gpu_samples::begin(4, &list.list);
     let recorded = record_clamp_as(c, &list.list, (dst, before), budget, src, count, spec, ahead);
+    if let Some(s) = timing { list.keep_clamp_timing(s); }
     if recorded {
         list.indirect_readable(dst);
     }
@@ -603,7 +605,9 @@ pub(crate) fn open_batch(
     }
     #[cfg(feature = "diagnostics")]
     crate::copystat::add(crate::copystat::C::IndirectBounded, 1);
+    let timing = crate::host::gpu_samples::begin(4, &list.list);
     batch::record(c, &list.list, (&dst, before), budget, sources, jobs);
+    if let Some(s) = timing { list.keep_clamp_timing(s); }
     // SAFETY: the list's own upload memory of that many bytes, 256-byte
     // aligned, until it is reset.
     Some((unsafe { batch::Table::new(at, base, ids) }, dst))
@@ -2697,7 +2701,8 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
             }
             sig.unwrap()
         };
-        // Three records of 65,535 x 16 groups: about half the budget each.
+        // Two records of exactly half the budget drain it under either
+        // oversized-record policy. The third record must run empty.
         let Some((big, big_ptr)) = host.shared_buffer(3 * u64::from(STRIDE)) else {
             return;
         };
@@ -2710,7 +2715,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
         // SAFETY: mapped buffers of these sizes; nothing runs yet.
         unsafe {
             for i in 0..3 {
-                let words = [65535u32, 16, 1];
+                let words = [32768u32, 32, 1];
                 std::ptr::copy_nonoverlapping(
                     words.as_ptr().cast::<u8>(),
                     big_ptr.add(i * STRIDE as usize),
@@ -3156,7 +3161,15 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
         let pass = make_from(&warp.device, batch::SOURCE).expect("the batched clamp must compile on WARP");
         const BUDGET: u32 = 1 << 27;
         // 2^26 vertices each, as much as a draw is let run: two fill it.
-        for (times, records, filled) in [(1u32, 3u64, 2usize), (2, 1, 1), (1, 1, 1), (3, 1, 0)] {
+        // Three executions of a single record form one oversized job.
+        // It takes the remaining budget only under the explicit REST policy.
+        let oversized = if rest() != 0 { BUDGET } else { 0 };
+        for (times, records, filled, charged) in [
+            (1u32, 3u64, 2usize, BUDGET),
+            (2, 1, 1, BUDGET),
+            (1, 1, 1, 1 << 26),
+            (3, 1, 0, oversized),
+        ] {
             let (_src, src_ptr, src_gpu) = warp.shared_buffer(64 << 10);
             let (_budget, budget_ptr, budget_gpu) = warp.shared_buffer(256);
             let (back, back_ptr, _) = warp.shared_buffer(1024);
@@ -3193,7 +3206,7 @@ void main(uint3 group : SV_GroupID, uint3 thread : SV_DispatchThreadID) {
             };
             assert_eq!(out.iter().filter(|&&v| v == 1 << 22).count(), filled, "{times} times {records}: {out:?}");
             assert!(out.iter().all(|&v| v == 0 || v == 1 << 22));
-            assert_eq!(spent, BUDGET.min((1 << 26) * times * records as u32));
+            assert_eq!(spent, charged, "{times} times {records}");
         }
     }
 
