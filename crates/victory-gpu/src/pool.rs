@@ -697,6 +697,7 @@ pub(crate) unsafe fn texture(
             Alignment: 0,
             Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
         };
+        let _kind = crate::host::waiting_for(crate::host::wait_kind::TEXTURE_BLOCK);
         let mut heap: Option<ID3D12Heap> = None;
         // SAFETY: plain creation.
         if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
@@ -809,6 +810,7 @@ fn buffer_heap_properties(kind: Kind) -> D3D12_HEAP_PROPERTIES {
 
 /// A block for buffer sides of `kind`: made resident, and waited for once.
 fn buffer_block(device: &ID3D12Device, kind: Kind) -> Option<ID3D12Heap> {
+    let _wait = crate::host::waiting_for(crate::host::wait_kind::BUFFER_BLOCK);
     let desc = D3D12_HEAP_DESC {
         SizeInBytes: BLOCK,
         Properties: buffer_heap_properties(kind),

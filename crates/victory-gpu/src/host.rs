@@ -318,6 +318,7 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
     MAPPED[1].fetch_add(us, Ordering::Relaxed);
     MAPPED[2].fetch_max(us, Ordering::Relaxed);
+    waited_for_kind(false, us);
     let n = MAPPED[0].load(Ordering::Relaxed);
     if n == 1 || n.is_multiple_of(200) {
         tracing::info!(
@@ -345,6 +346,7 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
     RESIDENT[2].fetch_max(us, Ordering::Relaxed);
+    waited_for_kind(true, us);
     static SAID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = RESIDENT[0].load(Ordering::Relaxed);
     if n >= 1000 * (SAID.load(Ordering::Relaxed) + 1) {
@@ -360,6 +362,92 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
 
 /// Times, microseconds and the longest of [`resident`].
 static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// What the new memory waited for ([`resident`], [`mapped`]) is, so that the
+/// waits can be told apart: one count of them all came to 39,249 waits and
+/// 40.3 s in a world load of 2026-11-28, title buffers' copies already cut
+/// from blocks, and nothing said whose.
+pub(crate) mod wait_kind {
+    pub(crate) const OTHER: usize = 0;
+    /// `Host::upload_buffer`.
+    pub(crate) const UPLOAD: usize = 1;
+    /// `Host::shared_buffer`: CPU sides of copies, windows, read-backs.
+    pub(crate) const SHARED: usize = 2;
+    /// `Host::mapped_card_buffer`.
+    pub(crate) const MAPPED_CARD: usize = 3;
+    /// `Host::uav_buffer`: card sides of copies, windows and arenas.
+    pub(crate) const UAV: usize = 4;
+    /// A block of textures (`crate::pool`).
+    pub(crate) const TEXTURE_BLOCK: usize = 5;
+    /// A block of title buffers' copies (`crate::pool`).
+    pub(crate) const BUFFER_BLOCK: usize = 6;
+    /// A depth texture's twin (`crate::resource`).
+    pub(crate) const TWIN: usize = 7;
+    /// A host texture of its own (not in a block).
+    pub(crate) const TEXTURE: usize = 8;
+    pub(crate) const NAMES: [&str; 9] =
+        ["other", "upload buffers", "shared buffers", "mapped card buffers", "card buffers", "texture blocks", "buffer copy blocks", "depth twins", "textures of their own"];
+}
+
+thread_local! {
+    /// What this thread's new memory is ([`wait_kind`]), while a [`WaitKind`] lives.
+    static WAIT_KIND: std::cell::Cell<usize> = const { std::cell::Cell::new(wait_kind::OTHER) };
+}
+
+/// The waits for new memory, by [`wait_kind`]: how many, and microseconds of
+/// [`resident`] and of [`mapped`]; since the last frame line.
+static WAITED_BY_KIND: [[std::sync::atomic::AtomicU64; 3]; 9] =
+    [const { [const { std::sync::atomic::AtomicU64::new(0) }; 3] }; 9];
+
+/// While it lives, the new memory this thread waits for is of `kind`.
+pub(crate) struct WaitKind(usize);
+
+pub(crate) fn waiting_for(kind: usize) -> WaitKind {
+    WaitKind(WAIT_KIND.replace(kind.min(wait_kind::NAMES.len() - 1)))
+}
+
+impl Drop for WaitKind {
+    fn drop(&mut self) {
+        WAIT_KIND.set(self.0);
+    }
+}
+
+fn waited_for_kind(residency: bool, us: u64) {
+    let counts = &WAITED_BY_KIND[WAIT_KIND.get()];
+    if residency {
+        counts[0].fetch_add(1, Ordering::Relaxed);
+        counts[1].fetch_add(us, Ordering::Relaxed);
+    } else {
+        counts[2].fetch_add(us, Ordering::Relaxed);
+    }
+}
+
+/// For the frame line: the kinds of new memory waited for since the last
+/// one, as "name: n waits, a + b ms", the busiest first; `None` if none.
+fn waited_by_kind() -> Option<String> {
+    let counts: Vec<[u64; 3]> = WAITED_BY_KIND.iter().map(|c| [0, 1, 2].map(|i| c[i].swap(0, Ordering::Relaxed))).collect();
+    kinds_line(&counts)
+}
+
+/// [`waited_by_kind`]'s line of `counts` (by kind: waits, microseconds of
+/// residency, of mapping).
+fn kinds_line(counts: &[[u64; 3]]) -> Option<String> {
+    let mut kinds: Vec<(usize, [u64; 3])> =
+        counts.iter().copied().enumerate().filter(|(_, c)| c[0] > 0 || c[2] > 0).collect();
+    if kinds.is_empty() {
+        return None;
+    }
+    kinds.sort_by_key(|(_, c)| std::cmp::Reverse(c[1] + c[2]));
+    Some(
+        kinds
+            .iter()
+            .map(|(k, c)| {
+                format!("{}: {} waits, {:.1} + {:.1} ms", wait_kind::NAMES[*k], c[0], c[1] as f64 / 1e3, c[2] as f64 / 1e3)
+            })
+            .collect::<Vec<_>>()
+            .join("; "),
+    )
+}
 
 /// Whether memory the card was given stays with it while there is room (on
 /// by default; `VICTORY_KEEP_FREED=0`: it is given back as before). A shader
@@ -1054,6 +1142,42 @@ pub(crate) fn warp_adapter() -> windows::core::Result<IDXGIAdapter> {
             ));
         }
         Ok(adapter)
+    }
+}
+
+#[cfg(test)]
+mod wait_kind_tests {
+    use super::{WAIT_KIND, kinds_line, wait_kind, waiting_for};
+
+    /// The kind set on the thread comes back when its guard goes.
+    #[test]
+    fn a_wait_kind_lasts_while_its_guard_does() {
+        assert_eq!(WAIT_KIND.get(), wait_kind::OTHER);
+        {
+            let _outer = waiting_for(wait_kind::UAV);
+            assert_eq!(WAIT_KIND.get(), wait_kind::UAV);
+            {
+                let _inner = waiting_for(wait_kind::TEXTURE_BLOCK);
+                assert_eq!(WAIT_KIND.get(), wait_kind::TEXTURE_BLOCK);
+            }
+            assert_eq!(WAIT_KIND.get(), wait_kind::UAV);
+        }
+        assert_eq!(WAIT_KIND.get(), wait_kind::OTHER);
+        let _past = waiting_for(99);
+        assert_eq!(WAIT_KIND.get(), wait_kind::NAMES.len() - 1, "a kind past the last is the last");
+    }
+
+    /// The line names the kinds that waited, the busiest first.
+    #[test]
+    fn the_line_names_the_busiest_kinds_first() {
+        let mut counts = [[0u64; 3]; 9];
+        assert_eq!(kinds_line(&counts), None);
+        counts[wait_kind::UAV] = [1, 5_000, 1_000];
+        counts[wait_kind::TEXTURE_BLOCK] = [1, 20_000, 30_000];
+        assert_eq!(
+            kinds_line(&counts).unwrap(),
+            "texture blocks: 1 waits, 20.0 + 30.0 ms; card buffers: 1 waits, 5.0 + 1.0 ms"
+        );
     }
 }
 
@@ -9374,6 +9498,7 @@ impl Host {
     }
 
     pub(crate) fn upload_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let _kind = waiting_for(wait_kind::UPLOAD);
         MADE[0].fetch_add(1, Ordering::Relaxed);
         MADE[1].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -9875,6 +10000,11 @@ impl Meter {
                     per_frame(4) / 1e6,
                     per_frame(5),
                     per_frame(6) / 1e3
+                );
+            }
+            if let Some(kinds) = waited_by_kind() {
+                tracing::info!(
+                    "new memory waited for since the last line (made resident + mapped; VICTORY_WAIT_RESIDENT=0: not), by kind: {kinds}"
                 );
             }
             if crate::pool::buffers_on() {
@@ -10509,6 +10639,7 @@ impl Host {
     /// memory that shaders write, which upload memory cannot be. Starts in
     /// the common state (buffers move out of it implicitly).
     pub(crate) fn shared_buffer(&self, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
+        let _kind = waiting_for(wait_kind::SHARED);
         MADE[2].fetch_add(1, Ordering::Relaxed);
         MADE[3].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
@@ -10593,6 +10724,7 @@ impl Host {
     /// (with `written`) may write. The CPU should only write it: a read of the
     /// mapping crosses the bus a few bytes at a time.
     pub(crate) fn mapped_card_buffer(&self, size: u64, written: bool) -> Option<(ID3D12Resource, *mut u8)> {
+        let _kind = waiting_for(wait_kind::MAPPED_CARD);
         if !self.mapped_card_memory() {
             return None;
         }
@@ -10652,6 +10784,7 @@ impl Host {
     /// A device-local buffer shaders may write (unordered access) and indirect
     /// execution may read, starting in the common state.
     pub(crate) fn uav_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        let _kind = waiting_for(wait_kind::UAV);
         MADE[4].fetch_add(1, Ordering::Relaxed);
         MADE[5].fetch_add(size, Ordering::Relaxed);
         let heap = D3D12_HEAP_PROPERTIES {
