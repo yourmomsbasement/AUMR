@@ -125,6 +125,9 @@ pub(crate) struct Shadow {
     /// staging buffer is written directly by the host and pushed via
     /// [`Shadow::push_direct`] — never refreshed through OS write-watching.
     direct: bool,
+    /// Bytes of [`BY_ADDRESS_CARD_BYTES`] this copy's card side holds (a copy
+    /// [`by_address`] put in the card's own memory), given back when it goes.
+    by_address_card: u64,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -2920,6 +2923,9 @@ static LIVE: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::Ato
 
 impl Drop for Shadow {
     fn drop(&mut self) {
+        if self.by_address_card > 0 {
+            BY_ADDRESS_CARD_BYTES.fetch_sub(self.by_address_card, Ordering::Relaxed);
+        }
         if self.place.is_some() {
             // Never counted with the copies (`Shadow::placed`).
             crate::inplace::gone(self.window, self.len);
@@ -3482,6 +3488,7 @@ impl Shadow {
             full_copied_at: AtomicU64::new(0),
             unfilled_pages: std::sync::atomic::AtomicUsize::new(pages as usize),
             direct: false,
+            by_address_card: 0,
         }
     }
 
@@ -5950,6 +5957,24 @@ pub(crate) fn by_address_direct(len: u64) -> Option<Arc<Shadow>> {
     by_address_inner(None, len, true)
 }
 
+/// Bytes of [`by_address`] copies' card sides alive in the card's own memory,
+/// held to `VICTORY_MEMORY_CARD_MB`. (It only ever grew before: by every
+/// copy asked for, those turned down and those let go too, so after 4 GiB of
+/// them in a session every new arena had its side in the PC's memory.)
+static BY_ADDRESS_CARD_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Takes `len` bytes of [`BY_ADDRESS_CARD_BYTES`] if that stays within
+/// `most`; nothing if not.
+fn reserve_by_address(len: u64, most: u64) -> bool {
+    reserve_within(&BY_ADDRESS_CARD_BYTES, len, most)
+}
+
+/// Adds `len` to `counter` if the sum stays within `most`; leaves it alone
+/// (and says no) if not.
+fn reserve_within(counter: &AtomicU64, len: u64, most: u64) -> bool {
+    counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| used.checked_add(len).filter(|&n| n <= most)).is_ok()
+}
+
 fn by_address_inner(start: Option<u64>, len: u64, direct: bool) -> Option<Arc<Shadow>> {
     let host = host()?;
     if !cards() || !host.card_ready() {
@@ -5959,7 +5984,6 @@ fn by_address_inner(start: Option<u64>, len: u64, direct: bool) -> Option<Arc<Sh
     // `VICTORY_MEMORY_CARD_MB` says otherwise), and while it has room; past
     // that the side shaders see is in the PC's memory.
     static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    static USED: AtomicU64 = AtomicU64::new(0);
     let most = *MOST.get_or_init(|| {
         let mb = std::env::var("VICTORY_MEMORY_CARD_MB").ok().and_then(|v| v.trim().parse::<u64>().ok());
         mb.unwrap_or(4096) << 20
@@ -5970,11 +5994,16 @@ fn by_address_inner(start: Option<u64>, len: u64, direct: bool) -> Option<Arc<Sh
         // SAFETY: `staging` is freshly mapped with at least `len` bytes.
         unsafe { std::ptr::write_bytes(data, 0, len as usize) };
     }
-    let on_card = if room && USED.fetch_add(len, Ordering::Relaxed) + len <= most {
-        host.uav_buffer(len)
+    let on_card = if room && reserve_by_address(len, most) {
+        let made = host.uav_buffer(len);
+        if made.is_none() {
+            BY_ADDRESS_CARD_BYTES.fetch_sub(len, Ordering::Relaxed);
+        }
+        made
     } else {
         None
     };
+    let counted = if on_card.is_some() { len } else { 0 };
     let buffer = match on_card {
         Some(buffer) => buffer,
         None => host.shared_buffer(len)?.0,
@@ -5989,6 +6018,7 @@ fn by_address_inner(start: Option<u64>, len: u64, direct: bool) -> Option<Arc<Sh
     let mut shadow = Shadow::new(buffer, data, gpu, start, len);
     shadow.window = true;
     shadow.direct = direct;
+    shadow.by_address_card = counted;
     if direct {
         *shadow.watched.get_mut() = NOT_WATCHED;
     }
@@ -6294,6 +6324,45 @@ mod write_combined_tests {
         );
         write_combined_freed(noacc, 0);
         assert_eq!(memory_props_of(noacc as u64, 0x4000), 0);
+    }
+}
+
+#[cfg(test)]
+mod by_address_budget_tests {
+    use super::{BY_ADDRESS_CARD_BYTES, by_address_direct, reserve_within};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    /// What does not fit is turned down without being counted.
+    #[test]
+    fn a_reservation_past_the_most_is_not_counted() {
+        let used = AtomicU64::new(0);
+        assert!(reserve_within(&used, 60, 100));
+        assert!(!reserve_within(&used, 41, 100));
+        assert_eq!(used.load(Ordering::Relaxed), 60, "a refusal takes nothing");
+        assert!(reserve_within(&used, 40, 100));
+        assert!(!reserve_within(&used, 1, 100));
+        assert!(!reserve_within(&used, u64::MAX, u64::MAX), "no overflow");
+        assert_eq!(used.load(Ordering::Relaxed), 100);
+    }
+
+    /// Copies by address let go give their card bytes back: 6.4 GB of them
+    /// made and let go one after another, more than the 4 GiB at most, and
+    /// the last is still on the card (before, every one past the first 4 GiB
+    /// asked for in a session went to the PC's memory).
+    #[test]
+    fn copies_by_address_let_go_give_their_card_bytes_back() {
+        const LEN: u64 = 64 << 20;
+        let Some(first) = by_address_direct(LEN) else { return };
+        if first.by_address_card == 0 {
+            return; // no room on this card now: nothing to show
+        }
+        assert_eq!(first.by_address_card, LEN);
+        assert!(BY_ADDRESS_CARD_BYTES.load(Ordering::Relaxed) >= LEN);
+        drop(first);
+        for i in 1..100 {
+            let copy = by_address_direct(LEN).expect("a copy by address");
+            assert_eq!(copy.by_address_card, LEN, "copy {i} of 64 MiB went to the PC's memory");
+        }
     }
 }
 
