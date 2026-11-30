@@ -206,6 +206,14 @@ pub(crate) struct Recording {
 /// first), by kind.
 static SIZES: Mutex<Vec<(u64, u64, u64, u64, u32, u64)>> = Mutex::new(Vec::new());
 
+/// Whether the resources descriptor slots let go of while a piece of a list
+/// is translated are retired together ([`Recording::run`];
+/// `VICTORY_RETIRE_PER_PIECE=0`: each at once, as before).
+fn retire_per_piece() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RETIRE_PER_PIECE").is_none_or(|v| v != "0"))
+}
+
 thread_local! {
     /// This thread's place among those sampled (`super::sample`).
     static SAMPLE_PLACE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
@@ -307,7 +315,16 @@ impl Recording {
             let cpu_before = thread_cpu_us();
             let place = SAMPLE_PLACE.with(std::cell::Cell::get);
             super::sample::inside(place, true);
-            let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            // What the piece's slots let go of is retired together (at the
+            // end of each descriptor table, the rest at the piece's end): one
+            // lock of the retired line each time, not one for each slot, which
+            // the translating threads stood at 8 to 12% of their time (runs
+            // sample-fixed, upload-block 2026-11-29).
+            let (calls, closed) = if retire_per_piece() {
+                crate::descriptor::host::copy_batch::retiring_together(|| translate(back, &chunk, || self.abandoned.load(Acquire)))
+            } else {
+                translate(back, &chunk, || self.abandoned.load(Acquire))
+            };
             super::sample::inside(place, false);
             self.cpu.fetch_add(thread_cpu_us().saturating_sub(cpu_before), Relaxed);
             STATS[0].fetch_add(calls, Relaxed);

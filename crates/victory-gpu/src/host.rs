@@ -1229,11 +1229,23 @@ mod spare_trim_tests {
         for i in 0..6u32 {
             assert!(spare.give(i, 4, 100).is_none());
         }
-        let freed: Vec<u32> = trim_spare(&mut spare, 9).into_iter().map(|(t, _)| t).collect();
+        let zero = std::time::Duration::ZERO;
+        let freed: Vec<u32> = trim_spare(&mut spare, 9, zero).into_iter().map(|(t, _)| t).collect();
         assert_eq!(freed, [0, 1, 2, 3]);
         assert_eq!(spare.bytes, 8);
         assert_eq!(spare.take(4), Some(5));
-        assert!(trim_spare(&mut spare, 0).len() == 1 && spare.bytes == 0 && spare.kept.is_empty());
+        assert!(trim_spare(&mut spare, 0, zero).len() == 1 && spare.bytes == 0 && spare.kept.is_empty());
+    }
+
+    /// Under pressure only what was not taken for a while goes.
+    #[test]
+    fn a_trim_lets_only_idle_things_go() {
+        let mut spare = Spare::new();
+        assert!(spare.give(1u32, 4, 100).is_none());
+        assert!(trim_spare(&mut spare, 0, std::time::Duration::from_secs(60)).is_empty(), "just given");
+        assert_eq!(spare.bytes, 4);
+        assert_eq!(trim_spare(&mut spare, 0, std::time::Duration::ZERO), vec![(1, 4)]);
+        assert!(spare.given.is_empty());
     }
 }
 
@@ -2308,18 +2320,22 @@ fn scratch_pool() -> bool {
 /// for one of the same size.
 struct Spare<T> {
     kept: Vec<(T, u64)>,
+    /// When each of `kept` was given (in the same order: the first given
+    /// first), for [`trim_spare`].
+    given: Vec<std::time::Instant>,
     bytes: u64,
 }
 
 impl<T> Spare<T> {
     const fn new() -> Self {
-        Spare { kept: Vec::new(), bytes: 0 }
+        Spare { kept: Vec::new(), given: Vec::new(), bytes: 0 }
     }
 
     /// [`Spare::take`], for the old behaviour (`newest_kept`).
     fn take_exact(&mut self, size: u64) -> Option<T> {
         let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
         self.bytes -= size;
+        self.given.remove(at);
         Some(self.kept.remove(at).0)
     }
 
@@ -2328,6 +2344,7 @@ impl<T> Spare<T> {
     fn take(&mut self, size: u64) -> Option<T> {
         let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
         self.bytes -= size;
+        self.given.remove(at);
         Some(self.kept.remove(at).0)
     }
 
@@ -2346,6 +2363,7 @@ impl<T> Spare<T> {
             .min_by_key(|&(i, &(_, s))| (s, std::cmp::Reverse(i)))
             .map(|(i, _)| i)?;
         let (thing, s) = self.kept.remove(at);
+        self.given.remove(at);
         self.bytes -= s;
         Some((thing, s))
     }
@@ -2357,10 +2375,12 @@ impl<T> Spare<T> {
             return vec![(thing, size)];
         }
         self.kept.push((thing, size));
+        self.given.push(std::time::Instant::now());
         self.bytes += size;
         let mut out = Vec::new();
         while self.bytes > most {
             let (old, s) = self.kept.remove(0);
+            self.given.remove(0);
             self.bytes -= s;
             out.push((old, s));
         }
@@ -2375,6 +2395,7 @@ impl<T> Spare<T> {
         }
         self.bytes += size;
         self.kept.push((thing, size));
+        self.given.push(std::time::Instant::now());
         None
     }
 }
@@ -2577,17 +2598,24 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
 /// pressure lasted (run listpool-run2, 2026-11-28: the whole session).
 const SPARE_PRESSED: u64 = 64 << 20;
 
-/// Drops spare scratch chunks kept idle when host memory is pressured, down
-/// to [`SPARE_PRESSED`] (the ones given last stay), or all of them when
-/// the commit is nearly gone.
+/// Drops spare scratch chunks (and lists' uploads) kept idle when host
+/// memory is pressured, down to [`SPARE_PRESSED`]: those not taken for
+/// [`SPARE_IDLE`] (the ones given last stay), or all of them when the commit
+/// is nearly gone.
+///
+/// (All past the floor, once a second, before: the chunks lists use every
+/// frame went too and were made again, each waited for until resident, 2 to
+/// 7 a frame and some 600 waits in 5 s, the translating threads' longest
+/// wait, run retire-batch 2026-11-29.)
 fn trim_spare_chunks() {
-    let floor = if crate::residency::critical_commit() { 0 } else { SPARE_PRESSED };
+    let critical = crate::residency::critical_commit();
+    let (floor, idle) = if critical { (0, std::time::Duration::ZERO) } else { (SPARE_PRESSED, SPARE_IDLE) };
     {
-        let gone = trim_spare(&mut UPLOAD_SPARE.lock().unwrap_or_else(|e| e.into_inner()), floor);
+        let gone = trim_spare(&mut UPLOAD_SPARE.lock().unwrap_or_else(|e| e.into_inner()), floor, idle);
         UPLOAD_STATS[2].fetch_add(gone.len() as u64, Ordering::Relaxed);
         drop(gone);
     }
-    let freed = trim_spare(&mut SPARE.lock().unwrap_or_else(|e| e.into_inner()), floor);
+    let freed = trim_spare(&mut SPARE.lock().unwrap_or_else(|e| e.into_inner()), floor, idle);
     if freed.is_empty() {
         return;
     }
@@ -2601,16 +2629,21 @@ fn trim_spare_chunks() {
     drop(freed);
 }
 
+/// How long a spare chunk is kept unused before the trim under memory
+/// pressure lets it go ([`trim_spare_chunks`]).
+const SPARE_IDLE: std::time::Duration = std::time::Duration::from_secs(2);
+
 /// Takes from `spare` the things given first until at most `floor` bytes
-/// are kept: those taken.
-fn trim_spare<T>(spare: &mut Spare<T>, floor: u64) -> Vec<(T, u64)> {
+/// are kept, of those given `idle` ago or longer: those taken.
+fn trim_spare<T>(spare: &mut Spare<T>, floor: u64, idle: std::time::Duration) -> Vec<(T, u64)> {
     let mut cut = 0;
     let mut bytes = spare.bytes;
-    while bytes > floor && cut < spare.kept.len() {
+    while bytes > floor && cut < spare.kept.len() && spare.given[cut].elapsed() >= idle {
         bytes -= spare.kept[cut].1;
         cut += 1;
     }
     spare.bytes = bytes;
+    spare.given.drain(..cut);
     spare.kept.drain(..cut).collect()
 }
 

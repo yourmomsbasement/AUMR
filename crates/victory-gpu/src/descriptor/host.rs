@@ -7135,12 +7135,12 @@ pub(crate) mod copy_batch {
     /// submission running then: at least as long as when its slot let go of
     /// it). For the slots the card's steps fill, some 7,000 a frame on
     /// several threads at once, one lock each before.
-    pub(crate) fn retiring_together(f: impl FnOnce()) {
+    pub(crate) fn retiring_together<R>(f: impl FnOnce() -> R) -> R {
         let was = TOGETHER.with(|t| t.replace(true));
-        f();
+        let out = f();
         TOGETHER.with(|t| t.set(was));
         if was {
-            return;
+            return out;
         }
         // (Taken out of the cell first: retiring may drop resources.)
         let mut retiring = RETIRING.with(|r| std::mem::take(&mut *r.borrow_mut()));
@@ -7151,6 +7151,7 @@ pub(crate) mod copy_batch {
                 *r = retiring;
             }
         });
+        out
     }
 
     /// Holds `old` for the table being made, if one is; else gives it back
