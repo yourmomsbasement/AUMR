@@ -7216,15 +7216,21 @@ pub(crate) mod copy_batch {
         {
             do_copies(&host.device, &copies);
         }
-        // (Taken out of the cell first: retiring may drop resources.)
-        let mut retiring = RETIRING.with(|r| std::mem::take(&mut *r.borrow_mut()));
-        crate::host::retire_resources(&mut retiring);
-        RETIRING.with(|r| {
-            let mut r = r.borrow_mut();
-            if r.capacity() < retiring.capacity() {
-                *r = retiring;
-            }
-        });
+        // Inside [`retiring_together`] what the table let go of waits for its
+        // end (a piece of a list: some 310 a frame, against 11,000 tables, each
+        // a lock of the retired line, which the translating threads stood at
+        // 11% of their time, run blas-pool 2026-11-29).
+        if !TOGETHER.with(std::cell::Cell::get) {
+            // (Taken out of the cell first: retiring may drop resources.)
+            let mut retiring = RETIRING.with(|r| std::mem::take(&mut *r.borrow_mut()));
+            crate::host::retire_resources(&mut retiring);
+            RETIRING.with(|r| {
+                let mut r = r.borrow_mut();
+                if r.capacity() < retiring.capacity() {
+                    *r = retiring;
+                }
+            });
+        }
         BATCH.with(|b| {
             let mut b = b.borrow_mut();
             if b.1.capacity() < copies.capacity() {
