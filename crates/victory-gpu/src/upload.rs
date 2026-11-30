@@ -24,6 +24,9 @@ struct Arena {
     at: usize,
     /// Per block whether it is handed out.
     taken: Vec<bool>,
+    /// Per block handed out, the block after the last of its request (for
+    /// [`block`]).
+    ends: Vec<u32>,
 }
 
 static ARENAS: Mutex<Vec<Arena>> = Mutex::new(Vec::new());
@@ -102,12 +105,13 @@ impl Upload {
                 let at = reserve(blocks * BLOCK)?;
                 crate::shadow::register(at, at as u64, (blocks * BLOCK) as u64);
                 tracing::info!(at = format_args!("{at:#x}"), bytes = blocks * BLOCK, "memory for lists' uploads, where shaders reach it by address");
-                arenas.push(Arena { at, taken: vec![false; blocks] });
+                arenas.push(Arena { at, taken: vec![false; blocks], ends: vec![0; blocks] });
                 (arenas.len() - 1, 0)
             }
         };
         let arena = &mut arenas[a];
         arena.taken[first..first + n].fill(true);
+        arena.ends[first..first + n].fill((first + n) as u32);
         let at = arena.at + first * BLOCK;
         // SAFETY: the blocks are the arena's and nobody else's now.
         unsafe { std::ptr::write_bytes(at as *mut u8, 0, len) };
@@ -129,6 +133,7 @@ impl Drop for Upload {
         if let Some(arena) = arenas.iter_mut().find(|a| (a.at..a.at + a.taken.len() * BLOCK).contains(&at)) {
             let first = (at - arena.at) / BLOCK;
             arena.taken[first..first + len.max(1).div_ceil(BLOCK)].fill(false);
+            arena.ends[first..first + len.max(1).div_ceil(BLOCK)].fill(0);
         }
     }
 }
@@ -139,8 +144,12 @@ pub(crate) fn block(address: usize) -> Option<(usize, usize)> {
     let arenas = ARENAS.lock().unwrap_or_else(|e| e.into_inner());
     let arena = arenas.iter().find(|a| (a.at..a.at + a.taken.len() * BLOCK).contains(&address))?;
     let first = (address - arena.at) / BLOCK;
-    let n = arena.taken[first..].iter().take_while(|t| **t).count();
-    (n > 0).then_some((arena.at + first * BLOCK, n * BLOCK))
+    // To the end of the request it lies in alone (to the first free block
+    // before: often the rest of the arena, other lists' uploads, which
+    // `crate::memory` looked through word by word under its lock, some 90 us
+    // a look and 11 ms a frame, run memory-cut 2026-11-29).
+    let n = (arena.ends[first] as usize).saturating_sub(first);
+    (arena.taken[first] && n > 0).then_some((arena.at + first * BLOCK, n * BLOCK))
 }
 
 #[cfg(test)]
@@ -166,6 +175,19 @@ mod tests {
         let mut d = Upload::new(ARENA + 1).unwrap();
         // SAFETY: the bytes were handed out.
         unsafe { d.start().add(ARENA).write(1) };
+        drop(b);
+    }
+
+    #[test]
+    fn a_block_is_its_own_request_alone() {
+        let mut a = Upload::new(2 * BLOCK).unwrap();
+        let mut b = Upload::new(BLOCK).unwrap();
+        let (pa, pb) = (a.start() as usize, b.start() as usize);
+        assert_eq!(block(pa + 100), Some((pa, 2 * BLOCK)));
+        assert_eq!(block(pa + BLOCK + 8), Some((pa + BLOCK, BLOCK)), "from its block to the request's end");
+        assert_eq!(block(pb), Some((pb, BLOCK)));
+        drop(a);
+        assert_eq!(block(pa), None, "given back");
         drop(b);
     }
 

@@ -178,6 +178,9 @@ struct Memory {
     frame: u64,
     /// Pages asked for this frame that are not the title's memory.
     refused: std::collections::HashSet<u64>,
+    /// Upload blocks [`Memory::named_in_upload`] looked through this frame
+    /// (start, bytes).
+    scanned: std::collections::HashSet<(usize, usize)>,
     stats: Stats,
     #[cfg(feature = "diagnostics")]
     dump: dump::Dump,
@@ -271,6 +274,7 @@ impl Memory {
             heaps: HashMap::new(),
             frame: u64::MAX,
             refused: Default::default(),
+            scanned: Default::default(),
             stats: Stats::default(),
             #[cfg(feature = "diagnostics")]
             dump: Default::default(),
@@ -791,23 +795,35 @@ impl Memory {
     /// The structures named in a list's upload memory around `address`
     /// (instances of a top-level build: a structure's address is their last
     /// 8 bytes): the first page of each.
+    ///
+    /// Each block once a frame: upload blocks are handed out anew each frame,
+    /// and the same block named again in it holds what it held (123 looks a
+    /// frame, 11 ms of the translating threads under this lock, run
+    /// memory-parts 2026-11-29); and each structure noted once per look, all
+    /// together (`note_tlas_blases`: three locks for each before).
     fn named_in_upload(&mut self, address: u64) {
         let Some((from, len)) = crate::upload::block(address as usize) else {
             return;
         };
+        if !self.scanned.insert((from, len)) {
+            return;
+        }
         // SAFETY: the block is handed out and stays mapped; the title wrote
         // it before it recorded the dispatch.
         let words = unsafe { std::slice::from_raw_parts(from as *const u64, len / 8) };
         let mut seen = std::collections::HashSet::new();
+        let mut named = std::collections::HashSet::new();
+        let mut structures = Vec::new();
         for &word in words {
-            if word & 0xFF == 0 && (1 << 32..1 << 37).contains(&word) {
-                crate::dxr::mirror::note_tlas_blas(word);
+            if word & 0xFF == 0 && (1 << 32..1 << 37).contains(&word) && named.insert(word) {
+                structures.push(word);
                 if seen.insert(word / PAGE) && self.map(word / PAGE) {
                     let page = word / PAGE;
                     self.bring(page, page + 1);
                 }
             }
         }
+        crate::dxr::mirror::note_tlas_blases(&structures);
     }
 
     /// A small title buffer whose results come back, if its pages are
@@ -1124,6 +1140,16 @@ pub(crate) fn ready(
     threads: Option<[u32; 3]>,
 ) -> Option<Ready> {
     let mut timer = crate::draw::phase::Mark::new();
+    // The mirror's tick, once a frame, before this lock: it takes the
+    // mirror's, which its builds hold for milliseconds, and every thread
+    // that comes here stood behind it.
+    {
+        static TICKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+        let frame = crate::frame::current();
+        if TICKED.swap(frame, std::sync::atomic::Ordering::Relaxed) != frame {
+            crate::dxr::mirror::tick(frame);
+        }
+    }
     let mut guard = MEMORY.lock().unwrap_or_else(|e| e.into_inner());
     timer.next(crate::draw::phase::MEMORY_LOCK);
     if guard.is_none() {
@@ -1134,10 +1160,10 @@ pub(crate) fn ready(
     if m.frame != frame {
         m.frame = frame;
         m.refused.clear();
+        m.scanned.clear();
         m.take_faults();
         m.look_again();
         m.report();
-        crate::dxr::mirror::tick(frame);
         #[cfg(feature = "diagnostics")]
         m.trace.look(frame);
     }
@@ -1213,6 +1239,7 @@ pub(crate) fn ready(
                 m.bring_up(list);
             }
         }
+        timer.next(crate::draw::phase::MEMORY_PACKED);
         if builds && written.contains(&at) && list.first_use(usize::MAX - (4 << 33) - (at >> 2 & 0x7FFF_FFFF) as usize) {
             if let Some((start, len)) = crate::shadow::in_buffer(at, 1)
                 && len <= BACK
@@ -1233,6 +1260,7 @@ pub(crate) fn ready(
                 came[1] += held(m).saturating_sub(before);
             }
         }
+        timer.next(crate::draw::phase::MEMORY_WRITTEN);
         if packed || !named(2, at) {
             continue;
         }
@@ -1242,10 +1270,12 @@ pub(crate) fn ready(
                 m.ready(at, 1);
                 m.named_in_upload(at);
                 came[3] += held(m).saturating_sub(before);
+                timer.next(crate::draw::phase::MEMORY_UPLOAD_NAMED);
             }
             None => {
                 m.ready(at, if builds { VIEW } else { PAGE });
                 came[2] += held(m).saturating_sub(before);
+                timer.next(crate::draw::phase::MEMORY_PAGES);
             }
         }
     }

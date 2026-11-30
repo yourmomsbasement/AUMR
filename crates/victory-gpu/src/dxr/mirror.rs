@@ -60,7 +60,7 @@ pub(crate) fn current_tlas_va(list: &HostList) -> Option<u64> {
         return None;
     }
     let device = &host()?.device;
-    let mut guard = MIRROR.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = lock_mirror(lock_site::EMPTY_TLAS);
     let mirror = guard.get_or_init(device)?;
     let empty_va = mirror.ensure_empty_tlas(list)?;
     CURRENT_TLAS_VA.store(empty_va, Ordering::Release);
@@ -316,15 +316,30 @@ const TABLE_BYTES: u64 = (TABLE_SLOTS * 16) as u64;
 /// overwrite a table slice still being read by in-flight `CONVERT_INSTANCES` dispatches.
 const TABLE_RING: usize = 8;
 /// Number of ring-buffered hardware TLAS buffers so in-flight reflection/GI
-/// traces never race with subsequent TLAS rebuilds under `VICTORY_LATE_WAIT=3`.
-const TLAS_RING: usize = 4;
+/// traces never race with subsequent TLAS rebuilds under `VICTORY_LATE_WAIT=3`
+/// (four before; eight with BLASes held for [`BLAS_HOLD_BUILDS`]).
+const TLAS_RING: usize = 8;
+
+/// TLAS builds a BLAS let go of is held for before it is retired (the list
+/// of the build that lets it go keeps it until that build has run). A trace
+/// names the slot `CURRENT_TLAS_VA` had when its list was translated, and on
+/// the card it may run before that slot's build (then it reads what the slot
+/// held a ring before) or after later builds: either way the TLAS it reads
+/// was built at most two rings of builds before, and every BLAS that names
+/// is still alive.
+const BLAS_HOLD_BUILDS: u64 = 2 * TLAS_RING as u64;
 
 /// The most instances a title TLAS is mirrored with (`mirror_tlas_from_header`).
 const MOST_INSTANCES: u32 = 8_192;
 
 /// Whether the scene TLAS is one buffer rebuilt in place, behind all work
-/// ahead of each build, and BLASes let go of wait for the next build
-/// (`VICTORY_TLAS_IN_PLACE=0`: a ring of [`TLAS_RING`], as before).
+/// ahead of each build, and BLASes let go of wait for the next build (off
+/// unless `VICTORY_TLAS_IN_PLACE=1`; else a ring of [`TLAS_RING`], BLASes held
+/// for [`BLAS_HOLD_BUILDS`]).
+///
+/// In place broke ray-traced shadows (runs tlas-table and the A/B runs of
+/// 2026-11-29): the barrier ahead of a build orders the work of its own list
+/// only, and a trace in another list read the TLAS while it was rebuilt.
 ///
 /// A trace binds the TLAS `CURRENT_TLAS_VA` names when its list is
 /// translated, and lists are translated on several threads in an order of
@@ -339,7 +354,7 @@ const MOST_INSTANCES: u32 = 8_192;
 /// run.
 fn tlas_in_place() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TLAS_IN_PLACE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TLAS_IN_PLACE").is_some_and(|v| v == "1"))
 }
 
 /// Hard upper bound on cached BLAS count so the 16384-slot open-addressed lookup
@@ -511,6 +526,42 @@ pub(crate) struct BlasEntry {
     pub(crate) size_bytes: u64,
     pub(crate) last_used_frame: u64,
     pub(crate) compacted: bool,
+    /// Its last change (built, rebuilt, compacted) is not published yet
+    /// ([`publish_on`]).
+    waiting: Option<Waiting>,
+}
+
+/// A change of a BLAS entry whose list has not been submitted yet: until it
+/// is, TLAS builds of other recordings show what the entry showed before.
+struct Waiting {
+    /// Published by the list's submission (`PUBLISHED`).
+    ticket: u64,
+    /// The recording that made the change (`HostList::epoch`): its own TLAS
+    /// builds come after the change in its list, and show it.
+    epoch: u64,
+    /// What the entry showed before (the buffer kept alive, its address);
+    /// `None`: nothing, it is new.
+    shown: Option<(ID3D12Resource, u64)>,
+}
+
+/// Tickets of BLAS changes whose lists were submitted (`Waiting`), taken by
+/// the mirror at its next TLAS build.
+static PUBLISHED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Whether a new, rebuilt or compacted BLAS shows in other recordings' TLAS
+/// builds only once the list that made it is submitted (`VICTORY_BLAS_PUBLISH=0`:
+/// at once, as before).
+///
+/// Lists are translated on several threads in an order of their own, not the
+/// card's: a TLAS built in a list submitted ahead of the one that built or
+/// compacted a BLAS named a BLAS the card had not filled yet, and the rays
+/// that walked it could run until the driver gave up (the device hung about
+/// one run in five, 22 of 96 runs of 2026-11-29; the hangs captured stopped
+/// at a compaction copy and at a dispatch tracing rays). A list translated
+/// after another's submission is submitted after it.
+fn publish_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BLAS_PUBLISH").is_none_or(|v| v != "0"))
 }
 
 /// Pending async `POSTBUILD_INFO_COMPACTED_SIZE` readback for a newly built BLAS.
@@ -547,6 +598,15 @@ pub(crate) struct Mirror {
     table_va: u64,
     table_slot: usize,
     table_dirty: bool,
+    /// The recording the table in use was made for, while entries wait
+    /// ([`Waiting`]; 0: for all).
+    table_epoch: u64,
+    /// Entries with a change waiting, and the next ticket.
+    unpublished: usize,
+    next_ticket: u64,
+    /// The table built in ordinary memory, then copied whole into the upload
+    /// slot ([`Mirror::sync_table`]).
+    table_cpu: Vec<u32>,
     /// GPU UAV + mapped readback ring for async BLAS compacted-size queries.
     postbuild_gpu: ID3D12Resource,
     postbuild_gpu_va: u64,
@@ -566,7 +626,7 @@ pub(crate) struct Mirror {
     tlas_flip: usize,
     /// BLASes let go of (replaced, compacted, evicted) since the last TLAS
     /// build: the TLAS traces read until the next build names them.
-    retired_blas: Vec<ID3D12Resource>,
+    retired_blas: std::collections::VecDeque<(u64, ID3D12Resource)>,
     /// Bytes for a TLAS of [`MOST_INSTANCES`] instances (0: not asked yet).
     tlas_most: u64,
     /// Valid zero-instance hardware TLAS used before the first scene TLAS arrives.
@@ -578,6 +638,9 @@ pub(crate) struct Mirror {
     blas_compacted_saved: u64,
     blas_skipped_budget: u64,
     tlas_built: u64,
+    /// TLAS builds since the start, never reset (`tlas_built` is, at each
+    /// report): the clock BLASes let go of wait by ([`BLAS_HOLD_BUILDS`]).
+    builds_ever: u64,
     tlas_instances_total: u64,
     last_report: Option<(std::time::Instant, u64)>,
 }
@@ -632,6 +695,66 @@ impl MirrorState {
 }
 
 static MIRROR: Mutex<MirrorState> = Mutex::new(MirrorState::Uninit);
+
+/// Whether the BLAS lookup table is built in ordinary memory and copied whole
+/// into its upload slot (`VICTORY_MIRROR_TABLE_IN_MEMORY=0`: built in the
+/// slot, as before).
+fn table_in_memory() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MIRROR_TABLE_IN_MEMORY").is_none_or(|v| v != "0"))
+}
+
+/// Where [`MIRROR`] is taken, for [`LOCK_STATS`].
+mod lock_site {
+    pub(super) const EMPTY_TLAS: usize = 0;
+    pub(super) const EVICT: usize = 1;
+    pub(super) const TICK: usize = 2;
+    pub(super) const BLAS_BUILD: usize = 3;
+    pub(super) const TLAS_BUILD: usize = 4;
+    pub(super) const FRAME_UPKEEP: usize = 5;
+    pub(super) const NAMES: [&str; 6] =
+        ["the empty TLAS", "a BLAS evicted", "the frame's tick", "a BLAS build", "the TLAS build", "the frame's touches and compaction"];
+}
+
+/// Since the last report, per [`lock_site`]: times [`MIRROR`] was taken,
+/// nanoseconds waited for it, nanoseconds held.
+static LOCK_STATS: [[AtomicU64; 3]; 6] = [const { [const { AtomicU64::new(0) }; 3] }; 6];
+
+/// [`MIRROR`], taken at `site` and timed: how long it was waited for, and
+/// (when let go) how long it was held.
+struct Held {
+    guard: std::sync::MutexGuard<'static, MirrorState>,
+    site: usize,
+    since: std::time::Instant,
+}
+
+fn lock_mirror(site: usize) -> Held {
+    let asked = std::time::Instant::now();
+    let guard = MIRROR.lock().unwrap_or_else(|e| e.into_inner());
+    let since = std::time::Instant::now();
+    LOCK_STATS[site][0].fetch_add(1, Ordering::Relaxed);
+    LOCK_STATS[site][1].fetch_add((since - asked).as_nanos() as u64, Ordering::Relaxed);
+    Held { guard, site, since }
+}
+
+impl std::ops::Deref for Held {
+    type Target = MirrorState;
+    fn deref(&self) -> &MirrorState {
+        &self.guard
+    }
+}
+
+impl std::ops::DerefMut for Held {
+    fn deref_mut(&mut self) -> &mut MirrorState {
+        &mut self.guard
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        LOCK_STATS[self.site][2].fetch_add(self.since.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+}
 
 impl Mirror {
     pub(crate) fn new(device: &ID3D12Device) -> Result<Self, String> {
@@ -703,6 +826,10 @@ impl Mirror {
             table_va,
             table_slot: 0,
             table_dirty: false,
+            table_epoch: 0,
+            unpublished: 0,
+            next_ticket: 1,
+            table_cpu: Vec::new(),
             postbuild_gpu,
             postbuild_gpu_va,
             postbuild_rb,
@@ -714,7 +841,7 @@ impl Mirror {
             instance_descs: None,
             tlas: std::array::from_fn(|_| None),
             tlas_flip: 0,
-            retired_blas: Vec::new(),
+            retired_blas: std::collections::VecDeque::new(),
             tlas_most: 0,
             empty_tlas: None,
             blas_built: 0,
@@ -723,6 +850,7 @@ impl Mirror {
             blas_compacted_saved: 0,
             blas_skipped_budget: 0,
             tlas_built: 0,
+            builds_ever: 0,
             tlas_instances_total: 0,
             last_report: None,
         })
@@ -751,12 +879,51 @@ impl Mirror {
     /// traces read until then (in place, whichever list recorded them) may
     /// name it. Retired at once before, while traces translated before or
     /// after the TLAS that named it still ran.
+    ///
+    /// With the ring it waits for [`BLAS_HOLD_BUILDS`] builds.
     fn retire_blas(&mut self, blas: ID3D12Resource) {
-        if tlas_in_place() {
-            self.retired_blas.push(blas);
-        } else {
-            crate::host::retire_resource(blas);
+        self.retired_blas.push_back((self.builds_ever, blas));
+    }
+
+    /// A change of an entry recorded into `list`: what waits for its
+    /// submission ([`Waiting`]), `shown` (what the entry showed before) kept
+    /// until then. Without [`publish_on`], `shown` goes at once.
+    fn stage(&mut self, list: &HostList, shown: Option<(ID3D12Resource, u64)>) -> Option<Waiting> {
+        if !publish_on() {
+            if let Some((blas, _)) = shown {
+                self.retire_blas(blas);
+            }
+            return None;
         }
+        let ticket = self.next_ticket;
+        self.next_ticket += 1;
+        list.defer_host(move || PUBLISHED.lock().unwrap_or_else(|e| e.into_inner()).push(ticket));
+        self.unpublished += 1;
+        self.table_dirty = true;
+        Some(Waiting { ticket, epoch: list.epoch(), shown })
+    }
+
+    /// The changes whose lists were submitted are shown from now on, and what
+    /// they replaced is let go.
+    fn apply_published(&mut self) {
+        let tickets: std::collections::HashSet<u64> =
+            std::mem::take(&mut *PUBLISHED.lock().unwrap_or_else(|e| e.into_inner())).into_iter().collect();
+        if tickets.is_empty() || self.unpublished == 0 {
+            return;
+        }
+        let mut done = Vec::new();
+        for entry in self.blas_cache.values_mut() {
+            if entry.waiting.as_ref().is_some_and(|w| tickets.contains(&w.ticket))
+                && let Some(w) = entry.waiting.take()
+            {
+                done.extend(w.shown.map(|(blas, _)| blas));
+                self.unpublished = self.unpublished.saturating_sub(1);
+            }
+        }
+        for blas in done {
+            self.retire_blas(blas);
+        }
+        self.table_dirty = true;
     }
 
     /// Removes `key` from the BLAS cache, updates `blas_bytes_total`, and
@@ -767,6 +934,12 @@ impl Mirror {
         };
         self.blas_bytes_total = self.blas_bytes_total.saturating_sub(old.size_bytes);
         self.retire_blas(old.blas);
+        if let Some(w) = old.waiting {
+            self.unpublished = self.unpublished.saturating_sub(1);
+            if let Some((blas, _)) = w.shown {
+                self.retire_blas(blas);
+            }
+        }
         self.note_global_cached(key, false);
         self.table_dirty = true;
         self.blas_evicted += 1;
@@ -871,6 +1044,8 @@ impl Mirror {
             return 0;
         };
         let (_, finished_sub) = crate::host::submissions();
+        // (A build whose list was submitted is shown before it is compacted.)
+        self.apply_published();
         let mut compacted_now = 0usize;
         for slot_idx in 0..self.postbuild_slots.len() {
             if compacted_now >= MAX_COMPACTIONS_PER_FRAME {
@@ -943,16 +1118,31 @@ impl Mirror {
                 list.keep(&entry.blas);
                 list.keep(&compact_buf);
                 let old_blas = std::mem::replace(&mut entry.blas, compact_buf);
+                let old_va = std::mem::replace(&mut entry.blas_va, compact_va);
                 let old_size = entry.size_bytes;
-                entry.blas_va = compact_va;
                 entry.size_bytes = dst_bytes;
                 entry.compacted = true;
+                let before = entry.waiting.take();
                 let saved = old_size.saturating_sub(dst_bytes);
                 self.blas_bytes_total = self.blas_bytes_total.saturating_sub(saved);
                 self.blas_compacted += 1;
                 self.blas_compacted_saved += saved;
                 self.table_dirty = true;
-                self.retire_blas(old_blas);
+                // The uncompacted one stays shown until this list is
+                // submitted (if its own build is not published yet either,
+                // what was shown before it stays, and it goes now).
+                let shown = match before {
+                    Some(w) => {
+                        self.unpublished = self.unpublished.saturating_sub(1);
+                        self.retire_blas(old_blas);
+                        w.shown
+                    }
+                    None => Some((old_blas, old_va)),
+                };
+                let waiting = self.stage(list, shown);
+                if let Some(entry) = self.blas_cache.get_mut(&p.key) {
+                    entry.waiting = waiting;
+                }
                 compacted_now += 1;
             }
         }
@@ -1028,22 +1218,46 @@ impl Mirror {
         Ok((buf, va))
     }
 
-    fn sync_table(&mut self) -> u64 {
+    fn sync_table(&mut self, epoch: u64) -> u64 {
+        // While changes wait, the table differs by recording (its own changes
+        // show in it).
+        let for_epoch = if self.unpublished > 0 { epoch } else { 0 };
+        if self.table_epoch != for_epoch {
+            self.table_dirty = true;
+        }
         if self.table_dirty {
+            self.table_epoch = for_epoch;
             self.table_slot = (self.table_slot + 1) % TABLE_RING;
             let slice_off = self.table_slot * (TABLE_BYTES as usize);
-            // SAFETY: persistently mapped `TABLE_BYTES * TABLE_RING` upload buffer under mutex.
-            let table = unsafe {
-                std::slice::from_raw_parts_mut(
-                    (self.table_ptr + slice_off) as *mut u32,
-                    TABLE_SLOTS * 4,
-                )
-            };
-            table.fill(0);
+            // Built in ordinary memory and copied whole: the upload slot is
+            // write-combined, and the probes below read what they wrote, a
+            // read of the bus each (about 8,500 BLASes: some 6 ms of every
+            // TLAS build, under the mirror's lock, run mirror-lock 2026-11-29).
+            // (`VICTORY_MIRROR_TABLE_IN_MEMORY=0`: in the upload slot itself,
+            // as before.)
+            let in_memory = table_in_memory();
+            let mut cpu = std::mem::take(&mut self.table_cpu);
+            cpu.clear();
+            cpu.resize(if in_memory { TABLE_SLOTS * 4 } else { 0 }, 0);
+            // SAFETY: persistently mapped `TABLE_BYTES * TABLE_RING` upload
+            // buffer under mutex; the slot holds `TABLE_SLOTS * 4` words.
+            let direct = unsafe { std::slice::from_raw_parts_mut((self.table_ptr + slice_off) as *mut u32, TABLE_SLOTS * 4) };
+            if !in_memory {
+                direct.fill(0);
+            }
+            let table: &mut [u32] = if in_memory { &mut cpu } else { direct };
             for (&key, entry) in &self.blas_cache {
                 if key == 0 {
                     continue;
                 }
+                let blas_va = match &entry.waiting {
+                    None => entry.blas_va,
+                    Some(w) if w.epoch == epoch => entry.blas_va,
+                    Some(w) => match w.shown {
+                        Some((_, va)) => va,
+                        None => continue,
+                    },
+                };
                 let start = (key.wrapping_mul(2_654_435_761)) & TABLE_MASK;
                 for probe in 0..32u32 {
                     let slot = ((start + probe) & TABLE_MASK) as usize;
@@ -1051,12 +1265,19 @@ impl Mirror {
                     if table[base] == 0 {
                         table[base] = key;
                         table[base + 1] = 0;
-                        table[base + 2] = entry.blas_va as u32;
-                        table[base + 3] = (entry.blas_va >> 32) as u32;
+                        table[base + 2] = blas_va as u32;
+                        table[base + 3] = (blas_va >> 32) as u32;
                         break;
                     }
                 }
             }
+            if in_memory {
+                // SAFETY: as above.
+                unsafe {
+                    std::ptr::copy_nonoverlapping(cpu.as_ptr(), (self.table_ptr + slice_off) as *mut u32, TABLE_SLOTS * 4);
+                }
+            }
+            self.table_cpu = cpu;
             self.table_dirty = false;
         }
         self.table_va + (self.table_slot as u64) * TABLE_BYTES
@@ -1344,7 +1565,24 @@ impl Mirror {
             self.pending_compact_count += 1;
         }
 
-        if let Some(old) = self.blas_cache.insert(
+        // What the entry showed so far stays shown until this list is
+        // submitted (a BLAS it never showed goes now).
+        let shown = match self.blas_cache.remove(&key) {
+            None => None,
+            Some(old) => {
+                self.blas_bytes_total = self.blas_bytes_total.saturating_sub(old.size_bytes);
+                match old.waiting {
+                    Some(w) => {
+                        self.unpublished = self.unpublished.saturating_sub(1);
+                        self.retire_blas(old.blas);
+                        w.shown
+                    }
+                    None => Some((old.blas, old.blas_va)),
+                }
+            }
+        };
+        let waiting = self.stage(list, shown);
+        self.blas_cache.insert(
             key,
             BlasEntry {
                 blas,
@@ -1354,11 +1592,9 @@ impl Mirror {
                 size_bytes: alloc_bytes,
                 last_used_frame: self.current_frame,
                 compacted: false,
+                waiting,
             },
-        ) {
-            self.blas_bytes_total = self.blas_bytes_total.saturating_sub(old.size_bytes);
-            self.retire_blas(old.blas);
-        }
+        );
         self.blas_bytes_total = self.blas_bytes_total.saturating_add(alloc_bytes);
         self.note_global_cached(key, true);
         self.table_dirty = true;
@@ -1382,7 +1618,8 @@ impl Mirror {
         if instance_count == 0 {
             return self.ensure_empty_tlas(list).ok_or_else(windows::core::Error::empty);
         }
-        let table_va = self.sync_table();
+        self.apply_published();
+        let table_va = self.sync_table(list.epoch());
         let list4: ID3D12GraphicsCommandList4 = list.list.cast()?;
         let desc_bytes = u64::from(instance_count) * 64;
         let (descs, descs_va) = self.ensure_instance_descs(desc_bytes)?;
@@ -1436,10 +1673,10 @@ impl Mirror {
         let slot = if in_place { 0 } else { self.tlas_flip };
         self.tlas_flip = (self.tlas_flip + 1) % TLAS_RING;
         let mut need = info.ResultDataMaxSizeInBytes.max(64 << 10).next_power_of_two();
-        if in_place {
+        {
             // Big enough for the most instances a title TLAS is read with, so
-            // that its address stays (a new one would leave lists translated
-            // before naming the old).
+            // that a slot's buffer stays (a new one would leave lists
+            // translated before naming the old, retired at once).
             if self.tlas_most == 0 {
                 let most = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
                     NumDescs: MOST_INSTANCES,
@@ -1503,12 +1740,16 @@ impl Mirror {
         list.keep(&tlas);
         // BLASes let go of since the last build: until this one has run, the
         // TLAS that traces ahead of it read may name them.
-        for blas in self.retired_blas.drain(..) {
-            list.keep(&blas);
-            crate::host::retire_resource(blas);
+        let hold = if in_place { 0 } else { BLAS_HOLD_BUILDS };
+        while self.retired_blas.front().is_some_and(|(at, _)| at + hold <= self.builds_ever) {
+            if let Some((_, blas)) = self.retired_blas.pop_front() {
+                list.keep(&blas);
+                crate::host::retire_resource(blas);
+            }
         }
 
         self.tlas_built += 1;
+        self.builds_ever += 1;
         self.tlas_instances_total += u64::from(instance_count);
         CURRENT_TLAS_VA.store(tlas_va, Ordering::Release);
         Ok(tlas_va)
@@ -1541,6 +1782,33 @@ impl Mirror {
         let (lowered_shaders, lowered_loops) = victory_shader::emit::rayquery::lowered_counts();
         let pending_blas = PENDING_COUNT.load(Ordering::Relaxed);
         let locate_misses = LOCATE_MISSES.swap(0, Ordering::Relaxed);
+        {
+            let rows: Vec<String> = LOCK_STATS
+                .iter()
+                .enumerate()
+                .map(|(i, st)| (i, st.each_ref().map(|a| a.swap(0, Ordering::Relaxed))))
+                .filter(|(_, st)| st[0] > 0)
+                .map(|(i, [n, wait, hold])| {
+                    format!(
+                        "{} {:.1} times, waited {:.2} ms, held {:.2} ms",
+                        lock_site::NAMES[i],
+                        n as f64 / frames,
+                        wait as f64 / 1e6 / frames,
+                        hold as f64 / 1e6 / frames
+                    )
+                })
+                .collect();
+            tracing::info!("the DXR mirror's lock per frame, by where it is taken: {}", rows.join("; "));
+            // SAFETY: plain queries of live buffers.
+            let held: u64 = self.retired_blas.iter().map(|(_, b)| unsafe { b.GetDesc() }.Width).sum();
+            tracing::info!(
+                "the DXR mirror holds {} BLASes let go of ({:.1} MB), the oldest let go at TLAS build {} (now {})",
+                self.retired_blas.len(),
+                held as f64 / (1024.0 * 1024.0),
+                self.retired_blas.front().map_or(0, |(at, _)| *at),
+                self.builds_ever
+            );
+        }
         tracing::info!(
             "DXR hardware mirror (VICTORY_DXR_MIRROR): {} cached BLASes ({:.1}/{:.0} MB, {} compacted, saved {:.1} MB, {} max tris), {:.1} BLAS builds/frame, {} pending, {} evicted, {} budget-skipped, {:.1} TLAS builds/frame ({:.0} instances/build), {} locate misses; analyzed {} trace shaders ({} sites, {} canonical loops), lowered {} shaders ({} RayQuery loops)",
             self.blas_cache.len(),
@@ -1587,7 +1855,7 @@ pub(crate) fn evict_blas(title_blas_addr: u64) {
     if let Some(set) = TLAS_REFERENCED.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
         set.remove(&title_blas_addr);
     }
-    if let Some(m) = MIRROR.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+    if let Some(m) = lock_mirror(lock_site::EVICT).as_mut() {
         m.evict(title_blas_addr);
     }
 }
@@ -1612,7 +1880,7 @@ pub(crate) fn tick(frame: u64) {
         let shared_high = shared_usage >= (4u64 << 30);
         pressured = local_high || shared_high;
     }
-    let mut guard = MIRROR.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = lock_mirror(lock_site::TICK);
     if let Some(m) = guard.get_or_init(&host.device) {
         m.current_frame = frame;
         m.vram_pressured = pressured;
@@ -1644,7 +1912,7 @@ fn mirror_blas_from_header_sized(
     };
     let max_leaves = ((max_bytes - 64) / 64).min(leaf_cap);
     let host = host()?;
-    let mut guard = MIRROR.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = lock_mirror(lock_site::BLAS_BUILD);
     let mirror = guard.get_or_init(&host.device)?;
     mirror
         .build_blas_inner(
@@ -1673,7 +1941,7 @@ pub(crate) fn mirror_tlas_from_header(
     }
     let max_instances = ((max_bytes - 64) / 128).min(8_192);
     let host = host()?;
-    let mut guard = MIRROR.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = lock_mirror(lock_site::TLAS_BUILD);
     let mirror = guard.get_or_init(&host.device)?;
     mirror
         .build_tlas_from_gpu(list, src_buffer, header_byte_offset, max_instances, true)
@@ -1792,6 +2060,43 @@ pub(crate) fn note_packed_blas(addr: u64) {
 /// Records a BLAS address referenced in a TLAS instance upload block (from
 /// `memory.rs::named_in_upload`). Already-cached BLASes only update their LRU
 /// timestamp and are NOT re-enqueued; uncached ones are queued for build.
+/// [`note_tlas_blas`] for each of `addrs`, each lock taken once.
+pub(crate) fn note_tlas_blases(addrs: &[u64]) {
+    if !on() {
+        return;
+    }
+    let valid: Vec<u64> = addrs.iter().copied().filter(|&a| is_valid_blas_addr(a)).collect();
+    if valid.is_empty() {
+        return;
+    }
+    {
+        let mut guard = TLAS_REFERENCED.lock().unwrap_or_else(|e| e.into_inner());
+        let set = guard.get_or_insert_with(HashSet::new);
+        for &addr in &valid {
+            if set.len() >= 16_384 {
+                set.clear();
+            }
+            set.insert(addr);
+        }
+    }
+    let (cached, pending): (Vec<u64>, Vec<u64>) = {
+        let guard = CACHED_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+        valid.iter().partition(|&&a| guard.as_ref().is_some_and(|s| s.contains(&((a >> 8) as u32))))
+    };
+    if !cached.is_empty() {
+        let mut guard = TOUCHED_KEYS.lock().unwrap_or_else(|e| e.into_inner());
+        let touched = guard.get_or_insert_with(HashSet::new);
+        for addr in cached {
+            if touched.len() < 4096 {
+                touched.insert((addr >> 8) as u32);
+            }
+        }
+    }
+    for addr in pending {
+        enqueue_pending_front(addr);
+    }
+}
+
 pub(crate) fn note_tlas_blas(addr: u64) {
     if !on() || !is_valid_blas_addr(addr) {
         return;
@@ -1961,7 +2266,7 @@ pub(crate) fn prepare_for_trace(
             guard.as_mut().map_or_else(Vec::new, |s| s.drain().collect())
         };
         if let Some(host) = host() {
-            let mut guard = MIRROR.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = lock_mirror(lock_site::FRAME_UPKEEP);
             if let Some(m) = guard.get_or_init(&host.device) {
                 m.current_frame = frame;
                 if !touched_keys.is_empty() {
@@ -2169,6 +2474,102 @@ mod tests {
         mirror.evict(title_blas_addr);
         assert!(mirror.blas_cache.is_empty());
         assert!(mirror.table_dirty);
+    }
+
+    /// A BLAS built in one recording is left out of another recording's TLAS
+    /// until its list is submitted (`publish_on`), and shown after.
+    #[test]
+    fn a_blas_shows_in_other_recordings_only_once_its_list_is_submitted() {
+        let Some(host) = crate::host::host() else {
+            return;
+        };
+        if !super::super::supported() || !publish_on() {
+            return;
+        }
+        let mut mirror = Mirror::new(&host.device).expect("Mirror pipelines must compile");
+
+        // 1. Upload one 64-byte RDNA2 triangle node with 2 valid triangles.
+        let mut node = [0u8; 64];
+        let verts: [[f32; 3]; 5] = [
+            [-1.0, -1.0, 2.0],
+            [1.0, -1.0, 2.0],
+            [-1.0, 1.0, 2.0],
+            [1.0, 1.0, 2.0],
+            [2.0, 0.0, 2.0],
+        ];
+        for (vi, v) in verts.iter().enumerate() {
+            for (c, &f) in v.iter().enumerate() {
+                let off = vi * 12 + c * 4;
+                node[off..off + 4].copy_from_slice(&f.to_bits().to_le_bytes());
+            }
+        }
+        // id_byte: i=1, j=2 => first=0 for triangles 0 and 1; slots 2 and 3 empty (0).
+        let id_byte = 1u32 | (2u32 << 2);
+        let id_dword = id_byte | (id_byte << 8);
+        node[60..64].copy_from_slice(&id_dword.to_le_bytes());
+
+        let (bvh_buf, bvh_ptr) = host.upload_buffer(256).expect("bvh upload");
+        // SAFETY: mapped 256-byte upload buffer.
+        unsafe { std::ptr::copy_nonoverlapping(node.as_ptr(), bvh_ptr, 64) };
+
+        // 2. Upload two 128-byte RDNA2 instances: one pointing to our BLAS, one uncached (should get mask=0).
+        let title_blas_addr: u64 = 0x1_2345_6700;
+        let blas_key = (title_blas_addr >> 8) as u32;
+        let mut instances = [0u8; 256];
+        let write_inst = |dst: &mut [u8], tx: f32, id_mask: u32, key: u32| {
+            let mat: [f32; 12] = [
+                1.0, 0.0, 0.0, tx,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+            ];
+            for (i, &f) in mat.iter().enumerate() {
+                dst[i * 4..i * 4 + 4].copy_from_slice(&f.to_bits().to_le_bytes());
+            }
+            dst[48..52].copy_from_slice(&id_mask.to_le_bytes());
+            dst[52..56].copy_from_slice(&0u32.to_le_bytes());
+            dst[56..60].copy_from_slice(&0x4000_0005u32.to_le_bytes());
+            dst[60..64].copy_from_slice(&key.to_le_bytes());
+        };
+        write_inst(&mut instances[0..128], 0.0, (0xFF << 24) | 42, blas_key);
+        write_inst(&mut instances[128..256], 5.0, (0xFF << 24) | 99, 0x0000_BEEF);
+
+        let (inst_buf, inst_ptr) = host.upload_buffer(256).expect("inst upload");
+        // SAFETY: mapped 256-byte upload buffer.
+        unsafe { std::ptr::copy_nonoverlapping(instances.as_ptr(), inst_ptr, 256) };
+
+        // Instance 0 as a TLAS built in `list` sees it: (mask and id, its VA).
+        let seen = |mirror: &mut Mirror, list: &HostList| -> (u32, u64) {
+            mirror.build_tlas_from_gpu(list, &inst_buf, 0, 2, false).expect("GPU TLAS build");
+            let (readback, rb_ptr) = host.shared_buffer(256).expect("readback");
+            let descs = mirror.instance_descs.as_ref().unwrap().0.clone();
+            // SAFETY: open list; descs is back in COMMON after the build.
+            unsafe {
+                list.list.ResourceBarrier(&[transition(&descs, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                list.list.CopyBufferRegion(&readback, 0, &descs, 0, 128);
+                list.list.ResourceBarrier(&[transition(&descs, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+            }
+            list.close();
+            host.execute(&[list]);
+            // SAFETY: execution completed; readback mapped.
+            unsafe {
+                let words = std::slice::from_raw_parts(rb_ptr.cast::<u32>(), 32);
+                (words[12], u64::from(words[14]) | (u64::from(words[15]) << 32))
+            }
+        };
+        let _ = blas_key;
+        let built = host.new_list().expect("host list");
+        let blas_va = mirror
+            .build_blas_from_gpu(&built, title_blas_addr, 0xABCD, &bvh_buf, 0, 1, false)
+            .expect("GPU BLAS build");
+        built.close();
+        // Another recording, before the BLAS's list is submitted: not there.
+        let before = host.new_list().expect("host list");
+        assert_eq!(seen(&mut mirror, &before), (42, 0), "left out until its list is submitted");
+        // Submitted: there.
+        host.execute(&[&built]);
+        let after = host.new_list().expect("host list");
+        assert_eq!(seen(&mut mirror, &after), ((0xFF << 24) | 42, blas_va));
+        assert_eq!(mirror.unpublished, 0);
     }
 
     /// End-to-end live RTX RT-Core test:

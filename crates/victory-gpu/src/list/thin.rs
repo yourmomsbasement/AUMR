@@ -189,6 +189,57 @@ pub(crate) struct Recording {
     done: AtomicBool,
     moved: Condvar,
     abandoned: AtomicBool,
+    /// For [`SIZES`]: microseconds spent translating it, its calls, when its
+    /// first piece began to be translated and when it was submitted.
+    spent: AtomicU64,
+    /// Of `spent`, the microseconds its threads ran (the rest they waited
+    /// or were not given a processor).
+    cpu: AtomicU64,
+    calls: AtomicU64,
+    begun: Mutex<Option<std::time::Instant>>,
+    submitted_at: Mutex<Option<std::time::Instant>>,
+}
+
+/// Since the last line, the recordings translated to their end: microseconds
+/// spent on them, their calls, microseconds from their first piece's start
+/// to their end, and from their submission to their end (0: not submitted
+/// first), by kind.
+static SIZES: Mutex<Vec<(u64, u64, u64, u64, u32, u64)>> = Mutex::new(Vec::new());
+
+thread_local! {
+    /// This thread's place among those sampled (`super::sample`).
+    static SAMPLE_PLACE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// This thread's processor time so far, microseconds: its cycles
+/// (`QueryThreadCycleTime`, exact, unlike the clock-tick times of
+/// `GetThreadTimes`) at the rate measured once on a spinning thread.
+fn thread_cpu_us() -> u64 {
+    thread_cpu_ns() / 1000
+}
+
+/// [`thread_cpu_us`] in nanoseconds.
+fn thread_cpu_ns() -> u64 {
+    use windows_sys::Win32::System::Threading::GetCurrentThread;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryThreadCycleTime(thread: windows_sys::Win32::Foundation::HANDLE, cycles: *mut u64) -> i32;
+    }
+    let cycles = || {
+        let mut c = 0u64;
+        // SAFETY: this thread's pseudo handle and a place for the count.
+        unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c) };
+        c
+    };
+    static PER_US: OnceLock<f64> = OnceLock::new();
+    let per_us = *PER_US.get_or_init(|| {
+        let (t, c) = (std::time::Instant::now(), cycles());
+        while t.elapsed() < std::time::Duration::from_millis(20) {
+            std::hint::spin_loop();
+        }
+        ((cycles() - c) as f64 / t.elapsed().as_micros().max(1) as f64).max(1.0)
+    });
+    (cycles() as f64 * 1000.0 / per_us) as u64
 }
 
 #[derive(Default)]
@@ -212,6 +263,11 @@ impl Recording {
             done: AtomicBool::new(false),
             moved: Condvar::new(),
             abandoned: AtomicBool::new(false),
+            spent: AtomicU64::new(0),
+            cpu: AtomicU64::new(0),
+            calls: AtomicU64::new(0),
+            begun: Mutex::new(None),
+            submitted_at: Mutex::new(None),
         }
     }
 
@@ -247,9 +303,30 @@ impl Recording {
                 (chunk, inner.back as This)
             };
             let began = std::time::Instant::now();
+            held(&self.begun).get_or_insert(began);
+            let cpu_before = thread_cpu_us();
+            let place = SAMPLE_PLACE.with(std::cell::Cell::get);
+            super::sample::inside(place, true);
             let (calls, closed) = translate(back, &chunk, || self.abandoned.load(Acquire));
+            super::sample::inside(place, false);
+            self.cpu.fetch_add(thread_cpu_us().saturating_sub(cpu_before), Relaxed);
             STATS[0].fetch_add(calls, Relaxed);
             STATS[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            self.spent.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
+            self.calls.fetch_add(calls, Relaxed);
+            if closed {
+                let now = std::time::Instant::now();
+                let us = |t: Option<std::time::Instant>| t.map_or(0, |t| now.saturating_duration_since(t).as_micros() as u64);
+                let entry = (
+                    self.spent.load(Relaxed),
+                    self.calls.load(Relaxed),
+                    us(*held(&self.begun)),
+                    us(*held(&self.submitted_at)),
+                    self.kind,
+                    self.cpu.load(Relaxed),
+                );
+                held(&SIZES).push(entry);
+            }
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             if closed {
@@ -309,6 +386,7 @@ fn start() {
         let worker = move || {
             crate::cores::keep_many_on_fast_cores("victory-list");
             crate::queue::no_drain_here();
+            SAMPLE_PLACE.with(|p| p.set(super::sample::register()));
             loop {
                 let recording = {
                     let mut ready = held(&READY);
@@ -342,6 +420,9 @@ pub(crate) fn submitted(lists: &[This]) -> Arc<[Arc<Recording>]> {
             let front = unsafe { &mut (*l.cast_mut().cast::<List>()).thin };
             front.close();
             front.submitted = true;
+            if let Some(r) = &front.recording {
+                held(&r.submitted_at).get_or_insert_with(std::time::Instant::now);
+            }
             front.recording.clone()
         })
         .collect()
@@ -401,6 +482,79 @@ pub(crate) fn line(frames: f64) {
     if !wanted() || !on() {
         return;
     }
+    {
+        // The lists translated, by what they cost: how many, the largest,
+        // and of the five largest their calls, time from the first piece and
+        // from submission.
+        let mut sizes = std::mem::take(&mut *held(&SIZES));
+        sizes.sort_unstable_by_key(|s| std::cmp::Reverse(s.0));
+        let total: u64 = sizes.iter().map(|s| s.0).sum();
+        let ran: u64 = sizes.iter().map(|s| s.5).sum();
+        let over = |ms: u64| sizes.iter().filter(|s| s.0 >= ms * 1000).count() as f64 / frames;
+        let top: Vec<String> = sizes
+            .iter()
+            .take(5)
+            .map(|&(us, calls, began, submitted, kind, cpu)| {
+                format!(
+                    "{:.1} ms, {:.1} of it running ({calls} calls, kind {kind}; {:.1} ms from its first piece, {:.1} from its submission)",
+                    us as f64 / 1000.0,
+                    cpu as f64 / 1000.0,
+                    began as f64 / 1000.0,
+                    submitted as f64 / 1000.0
+                )
+            })
+            .collect();
+        tracing::info!(
+            "lists translated per frame: {:.1}, {:.1} ms in all, {:.1} of it running; {:.2} of 2 ms or more, {:.2} of 5 ms or more; the largest since \
+             the last line: {}",
+            sizes.len() as f64 / frames,
+            total as f64 / 1000.0 / frames,
+            ran as f64 / 1000.0 / frames,
+            over(2),
+            over(5),
+            top.join("; ")
+        );
+    }
+    {
+        // The process's processor time since the last line, in processors.
+        use windows_sys::Win32::Foundation::FILETIME;
+        use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
+        static LAST: Mutex<Option<(std::time::Instant, u64)>> = Mutex::new(None);
+        // SAFETY: zeroed is a valid FILETIME, and the call writes them.
+        let mut t: [FILETIME; 4] = unsafe { std::mem::zeroed() };
+        let [a, b, c, d] = &mut t;
+        // SAFETY: this process's pseudo handle; pointers to the above.
+        unsafe { GetProcessTimes(GetCurrentProcess(), a, b, c, d) };
+        let of = |f: &FILETIME| u64::from(f.dwHighDateTime) << 32 | u64::from(f.dwLowDateTime);
+        let cpu = of(&t[2]) + of(&t[3]);
+        let now = std::time::Instant::now();
+        let mut last = held(&LAST);
+        if let Some((then, was)) = *last {
+            let wall = now.duration_since(then).as_nanos() as f64 / 100.0;
+            let processors = std::thread::available_parallelism().map_or(0, |n| n.get());
+            // Its committed memory and working set, and what the PC has free.
+            use windows_sys::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
+            use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+            // SAFETY: zeroed plain data with its size set; this process.
+            let (private, working, free) = unsafe {
+                let mut c: PROCESS_MEMORY_COUNTERS_EX = std::mem::zeroed();
+                c.cb = size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+                GetProcessMemoryInfo(GetCurrentProcess(), (&raw mut c).cast(), c.cb);
+                let mut m: MEMORYSTATUSEX = std::mem::zeroed();
+                m.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+                GlobalMemoryStatusEx(&mut m);
+                (c.PrivateUsage as u64, c.WorkingSetSize as u64, m.ullAvailPhys)
+            };
+            tracing::info!(
+                "the process used {:.2} of the {processors} processors since the last line; {} MiB committed, {} MiB in                  memory, {} MiB of the PC's memory free",
+                (cpu - was) as f64 / wall.max(1.0),
+                private >> 20,
+                working >> 20,
+                free >> 20
+            );
+        }
+        *last = Some((now, cpu));
+    }
     let h: Vec<f64> = HURRIED.iter().map(|h| h.swap(0, Relaxed) as f64 / frames).collect();
     tracing::info!(
         "lists the submit lane stood at, per frame, counted at each of its looks (VICTORY_THIN_HURRY): {:.1} moved to the front of the line of lists to \
@@ -419,6 +573,8 @@ pub(crate) fn line(frames: f64) {
         s[3]
     );
     op_stats::line(frames);
+    super::sample::log(frames);
+    crate::host::scratch_line(frames);
     crate::draw::phase::line(frames);
 }
 
@@ -781,7 +937,7 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
     let stats = op_stats::on();
     let timed_piece = stats && crate::draw::phase::pick_eighth();
     if timed_piece { op_stats::start_piece(); }
-    let mut timed: Option<(u64, std::time::Instant, u64)> = None;
+    let mut timed: Option<(u64, std::time::Instant, u64, u64)> = None;
     while i < stream.len() {
         let (op, len) = (stream[i] & 0xffff, (stream[i] >> 16) as usize);
         let w = &stream[i + 1..i + 1 + len];
@@ -790,11 +946,12 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
         let full_rate = stats && (matches!(op, COPY_TEXTURE | RESET | CLOSE) || op == Plain::DISPATCH_X as u64);
         if timed_piece || full_rate || timed.is_some() {
             let now = std::time::Instant::now();
-            if let Some((was, began, weight)) = timed.take() {
-                op_stats::spent(was, (now - began).as_nanos() as u64, weight);
+            let cpu = thread_cpu_ns();
+            if let Some((was, began, weight, cpu_began)) = timed.take() {
+                op_stats::spent(was, (now - began).as_nanos() as u64, cpu.saturating_sub(cpu_began), weight);
             }
             if timed_piece || full_rate {
-                timed = Some((op, now, if full_rate { 1 } else { 8 }));
+                timed = Some((op, now, if full_rate { 1 } else { 8 }, cpu));
             }
         }
         if timed_piece { op_stats::seen(list, op, w); }
@@ -922,8 +1079,8 @@ fn translate(list: This, stream: &[u64], left: impl Fn() -> bool) -> (u64, bool)
             _ => {}
         }
     }
-    if let Some((was, began, weight)) = timed {
-        op_stats::spent(was, began.elapsed().as_nanos() as u64, weight);
+    if let Some((was, began, weight, cpu_began)) = timed {
+        op_stats::spent(was, began.elapsed().as_nanos() as u64, thread_cpu_ns().saturating_sub(cpu_began), weight);
     }
     (calls, closed)
 }
@@ -940,17 +1097,19 @@ mod op_stats {
     use std::sync::atomic::AtomicU64;
 
     const OPS: usize = 64;
-    static STATS: [[AtomicU64; 3]; OPS] = [const { [const { AtomicU64::new(0) }; 3] }; OPS];
+    static STATS: [[AtomicU64; 4]; OPS] = [const { [const { AtomicU64::new(0) }; 4] }; OPS];
 
     pub(super) fn on() -> bool {
         static ON: OnceLock<bool> = OnceLock::new();
         *ON.get_or_init(|| std::env::var_os("VICTORY_THIN_STATS").is_some_and(|v| v == "1"))
     }
 
-    pub(super) fn spent(op: u64, ns: u64, weight: u64) {
+    /// A call of `op` took `ns` of wall time, `cpu` of it running.
+    pub(super) fn spent(op: u64, ns: u64, cpu: u64, weight: u64) {
         let at = (op as usize).min(OPS - 1);
         STATS[at][0].fetch_add(weight, Relaxed);
         STATS[at][1].fetch_add(ns * weight, Relaxed);
+        STATS[at][3].fetch_add(cpu.min(ns) * weight, Relaxed);
     }
 
     /// The key a call's state is kept under: its op, and its slot for the
@@ -1049,10 +1208,10 @@ mod op_stats {
         if !on() {
             return;
         }
-        let mut rows: Vec<(usize, [u64; 3])> = STATS
+        let mut rows: Vec<(usize, [u64; 4])> = STATS
             .iter()
             .enumerate()
-            .map(|(i, s)| (i, [0, 1, 2].map(|k| s[k].swap(0, Relaxed))))
+            .map(|(i, s)| (i, [0, 1, 2, 3].map(|k| s[k].swap(0, Relaxed))))
             .filter(|(_, s)| s[0] > 0)
             .collect();
         rows.sort_by_key(|(_, s)| std::cmp::Reverse(s[1]));
@@ -1063,10 +1222,11 @@ mod op_stats {
             .iter()
             .map(|(op, s)| {
                 format!(
-                    "{} {:.0} calls {:.1} ms ({:.0}% repeats)",
+                    "{} {:.0} calls {:.1} ms, {:.1} running ({:.0}% repeats)",
                     name(*op as u64),
                     s[0] as f64 / frames,
                     s[1] as f64 / 1e6 / frames,
+                    s[3] as f64 / 1e6 / frames,
                     100.0 * s[2] as f64 / s[0].max(1) as f64
                 )
             })

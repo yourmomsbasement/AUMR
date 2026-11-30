@@ -2316,11 +2316,55 @@ impl<T> Spare<T> {
         Spare { kept: Vec::new(), bytes: 0 }
     }
 
+    /// [`Spare::take`], for the old behaviour (`newest_kept`).
+    fn take_exact(&mut self, size: u64) -> Option<T> {
+        let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
+        self.bytes -= size;
+        Some(self.kept.remove(at).0)
+    }
+
     /// A kept thing of `size` bytes, the one given last.
+    #[cfg(test)]
     fn take(&mut self, size: u64) -> Option<T> {
         let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
         self.bytes -= size;
         Some(self.kept.remove(at).0)
+    }
+
+    /// The smallest kept thing of `size` bytes or more (the one given last
+    /// among those of its size), and its size.
+    fn take_fit(&mut self, size: u64) -> Option<(T, u64)> {
+        let at = self
+            .kept
+            .iter()
+            .enumerate()
+            // (Not much larger: a list given a 4 MiB chunk for a few
+            // constants holds 16 times the memory, and with every list doing
+            // so the PC's memory ran short, run scratch-fit 2026-11-29: the
+            // frame rate fell from 21 to 14.)
+            .filter(|(_, (_, s))| *s >= size && *s <= size.saturating_mul(2))
+            .min_by_key(|&(i, &(_, s))| (s, std::cmp::Reverse(i)))
+            .map(|(i, _)| i)?;
+        let (thing, s) = self.kept.remove(at);
+        self.bytes -= s;
+        Some((thing, s))
+    }
+
+    /// Keeps `thing` (`size` bytes); past `most`, the things given first go
+    /// (handed back, with their sizes), the newest stays if it fits at all.
+    fn give_newest(&mut self, thing: T, size: u64, most: u64) -> Vec<(T, u64)> {
+        if size > most {
+            return vec![(thing, size)];
+        }
+        self.kept.push((thing, size));
+        self.bytes += size;
+        let mut out = Vec::new();
+        while self.bytes > most {
+            let (old, s) = self.kept.remove(0);
+            self.bytes -= s;
+            out.push((old, s));
+        }
+        out
     }
 
     /// Keeps `thing` (`size` bytes) unless that takes the kept bytes past
@@ -2338,25 +2382,152 @@ impl<T> Spare<T> {
 /// Scratch chunks no list holds.
 static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 
-/// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
-fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
+/// Upload memory of lists ([`HostList::upload`]) no list holds, by size class
+/// ([`upload_class`]).
+static UPLOAD_SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+
+/// The most bytes [`UPLOAD_SPARE`] keeps (the PC's memory, as the scratch
+/// chunks' [`SPARE_MOST`]).
+const UPLOAD_SPARE_MOST: u64 = 128 << 20;
+
+/// The largest size class pooled: larger uploads have memory of their own.
+const UPLOAD_CLASS_MOST: u64 = 16 << 20;
+
+/// Whether lists' uploads come from [`UPLOAD_SPARE`] and go back to it when
+/// the list is reset (`VICTORY_UPLOAD_POOL=0`: a buffer made for each, as
+/// before).
+///
+/// Each was a buffer of its own, waited for until resident (1.1 ms) and
+/// mapped (0.8 ms): some 350 in 5 s, 0.9 s of the translating threads (run
+/// blas-clock-fix 2026-11-29). They are copy sources of textures and zeros,
+/// written whole before the copy reads them, and live as long as the scratch
+/// chunks do: until the list is reset, its submissions run.
+fn upload_pool_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_POOL").is_none_or(|v| v != "0"))
+}
+
+/// The size class an upload of `size` bytes is pooled by: a power of two of
+/// 64 KiB or more.
+fn upload_class(size: u64) -> u64 {
+    size.max(64 << 10).next_power_of_two()
+}
+
+/// Since the last line: list uploads made, taken from those kept, freed past
+/// the cap or by the trim.
+static UPLOAD_STATS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Upload memory of `class` bytes for a list: a kept one or a new one.
+fn take_upload(host: &Host, class: u64) -> Option<Chunk> {
+    if let Some(chunk) = UPLOAD_SPARE.lock().unwrap_or_else(|e| e.into_inner()).take_exact(class) {
+        UPLOAD_STATS[1].fetch_add(1, Ordering::Relaxed);
+        return Some(chunk);
+    }
+    // The card may be the one that fills it (`card_steps`).
+    let (buffer, data) = if card_steps::stage() > 1 { host.shared_buffer(class)? } else { host.upload_buffer(class)? };
+    name(&buffer, || format!("list upload {class:#x} (pooled)"));
+    UPLOAD_STATS[0].fetch_add(1, Ordering::Relaxed);
+    Some(Chunk { buffer, data: data as usize })
+}
+
+/// A list is done with its pooled uploads: kept for the next list, the
+/// oldest kept freed past [`UPLOAD_SPARE_MOST`].
+fn give_uploads(uploads: Vec<(Chunk, u64)>) {
+    if uploads.is_empty() {
+        return;
+    }
+    let mut freed = Vec::new();
+    {
+        let mut spare = UPLOAD_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+        for (chunk, class) in uploads {
+            freed.extend(spare.give_newest(chunk, class, UPLOAD_SPARE_MOST));
+        }
+    }
+    UPLOAD_STATS[2].fetch_add(freed.len() as u64, Ordering::Relaxed);
+    drop(freed);
+}
+
+/// A scratch chunk of `size` bytes (up to twice as many), and its size: the
+/// smallest kept one that holds as much ([`SPARE`]), or a new one of `size`.
+///
+/// (Of one size only before: the kept bytes filled up with chunks of the
+/// other, and a list asked for a new one each time, waited for until it was
+/// resident, its old one freed at the cap: some 100 a second, 0.6 to 1.4 s
+/// of the translating threads per 5 s, run tlas-table 2026-11-29, with
+/// 126 of the 128 MiB kept idle.)
+fn take_chunk(host: &Host, size: u64) -> Option<(Chunk, u64)> {
+    let taken = if newest_kept() {
+        SPARE.lock().unwrap_or_else(|e| e.into_inner()).take_fit(size)
+    } else {
+        SPARE.lock().unwrap_or_else(|e| e.into_inner()).take_exact(size).map(|c| (c, size))
+    };
     if scratch_pool()
-        && let Some(chunk) = SPARE.lock().unwrap_or_else(|e| e.into_inner()).take(size)
+        && let Some((chunk, got)) = taken
     {
         ALIVE[3].fetch_sub(1, Ordering::Relaxed);
-        ALIVE[4].fetch_sub(size, Ordering::Relaxed);
+        ALIVE[4].fetch_sub(got, Ordering::Relaxed);
         ALIVE[5].fetch_add(1, Ordering::Relaxed);
-        return Some(chunk);
+        CHUNK_STATS[1].fetch_add(1, Ordering::Relaxed);
+        return Some((chunk, got));
     }
     let _kind = waiting_for(wait_kind::SCRATCH);
     let (buffer, data) = host.upload_buffer(size)?;
     name(&buffer, || "list scratch".into());
     ALIVE[1].fetch_add(1, Ordering::Relaxed);
     ALIVE[2].fetch_add(size, Ordering::Relaxed);
-    Some(Chunk {
-        buffer,
-        data: data as usize,
-    })
+    CHUNK_STATS[0].fetch_add(1, Ordering::Relaxed);
+    Some((
+        Chunk {
+            buffer,
+            data: data as usize,
+        },
+        size,
+    ))
+}
+
+/// Whether spare scratch chunks are handed out up to twice the size asked
+/// for and the newest given back stay past the cap
+/// (`VICTORY_SCRATCH_NEWEST=0`: of the size asked for only, the newest given
+/// back freed past the cap, as before).
+fn newest_kept() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_NEWEST").is_none_or(|v| v != "0"))
+}
+
+/// Since the last line: scratch chunks made, taken from those kept, freed
+/// past the cap as lists gave them back, freed by the trim under memory
+/// pressure.
+static CHUNK_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// For the translating threads' line (`crate::list::thin`).
+pub(crate) fn scratch_line(frames: f64) {
+    {
+        let u: Vec<f64> = UPLOAD_STATS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        let (n, bytes) = {
+            let spare = UPLOAD_SPARE.lock().unwrap_or_else(|e| e.into_inner());
+            (spare.kept.len(), spare.bytes)
+        };
+        tracing::info!(
+            "lists' uploads per frame (VICTORY_UPLOAD_POOL): {:.2} made, {:.2} taken from those kept, {:.2} freed; {n} kept now ({} MiB)",
+            u[0],
+            u[1],
+            u[2],
+            bytes >> 20
+        );
+    }
+    let c: Vec<f64> = CHUNK_STATS.iter().map(|c| c.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+    tracing::info!(
+        "lists' scratch chunks per frame: {:.2} made, {:.2} taken from those kept, {:.2} freed past the cap, {:.2} freed by \
+         the trim under memory pressure; {} kept now ({} MiB), {} alive ({} MiB)",
+        c[0],
+        c[1],
+        c[2],
+        c[3],
+        ALIVE[3].load(Ordering::Relaxed),
+        ALIVE[4].load(Ordering::Relaxed) >> 20,
+        ALIVE[1].load(Ordering::Relaxed),
+        ALIVE[2].load(Ordering::Relaxed) >> 20,
+    );
 }
 
 /// A list is done with `chunks` (it was reset after its submissions ran,
@@ -2370,26 +2541,29 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
     {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, size) in chunks {
-            let back = if scratch_pool() {
-                let limit = if keep_freed() && !crate::residency::limited_host_ram() {
-                    SPARE_KEPT
-                } else {
-                    SPARE_MOST
-                };
-                spare.give(chunk, size, limit)
+            if !scratch_pool() {
+                ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+                ALIVE[2].fetch_sub(size, Ordering::Relaxed);
+                freed.push(chunk);
+                continue;
+            }
+            let limit = if keep_freed() && !crate::residency::limited_host_ram() { SPARE_KEPT } else { SPARE_MOST };
+            // Kept; past the cap the chunks kept longest go instead (what
+            // lists give back now is what they ask for next).
+            ALIVE[3].fetch_add(1, Ordering::Relaxed);
+            ALIVE[4].fetch_add(size, Ordering::Relaxed);
+            let out = if newest_kept() {
+                spare.give_newest(chunk, size, limit)
             } else {
-                Some(chunk)
+                spare.give(chunk, size, limit).map(|c| vec![(c, size)]).unwrap_or_default()
             };
-            match back {
-                None => {
-                    ALIVE[3].fetch_add(1, Ordering::Relaxed);
-                    ALIVE[4].fetch_add(size, Ordering::Relaxed);
-                }
-                Some(chunk) => {
-                    ALIVE[1].fetch_sub(1, Ordering::Relaxed);
-                    ALIVE[2].fetch_sub(size, Ordering::Relaxed);
-                    freed.push(chunk);
-                }
+            for (old, s) in out {
+                ALIVE[1].fetch_sub(1, Ordering::Relaxed);
+                ALIVE[2].fetch_sub(s, Ordering::Relaxed);
+                ALIVE[3].fetch_sub(1, Ordering::Relaxed);
+                ALIVE[4].fetch_sub(s, Ordering::Relaxed);
+                CHUNK_STATS[2].fetch_add(1, Ordering::Relaxed);
+                freed.push(old);
             }
         }
     }
@@ -2408,12 +2582,18 @@ const SPARE_PRESSED: u64 = 64 << 20;
 /// the commit is nearly gone.
 fn trim_spare_chunks() {
     let floor = if crate::residency::critical_commit() { 0 } else { SPARE_PRESSED };
+    {
+        let gone = trim_spare(&mut UPLOAD_SPARE.lock().unwrap_or_else(|e| e.into_inner()), floor);
+        UPLOAD_STATS[2].fetch_add(gone.len() as u64, Ordering::Relaxed);
+        drop(gone);
+    }
     let freed = trim_spare(&mut SPARE.lock().unwrap_or_else(|e| e.into_inner()), floor);
     if freed.is_empty() {
         return;
     }
     let count = freed.len() as u64;
     let bytes: u64 = freed.iter().map(|(_, s)| *s).sum();
+    CHUNK_STATS[3].fetch_add(count, Ordering::Relaxed);
     ALIVE[1].fetch_sub(count, Ordering::Relaxed);
     ALIVE[2].fetch_sub(bytes, Ordering::Relaxed);
     ALIVE[3].fetch_sub(count, Ordering::Relaxed);
@@ -2862,6 +3042,9 @@ struct Deferred {
     uploads: Vec<ID3D12Resource>,
     /// Standalone upload footprints kept through this list's fence (movie planes).
     plane_uploads: Vec<(Chunk, u64)>,
+    /// Upload memory [`HostList::upload`] took from [`UPLOAD_SPARE`] or made
+    /// for it, and its size class: given back when the list is reset.
+    pooled_uploads: Vec<(Chunk, u64)>,
     /// Title textures whose upload the list's prelude records if the check at
     /// submission finds it due (`crate::texture::prelude_uploads`).
     prelude_uploads: Vec<crate::texture::PreludeUpload>,
@@ -2934,6 +3117,7 @@ impl Deferred {
 impl Drop for Deferred {
     fn drop(&mut self) {
         give_chunks(std::mem::take(&mut self.plane_uploads));
+        give_uploads(std::mem::take(&mut self.pooled_uploads));
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }
@@ -8052,6 +8236,13 @@ impl HostList {
                 return Some((buffer, at, data));
             }
         }
+        if upload_pool_on() && upload_class(size) <= UPLOAD_CLASS_MOST {
+            let class = upload_class(size);
+            let chunk = take_upload(host, class)?;
+            let (buffer, data) = (chunk.buffer.clone(), chunk.data as *mut u8);
+            self.deferred().pooled_uploads.push((chunk, class));
+            return Some((buffer, 0, data));
+        }
         // With [`card_steps`] the card may be the one that fills it: then a
         // piece of a block of shared memory (`VICTORY_CARD_POOL=1`, all
         // zeros as a new one is), else a buffer of its own.
@@ -8110,7 +8301,7 @@ impl HostList {
             } else {
                 SCRATCH_CHUNK
             };
-            let chunk = take_chunk(host, size)?;
+            let (chunk, size) = take_chunk(host, size)?;
             s.chunks.push((chunk, size));
             s.used = 0;
         }
@@ -8466,7 +8657,7 @@ impl HostList {
         read: (usize, usize),
         fill: impl Fn(usize) + Send + 'static,
     ) -> Option<ID3D12Resource> {
-        let chunk = take_chunk(host()?, size)?;
+        let (chunk, size) = take_chunk(host()?, size)?;
         let source = chunk.buffer.clone();
         let destination = chunk.data;
         let mut deferred = self.deferred();
@@ -11662,6 +11853,26 @@ mod spare {
         assert_eq!(spare.take(1), Some(2));
         assert_eq!(spare.bytes, 0);
         assert!(spare.kept.is_empty());
+    }
+
+    /// A thing of the size asked for or more (up to twice) comes back, the
+    /// smallest (the last given of it); past the limit the things given
+    /// first go.
+    #[test]
+    fn the_smallest_that_fits_comes_back_and_the_oldest_go_past_the_limit() {
+        let mut spare: Spare<u32> = Spare::new();
+        assert!(spare.give_newest(1, 16, 40).is_empty());
+        assert!(spare.give_newest(2, 4, 40).is_empty());
+        assert!(spare.give_newest(3, 16, 40).is_empty());
+        assert_eq!(spare.take_fit(2), Some((2, 4)), "the smallest that holds it");
+        assert_eq!(spare.take_fit(5), None, "none within twice the size");
+        assert_eq!(spare.take_fit(9), Some((3, 16)), "of one size, the last given");
+        assert_eq!(spare.take_fit(17), None);
+        assert!(spare.give_newest(4, 16, 40).is_empty());
+        // 16 + 16 + 16 past 40: the one given first goes.
+        assert_eq!(spare.give_newest(5, 16, 40), vec![(1, 16)]);
+        assert_eq!(spare.bytes, 32);
+        assert_eq!(spare.give_newest(6, 64, 40), vec![(6, 64)], "too big to keep at all");
     }
 }
 
