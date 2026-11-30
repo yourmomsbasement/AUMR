@@ -894,11 +894,16 @@ fn placed_buffer(device: &ID3D12Device, kind: Kind, size: u64) -> Option<(ID3D12
     if !buffers_on() {
         return None;
     }
-    placed_buffer_in(device, kind, size)
+    placed_buffer_in(device, kind, size, D3D12_RESOURCE_STATE_COMMON)
 }
 
 /// [`placed_buffer`] whatever [`buffers_on`] says (for tests).
-fn placed_buffer_in(device: &ID3D12Device, kind: Kind, size: u64) -> Option<(ID3D12Resource, bool)> {
+fn placed_buffer_in(
+    device: &ID3D12Device,
+    kind: Kind,
+    size: u64,
+    state: D3D12_RESOURCE_STATES,
+) -> Option<(ID3D12Resource, bool)> {
     // Buffers are placed at multiples of 64 KiB.
     const ALIGN: u64 = D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT as u64;
     let size = size.max(1).next_multiple_of(ALIGN);
@@ -922,7 +927,7 @@ fn placed_buffer_in(device: &ID3D12Device, kind: Kind, size: u64) -> Option<(ID3
     // SAFETY: the piece is no one else's; the heap lives while a piece of
     // it is taken (the placed resource holds it).
     let result =
-        unsafe { device.CreatePlacedResource(&heap, piece.start, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut made) };
+        unsafe { device.CreatePlacedResource(&heap, piece.start, &desc, state, None, &mut made) };
     match (result, made) {
         (Ok(()), Some(made)) => {
             give_back_with(&made, piece, kind);
@@ -952,6 +957,17 @@ pub(crate) fn card_buffer(host: &crate::host::Host, size: u64) -> Option<(ID3D12
     placed_buffer(&host.device, Kind::Card, size)
 }
 
+/// A buffer of `size` bytes in a block of the card's memory ([`buffers_on`])
+/// for an acceleration structure (`crate::dxr::mirror`): made in that state,
+/// which it never leaves; its piece comes back when the last reference goes,
+/// as a title buffer's.
+pub(crate) fn acceleration_buffer(host: &crate::host::Host, size: u64) -> Option<ID3D12Resource> {
+    if !buffers_on() {
+        return None;
+    }
+    placed_buffer_in(&host.device, Kind::Card, size, D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE).map(|(b, _)| b)
+}
+
 /// The CPU's side of a title buffer's copy (or its only side), `size` bytes
 /// in a block of the PC's memory ([`buffers_on`]), and its mapping: all
 /// zeros, as a new allocation is.
@@ -964,7 +980,7 @@ pub(crate) fn shared_buffer(host: &crate::host::Host, size: u64) -> Option<(ID3D
 
 /// [`shared_buffer`] whatever [`buffers_on`] says (for tests).
 fn shared_buffer_in(device: &ID3D12Device, size: u64) -> Option<(ID3D12Resource, *mut u8)> {
-    let (buffer, again) = placed_buffer_in(device, Kind::Shared, size)?;
+    let (buffer, again) = placed_buffer_in(device, Kind::Shared, size, D3D12_RESOURCE_STATE_COMMON)?;
     let mut data = std::ptr::null_mut();
     // SAFETY: a placed buffer in memory the CPU maps.
     if let Err(e) = unsafe { buffer.Map(0, None, Some(&mut data)) } {
@@ -1124,7 +1140,7 @@ mod tests {
         let device = &host.device;
         const N: usize = 4096;
         let (cpu, data) = shared_buffer_in(device, N as u64).expect("a CPU side in a block");
-        let (card, _) = placed_buffer_in(device, Kind::Card, N as u64).expect("a card side in a block");
+        let (card, _) = placed_buffer_in(device, Kind::Card, N as u64, D3D12_RESOURCE_STATE_COMMON).expect("a card side in a block");
         let back = host.read_back_buffer(N as u64).expect("a read-back buffer");
         // SAFETY: the CPU side's mapping, N bytes of it ours.
         unsafe { (0..N).for_each(|i| *data.add(i) = (i * 7) as u8) };

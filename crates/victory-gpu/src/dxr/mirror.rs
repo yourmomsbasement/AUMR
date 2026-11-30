@@ -498,6 +498,36 @@ fn make_buffer(
     out.ok_or_else(windows::core::Error::empty)
 }
 
+/// Whether BLAS buffers (built and compacted) are placed in blocks of the
+/// card's memory (`crate::pool::acceleration_buffer`, with
+/// `VICTORY_CARD_POOL=1`; `VICTORY_BLAS_POOL=0`: a committed buffer each).
+///
+/// A committed buffer each was some 16 a frame, made under the mirror's
+/// lock: the translating threads stood 6% of their time in its making and
+/// 5% more behind the lock (run trim-idle 2026-11-29).
+fn blas_pool_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_BLAS_POOL").is_none_or(|v| v != "0"))
+}
+
+/// A buffer of `size` bytes for a BLAS: placed ([`blas_pool_on`]) or
+/// committed.
+fn blas_buffer(device: &ID3D12Device, size: u64) -> windows::core::Result<ID3D12Resource> {
+    if blas_pool_on()
+        && let Some(host) = host()
+        && let Some(placed) = crate::pool::acceleration_buffer(host, size.max(256).next_multiple_of(256))
+    {
+        return Ok(placed);
+    }
+    make_buffer(
+        device,
+        D3D12_HEAP_TYPE_DEFAULT,
+        size,
+        D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
+    )
+}
+
 fn uav_barrier(resource: Option<&ID3D12Resource>) -> D3D12_RESOURCE_BARRIER {
     D3D12_RESOURCE_BARRIER {
         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -1092,13 +1122,7 @@ impl Mirror {
                 }
                 continue;
             }
-            let Ok(compact_buf) = make_buffer(
-                &self.device,
-                D3D12_HEAP_TYPE_DEFAULT,
-                dst_bytes,
-                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-            ) else {
+            let Ok(compact_buf) = blas_buffer(&self.device, dst_bytes) else {
                 continue;
             };
             // SAFETY: live resource.
@@ -1429,13 +1453,7 @@ impl Mirror {
 
         let (vb, vb_va) = self.ensure_extract_vb(vb_bytes)?;
         let (scratch, scratch_va) = self.ensure_scratch(info.ScratchDataSizeInBytes)?;
-        let blas = make_buffer(
-            &self.device,
-            D3D12_HEAP_TYPE_DEFAULT,
-            alloc_bytes,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE,
-        )?;
+        let blas = blas_buffer(&self.device, alloc_bytes)?;
         // SAFETY: live resource.
         let blas_va = unsafe { blas.GetGPUVirtualAddress() };
 
