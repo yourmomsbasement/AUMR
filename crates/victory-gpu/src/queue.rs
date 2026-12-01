@@ -11,6 +11,8 @@ use crate::resource::PAGEABLE_IIDS;
 mod behind;
 #[cfg(windows)]
 mod writer;
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) use writer::sample_shr_accesses;
 pub(crate) use behind::going;
 
 const QUEUE_IIDS: [Iid; 4] = [
@@ -1147,6 +1149,7 @@ extern "system" fn present(
 #[cfg(all(windows, feature = "diagnostics"))]
 fn frame_ends() {
     crate::timeline::presented();
+    crate::shr_trace::frame();
     crate::faultbook::frame();
     crate::ab::presented(|switch, was, will| {
         if switch == "VICTORY_ASYNC_SUBMIT" && was && !will {

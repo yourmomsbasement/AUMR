@@ -5364,6 +5364,8 @@ impl State {
                 why("no budget for the launch");
                 return false;
             }
+            #[cfg(feature = "diagnostics")]
+            crate::shr_trace::gpu_use("indirect-launch", arguments, len, self.pipeline);
             DRAWN.fetch_add(1, Ordering::Relaxed);
             return true;
         }
@@ -5604,6 +5606,13 @@ impl State {
         }
         #[cfg(feature = "diagnostics")]
         list.ran_indirect(p.pso.as_raw() as usize, &p.name, kind, max, &self.user);
+        #[cfg(feature = "diagnostics")]
+        {
+            crate::shr_trace::gpu_use("indirect-arguments", arguments, len, self.pipeline);
+            if let Some(at) = count {
+                crate::shr_trace::gpu_use("indirect-count", at, 4, self.pipeline);
+            }
+        }
         if kind == DISPATCH {
             self.buffers_written();
         } else {

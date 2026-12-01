@@ -167,9 +167,9 @@ enum Command {
     /// Show the resolved configuration and check it.
     Config,
     /// Summarize a Phase 1 memory-ledger JSON trace (top allocations, categories,
-    /// alias groups, and timeline).
+    /// alias groups, and timeline) or rank Phase 7a readback candidates from a log.
     Memreport {
-        /// Path to a trace written via `VICTORY_MEMORY_TRACE=<path>`.
+        /// Path to a trace written via `VICTORY_MEMORY_TRACE=<path>` (or a `runtime.log` with `--candidates`).
         trace: PathBuf,
         /// Maximum number of top allocations to display.
         #[arg(long, default_value_t = 20)]
@@ -180,6 +180,12 @@ enum Command {
         /// List physical sections with multiple mapped views.
         #[arg(long)]
         aliases: bool,
+        /// Rank Phase 7a SHR readback replacement candidates from a runtime log.
+        #[arg(long)]
+        candidates: bool,
+        /// Display Phase 7 replacement mode and active registry status.
+        #[arg(long)]
+        replacements: bool,
     },
     /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
     /// without the title (`VICTORY_STREAMLINE_DIR`, `VICTORY_DLSS_MODE`,
@@ -307,7 +313,9 @@ fn main() -> Result<()> {
             top,
             timeline,
             aliases,
-        } => memreport::run(&trace, top, timeline, aliases),
+            candidates,
+            replacements,
+        } => memreport::run(&trace, top, timeline, aliases, candidates, replacements),
         #[cfg(windows)]
         Command::UpscalerCheck { output, device, present } => {
             let size = output

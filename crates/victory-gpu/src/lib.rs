@@ -56,6 +56,8 @@ mod inplace;
 mod port;
 #[cfg(windows)]
 mod land;
+#[cfg(all(windows, feature = "diagnostics"))]
+mod shr_trace;
 #[cfg(windows)]
 mod launch;
 pub mod list;

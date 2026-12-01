@@ -8,6 +8,7 @@ pub mod ledger;
 #[cfg(windows)]
 pub mod os;
 pub mod policy;
+pub mod replace;
 pub mod restore;
 pub mod state;
 

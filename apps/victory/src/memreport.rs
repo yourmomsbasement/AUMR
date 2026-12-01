@@ -14,7 +14,26 @@ fn fmt_gib(bytes: u64) -> String {
     format!("{:.2} GiB", bytes as f64 / (1u64 << 30) as f64)
 }
 
-pub(crate) fn run(trace_path: &Path, top: usize, timeline: bool, aliases: bool) -> Result<()> {
+pub(crate) fn run(
+    trace_path: &Path,
+    top: usize,
+    timeline: bool,
+    aliases: bool,
+    candidates: bool,
+    replacements: bool,
+) -> Result<()> {
+    if replacements {
+        println!(
+            "Phase 7 replacement mode (VICTORY_REPLACE): {}",
+            victory_memory::replace::ReplaceMode::from_env().as_str()
+        );
+        println!("Registered title replacements: 0 (no real-title entries enabled yet; Phase 7h/7i gated)");
+    }
+
+    if candidates {
+        return run_candidates(trace_path, top);
+    }
+
     let raw = std::fs::read_to_string(trace_path)
         .with_context(|| format!("reading memory trace {}", trace_path.display()))?;
     let trace = MemoryTrace::from_json(&raw)
@@ -144,5 +163,82 @@ pub(crate) fn run(trace_path: &Path, top: usize, timeline: bool, aliases: bool) 
         }
     }
 
+    Ok(())
+}
+
+/// Phase 7a candidate ranker: parses `compared <range>: ... MB/frame` and
+/// `SHR relay word` lines from a VIctory `runtime.log` and prints the priority-ranked
+/// table for engineer review (never applied automatically).
+fn run_candidates(log_path: &Path, top: usize) -> Result<()> {
+    use std::collections::BTreeMap;
+    use victory_memory::replace::{ReadbackCandidate, rank_candidates};
+
+    let raw = std::fs::read_to_string(log_path)
+        .with_context(|| format!("reading runtime log {}", log_path.display()))?;
+    let mut by_range: BTreeMap<String, (u64, u32)> = BTreeMap::new();
+
+    for line in raw.lines() {
+        // Example: `compared 0xd61f40000+0x200000: 5.0x/frame, 10.44 MB/frame, 0.028 MB/frame of it written back`
+        if let Some(idx) = line.find("compared 0x") {
+            let rest = &line[idx + "compared ".len()..];
+            if let Some((range, tail)) = rest.split_once(':') {
+                let mut syncs = 1u32;
+                let mut bytes = 0u64;
+                for part in tail.split(',') {
+                    let p = part.trim();
+                    if let Some(x) = p.strip_suffix("x/frame")
+                        && let Ok(v) = x.trim().parse::<f64>()
+                    {
+                        syncs = v.round().max(1.0) as u32;
+                    } else if let Some(mb) = p.strip_suffix("MB/frame")
+                        && let Ok(v) = mb.trim().parse::<f64>()
+                    {
+                        bytes = (v * 1024.0 * 1024.0) as u64;
+                    }
+                }
+                if bytes > 0 {
+                    let entry = by_range.entry(range.trim().to_owned()).or_default();
+                    entry.0 = entry.0.max(bytes);
+                    entry.1 = entry.1.max(syncs);
+                }
+            }
+        }
+    }
+
+    let mut list: Vec<ReadbackCandidate> = by_range
+        .into_iter()
+        .map(|(location, (bytes_per_frame, syncs_per_frame))| ReadbackCandidate {
+            location,
+            bytes_per_frame,
+            syncs_per_frame,
+            input_in_vram: true,
+            output_gpu_only: false, // conservative until Phase 7b confirms consumer
+            small_cpu_return: bytes_per_frame <= 64 * 1024,
+            has_os_or_locks: false,
+            complex_pointers_or_float_sensitive: false,
+        })
+        .collect();
+    rank_candidates(&mut list);
+
+    println!("Phase 7a readback candidates from {}", log_path.display());
+    println!(
+        "{:<10} {:<26} {:>12} {:>10}",
+        "Priority", "Range", "Peak/Frame", "Syncs/F"
+    );
+    println!("{}", "-".repeat(62));
+    for c in list.iter().take(top) {
+        println!(
+            "{:<10} {:<26} {:>12} {:>10}",
+            c.classify().as_str(),
+            c.location,
+            fmt_mib(c.bytes_per_frame),
+            c.syncs_per_frame,
+        );
+    }
+    println!(
+        "\nShowing {} of {} distinct compared readback ranges (measured from log; review via Phase 7b before hooking).",
+        top.min(list.len()),
+        list.len()
+    );
     Ok(())
 }

@@ -84,6 +84,12 @@ pub(super) fn arm(address: usize) {
 /// Sets the debug registers of every thread of the process but this one to
 /// watch `addresses` for writes of 8 bytes; how many were set.
 fn set_everywhere(addresses: &[usize; 4]) -> u32 {
+    configure_threads(addresses, false, false)
+}
+
+// SHR samples four-byte reads/writes on previously unused debug registers.
+// The legacy writer diagnostic keeps its original behavior.
+fn configure_threads(addresses: &[usize; 4], shr: bool, clear: bool) -> u32 {
     // SAFETY: plain queries and a snapshot of this process's threads.
     let (me, process, snapshot) =
         unsafe { (GetCurrentThreadId(), GetCurrentProcessId(), CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)) };
@@ -110,7 +116,7 @@ fn set_everywhere(addresses: &[usize; 4]) -> u32 {
     for (i, &a) in addresses.iter().enumerate() {
         if a != 0 {
             dr7 |= 1 << (2 * i);
-            dr7 |= 0b1001 << (16 + 4 * i);
+            dr7 |= (if shr { 0b1111 } else { 0b1001 }) << (16 + 4 * i);
         }
     }
     let mut set = 0;
@@ -127,12 +133,31 @@ fn set_everywhere(addresses: &[usize; 4]) -> u32 {
                 let mut context: Aligned = std::mem::zeroed();
                 context.0.ContextFlags = CONTEXT_DEBUG_REGISTERS_AMD64;
                 if GetThreadContext(thread, &mut context.0) != 0 {
-                    context.0.Dr0 = addresses[0] as u64;
-                    context.0.Dr1 = addresses[1] as u64;
-                    context.0.Dr2 = addresses[2] as u64;
-                    context.0.Dr3 = addresses[3] as u64;
-                    context.0.Dr7 = dr7;
-                    if SetThreadContext(thread, &context.0) != 0 {
+                    let previous = [context.0.Dr0,context.0.Dr1,context.0.Dr2,context.0.Dr3];
+                    let mut values = previous;
+                    let mut control = context.0.Dr7;
+                    if shr {
+                        for (i,&address) in addresses.iter().enumerate().filter(|(_,a)| **a != 0) {
+                            let enable = 3 << (2*i);
+                            let size_kind = 15 << (16+4*i);
+                            if clear {
+                                if previous[i] == address as u64 && control & (enable|size_kind) == dr7 & (enable|size_kind) {
+                                    values[i] = 0;
+                                    control &= !(enable|size_kind);
+                                }
+                            } else if control & (enable|size_kind) == 0 && previous[i] == 0 {
+                                values[i] = address as u64;
+                                control |= dr7 & (enable|size_kind);
+                            }
+                        }
+                    } else {
+                        values = addresses.map(|v| v as u64);
+                        control = dr7;
+                    }
+                    [context.0.Dr0,context.0.Dr1,context.0.Dr2,context.0.Dr3] = values;
+                    let changed = !shr || control != context.0.Dr7;
+                    context.0.Dr7 = control;
+                    if changed && SetThreadContext(thread, &context.0) != 0 {
                         set += 1;
                     }
                 }
@@ -142,6 +167,97 @@ fn set_everywhere(addresses: &[usize; 4]) -> u32 {
         }
     }
     set
+}
+
+#[cfg(feature = "diagnostics")]
+pub(crate) fn sample_shr_accesses(words: Vec<usize>) {
+    if on() || words.is_empty() { return; }
+    // The sampling worker owns the entire lifetime. No guest or relay lock is
+    // held while the threads are enumerated and their debug registers updated.
+    let _ = std::thread::Builder::new().name("shr-readback-sample".into()).spawn(move || {
+        use windows_sys::Win32::System::Diagnostics::Debug::IsDebuggerPresent;
+        if unsafe { IsDebuggerPresent() } != 0 { return; }
+        let handler = unsafe { AddVectoredExceptionHandler(1,Some(shr_trap)) };
+        if handler.is_null() { return; }
+        for (batch,chunk) in words.chunks(4).enumerate() {
+        let mut addresses=[0;4];
+        addresses[..chunk.len()].copy_from_slice(chunk);
+        crate::shr_trace::watch(&addresses);
+        SHR_NEXT.store(0,Relaxed);
+        SHR_OVERFLOW.store(0,Relaxed);
+        for hit in &SHR_COUNTS {hit.0.store(0,Relaxed);hit.1.store(0,Relaxed);}
+        for (slot,address) in SHR_WORDS.iter().zip(addresses) { slot.store(address,Relaxed); }
+        let threads = configure_threads(&addresses,true,false);
+        tracing::info!(batch,?addresses,threads,"SHR data access sample armed");
+        std::thread::sleep(std::time::Duration::from_millis(550));
+        let cleared = configure_threads(&addresses,true,true);
+        // Keep the handler available if a live thread could not be cleared.
+        let end = SHR_NEXT.load(Relaxed);
+        for event in SHR_EVENTS.iter().take(end.min(16)) {
+            let rip = event.0.load(std::sync::atomic::Ordering::Acquire);
+            if rip == 0 { continue; }
+            let tag = event.1.load(Relaxed);
+            tracing::info!(pc_after=format_args!("{rip:#x}"),location=%module(rip),thread=tag>>2,word=format_args!("{:#x}",addresses[tag&3]),"SHR sampled access");
+        }
+        tracing::info!(batch,threads,cleared,events=end,capacity=SHR_EVENTS.len(),"SHR data access sample ended");
+        let mut recorded=0;
+        for hit in &SHR_COUNTS {
+            let key=hit.0.load(std::sync::atomic::Ordering::Acquire);
+            if key==0 {continue;}
+            let n=hit.1.load(Relaxed);
+            recorded+=n;
+            let rip=key>>2;
+            tracing::info!(pc_after=format_args!("{rip:#x}"),location=%module(rip),word=format_args!("{:#x}",addresses[key&3]),hits=n,"SHR access total");
+        }
+        tracing::info!(recorded,dropped=SHR_OVERFLOW.load(Relaxed),"SHR access totals ended");
+        if cleared != threads { break; }
+        }
+        crate::shr_trace::watch(&[0;4]);
+    });
+}
+
+#[cfg(feature = "diagnostics")]
+static SHR_WORDS: [AtomicUsize;4] = [const {AtomicUsize::new(0)};4];
+#[cfg(feature = "diagnostics")]
+static SHR_NEXT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(feature = "diagnostics")]
+static SHR_EVENTS: [(AtomicUsize,AtomicUsize);1024] = [const {(AtomicUsize::new(0),AtomicUsize::new(0))};1024];
+#[cfg(feature = "diagnostics")]
+static SHR_COUNTS: [(AtomicUsize,AtomicUsize);1024] = [const {(AtomicUsize::new(0),AtomicUsize::new(0))};1024];
+#[cfg(feature = "diagnostics")]
+static SHR_OVERFLOW: AtomicUsize=AtomicUsize::new(0);
+
+#[cfg(feature = "diagnostics")]
+unsafe extern "system" fn shr_trap(info:*mut EXCEPTION_POINTERS) -> i32 {
+    let (r,c) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    if r.ExceptionCode != EXCEPTION_SINGLE_STEP as NTSTATUS { return EXCEPTION_CONTINUE_SEARCH; }
+    let mut ours = 0u64;
+    for (i,actual) in [c.Dr0,c.Dr1,c.Dr2,c.Dr3].into_iter().enumerate() {
+        if c.Dr6 & (1<<i) == 0 || actual == 0 || c.Dr7 & (3<<(2*i)) != 1<<(2*i)
+            || (c.Dr7>>(16+4*i))&15 != 15 || SHR_WORDS[i].load(Relaxed) != actual as usize { continue; }
+        ours |= 1<<i;
+        // User-mode RIP fits below bit 62. Keep statistics even after the
+        // ordered example buffer fills, without allocating in the handler.
+        let key=(c.Rip as usize)<<2|i;
+        let hash=(key^(key>>11)^(key>>23))&1023;
+        let mut counted=false;
+        for j in 0..16 {
+            let slot=&SHR_COUNTS[(hash+j)&1023];
+            let existing=slot.0.load(Relaxed);
+            if existing==key || (existing==0 && slot.0.compare_exchange(0,key,Relaxed,Relaxed).unwrap_or_else(|v|v)==0) {
+                slot.1.fetch_add(1,Relaxed);
+                counted=true;
+                break;
+            }
+        }
+        if !counted {SHR_OVERFLOW.fetch_add(1,Relaxed);}
+        if let Some(event) = SHR_EVENTS.get(SHR_NEXT.fetch_add(1,Relaxed)) {
+            event.1.store(((unsafe {GetCurrentThreadId()} as usize)<<2)|i,Relaxed);
+            event.0.store(c.Rip as usize,std::sync::atomic::Ordering::Release);
+        }
+    }
+    c.Dr6 &= !ours;
+    if ours != 0 && c.Dr6 & 0xe00f == 0 { EXCEPTION_CONTINUE_EXECUTION } else { EXCEPTION_CONTINUE_SEARCH }
 }
 
 fn install() {

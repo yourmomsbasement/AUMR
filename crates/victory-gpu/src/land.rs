@@ -628,6 +628,13 @@ unsafe fn piece_at(
         // SAFETY: the caller's; title memory, by an address that shows it
         // (`beside`) or the title's own.
         let merge = |take| unsafe { crate::safecopy::merge(into.wrapping_add(from) as *mut u8, now.add(from), held.add(from), n, take) };
+        #[cfg(feature = "diagnostics")]
+        let sampled = if crate::shr_trace::collecting() {
+            // SAFETY: both copies are the caller's live byte spans, exclusively merged here.
+            unsafe { crate::shr_trace::changed_word(title + from, now.add(from), held.add(from), n) }
+        } else {
+            None
+        };
         let mut done = merge(take && beside.is_some());
         if !done.there && beside.is_none() {
             // Away only while the runtime changes a mapping beside it: the
@@ -649,6 +656,10 @@ unsafe fn piece_at(
         }
         blocks += done.new;
         dwords += done.dwords;
+        #[cfg(feature = "diagnostics")]
+        if let Some(word) = sampled.filter(|_| done.there && done.dwords > 0) {
+            crate::shr_trace::record(word, done.dwords);
+        }
         missing += u64::from(!done.there);
         if done.new > 0 {
             new_pages += 1;

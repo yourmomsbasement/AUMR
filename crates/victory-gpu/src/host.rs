@@ -3742,6 +3742,7 @@ static WIDE_WRITES: Mutex<Option<std::collections::HashMap<(usize, usize, usize)
 /// raw address (1).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn wide_write(address: u64, len: u64, pipeline: usize) {
+    crate::shr_trace::gpu_use("declared-write", address, len, pipeline);
     if len < 1 << 20 {
         return;
     }
