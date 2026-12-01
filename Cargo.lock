@@ -641,6 +641,7 @@ dependencies = [
  "victory-game",
  "victory-hle",
  "victory-loader",
+ "victory-memory",
  "victory-pe",
  "victory-shader",
  "walkdir",
@@ -679,6 +680,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "victory-formats",
+ "victory-memory",
  "victory-pipeline",
  "victory-shader",
  "windows",
@@ -696,6 +698,7 @@ dependencies = [
  "victory-formats",
  "victory-gpu",
  "victory-loader",
+ "victory-memory",
  "victory-pe",
  "windows",
  "windows-core",
@@ -714,6 +717,14 @@ dependencies = [
  "tracing",
  "victory-core",
  "victory-pe",
+ "windows-sys",
+]
+
+[[package]]
+name = "victory-memory"
+version = "0.1.0"
+dependencies = [
+ "tracing",
  "windows-sys",
 ]
 

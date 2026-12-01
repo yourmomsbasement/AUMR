@@ -184,6 +184,22 @@ pub extern "system" fn XMemVirtualAlloc(
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
     }
+    #[cfg(feature = "diagnostics")]
+    if !at.is_null() {
+        let committed = if kind & MEM_COMMIT != 0 { size as u64 } else { 0 };
+        if constrained {
+            victory_memory::ledger().record_alloc(
+                at as u64,
+                victory_memory::Category::TitleVirtualAlloc,
+                size as u64,
+                committed,
+                format!("xmem_valloc:flags={flags:#x}"),
+                None,
+            );
+        } else if committed > 0 {
+            victory_memory::ledger().update_commit(at as u64, committed as i64);
+        }
+    }
     // Forward Xbox GDK `xmem.h` memory properties (write-combined, GPU-read-only,
     // committed CPU-no-access, GPU-optimal VRAM bandwidth, coherent, GPU-nocache)
     // so `victory-gpu` can skip impossible GPU readbacks / write-watching and
@@ -391,6 +407,15 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
         user.sub(HEADER)
             .cast::<[usize; 2]>()
             .write([layout.size(), layout.align()]);
+        #[cfg(feature = "diagnostics")]
+        victory_memory::ledger().record_alloc(
+            user as u64,
+            victory_memory::Category::TitleHeap,
+            layout.size() as u64,
+            layout.size() as u64,
+            format!("xmem_alloc:attr={attributes:#x}"),
+            None,
+        );
         user.cast()
     }
 }
@@ -404,9 +429,13 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
     // whole reservation, or a header-prefixed block.
     unsafe {
         if attributes & ALLOC_32BIT != 0 {
+            #[cfg(feature = "diagnostics")]
+            victory_memory::ledger().record_free(address as u64);
             VirtualFree(address, 0, MEM_RELEASE);
             return;
         }
+        #[cfg(feature = "diagnostics")]
+        victory_memory::ledger().record_free(address as u64);
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
         dealloc(
@@ -478,8 +507,21 @@ impl Section {
             if !commit(base + page * PAGE, run * PAGE) {
                 return None;
             }
+            #[cfg(feature = "diagnostics")]
+            let mut newly_committed = 0usize;
             for p in page..page + run {
-                self.committed[p / 64].fetch_or(1 << (p % 64), Ordering::AcqRel);
+                let bit = 1u64 << (p % 64);
+                let prev = self.committed[p / 64].fetch_or(bit, Ordering::AcqRel);
+                #[cfg(feature = "diagnostics")]
+                if prev & bit == 0 {
+                    newly_committed += 1;
+                }
+                let _ = prev;
+            }
+            #[cfg(feature = "diagnostics")]
+            if newly_committed > 0 {
+                victory_memory::ledger()
+                    .update_commit(self.handle as u64, (newly_committed * PAGE) as i64);
             }
             page += run;
         }
@@ -506,9 +548,21 @@ impl Section {
         if !counted(Call::Commit, || commit(base, len)) {
             return false;
         }
+        #[cfg(feature = "diagnostics")]
+        let mut newly_committed = 0usize;
         for p in pages {
             let (word, bit) = bit(p);
-            word.fetch_or(bit, Ordering::AcqRel);
+            let prev = word.fetch_or(bit, Ordering::AcqRel);
+            #[cfg(feature = "diagnostics")]
+            if prev & bit == 0 {
+                newly_committed += 1;
+            }
+            let _ = prev;
+        }
+        #[cfg(feature = "diagnostics")]
+        if newly_committed > 0 {
+            victory_memory::ledger()
+                .update_commit(self.handle as u64, (newly_committed * PAGE) as i64);
         }
         true
     }
@@ -533,6 +587,8 @@ impl Drop for Section {
             };
         }
         victory_gpu::title_memory_section_gone(self.handle as usize);
+        #[cfg(feature = "diagnostics")]
+        victory_memory::ledger().record_free(self.handle as u64);
         // SAFETY: our handle; views keep the section alive on their own.
         unsafe { CloseHandle(self.handle) };
     }
@@ -752,6 +808,15 @@ pub extern "system" fn XMemAllocatePhysicalPages(
     // For the GPU side's in-place census: only a committed section can be
     // opened as a host heap.
     victory_gpu::title_memory_section(handle as usize, size as u64, on_wine());
+    #[cfg(feature = "diagnostics")]
+    victory_memory::ledger().record_alloc(
+        handle as u64,
+        victory_memory::Category::TitlePhysicalSection,
+        size as u64,
+        if on_wine() { size as u64 } else { 0 },
+        format!("xmem_phys:flags={flags:#x}"),
+        Some(handle as u64),
+    );
     let section = Arc::new(Section {
         handle,
         pages: n,
@@ -1794,6 +1859,8 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                     shown_mut().forget(op.at, size, &slice);
                 }
                 victory_gpu::title_memory_unmapping(op.at, PAGE);
+                #[cfg(feature = "diagnostics")]
+                victory_memory::ledger().record_free(op.at as u64);
                 physical.holes.remove(&op.at);
                 if unlazy(op.at) {
                     // Only in our books: its own placeholder is there.
@@ -1833,6 +1900,15 @@ fn change(physical: &mut Physical, mut ops: Vec<Op>) -> bool {
                 shown_mut().note(op.at, PAGE, &slice);
                 victory_gpu::title_memory_remapped(op.at, PAGE);
                 victory_gpu::title_memory_view(op.at, PAGE, slice.section.handle as usize, (slice.index * PAGE) as u64);
+                #[cfg(feature = "diagnostics")]
+                victory_memory::ledger().record_alloc(
+                    op.at as u64,
+                    victory_memory::Category::TitlePhysicalView,
+                    PAGE as u64,
+                    PAGE as u64,
+                    "xmem_view_scatter",
+                    Some(slice.section.handle as u64),
+                );
                 physical.views.insert(op.at, (PAGE, slice));
             }
             None if op.had && done => {
@@ -1984,6 +2060,15 @@ fn map_as(physical: &mut Physical, base: usize, len: usize, slice: Slice, quiet:
     victory_gpu::title_memory_remapped(base, len);
     // What the range shows now, for the GPU side's in-place census.
     victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    #[cfg(feature = "diagnostics")]
+    victory_memory::ledger().record_alloc(
+        base as u64,
+        victory_memory::Category::TitlePhysicalView,
+        len as u64,
+        len as u64,
+        "xmem_view",
+        Some(slice.section.handle as u64),
+    );
     physical.views.insert(base, (len, slice));
     true
 }
@@ -2142,6 +2227,8 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
             victory_gpu::title_memory_splitting(at, size);
         }
         victory_gpu::title_memory_unmapping(at, size);
+        #[cfg(feature = "diagnostics")]
+        victory_memory::ledger().record_free(at as u64);
         if unlazy(at) {
             // A view only in our books ([`map_lazy`]): no host view to
             // unmap; its own placeholder is there, and what stays of it
@@ -2505,6 +2592,15 @@ fn map_lazy(physical: &mut Physical, base: usize, len: usize, slice: Slice, who:
     shown_mut().note(base, len, &slice);
     victory_gpu::title_memory_remapped(base, len);
     victory_gpu::title_memory_view(base, len, slice.section.handle as usize, (slice.index * PAGE) as u64);
+    #[cfg(feature = "diagnostics")]
+    victory_memory::ledger().record_alloc(
+        base as u64,
+        victory_memory::Category::TitlePhysicalView,
+        len as u64,
+        len as u64,
+        "xmem_view",
+        Some(slice.section.handle as u64),
+    );
     physical.views.insert(base, (len, slice));
     if let Some(who) = who {
         count(Soft::Noted, 1);
@@ -2783,6 +2879,15 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     // Splitting and joining placeholders changes nothing they show.
     if kind & (MEM_PRESERVE_PLACEHOLDER | MEM_COALESCE_PLACEHOLDERS) == 0 {
         victory_gpu::title_memory_freed(address as usize, size);
+        #[cfg(feature = "diagnostics")]
+        {
+            use windows_sys::Win32::System::Memory::MEM_DECOMMIT;
+            if kind & MEM_RELEASE != 0 {
+                victory_memory::ledger().record_free(address as u64);
+            } else if kind & MEM_DECOMMIT != 0 {
+                victory_memory::ledger().update_commit(address as u64, -(size as i64));
+            }
+        }
     }
     // SAFETY: the title's own arguments.
     unsafe { VirtualFree(address, size, kind) }

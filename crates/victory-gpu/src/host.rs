@@ -527,14 +527,29 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
         (Some(a), Some(b)) => Some(a.min(b)),
         (a, b) => a.or(b),
     };
-    ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram())
+    ram_idle_for(effective, keep_freed() && !crate::residency::limited_host_ram(), window_bounds_on())
 }
 
-fn ram_idle_for(avail_phys: Option<u64>, keep: bool) -> u64 {
+/// Phase 2 loose-window and idle RAM cache bound (`VICTORY_WINDOW_BOUNDS=0`
+/// restores the 5-minute idle retention and 4 MiB sized-window grid).
+pub(crate) fn window_bounds_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_BOUNDS").is_none_or(|v| v != "0"))
+}
+
+/// Phase 2 spare scratch/upload chunk bound (`VICTORY_ALLOC_POOL=0` disables
+/// steady-state trimming outside memory pressure).
+fn alloc_pool_bounded() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ALLOC_POOL").is_none_or(|v| v != "0"))
+}
+
+fn ram_idle_for(avail_phys: Option<u64>, keep: bool, bounded: bool) -> u64 {
     const GIB: u64 = 1024 * 1024 * 1024;
     const KEPT_MS: u64 = 300_000;
+    const BOUNDED_KEPT_MS: u64 = 15_000;
     if keep && avail_phys.is_some_and(|avail| avail >= 12 * GIB) {
-        return KEPT_MS;
+        return if bounded { BOUNDED_KEPT_MS } else { KEPT_MS };
     }
     const NORMAL_MS: u64 = 10_000;
     const MODERATE_MS: u64 = 5_000;
@@ -592,7 +607,7 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() {
+    if crate::residency::pressured() || alloc_pool_bounded() {
         trim_spare_chunks();
     }
     crate::pool::room(host().and_then(|h| h.video_memory()));
@@ -12684,10 +12699,11 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
 
     #[test]
     fn ram_idle_ms_scales_with_pressure() {
-        let ram_idle_ms = |avail| super::ram_idle_for(avail, false);
-        assert_eq!(super::ram_idle_for(Some(12 << 30), true), 300_000);
-        assert_eq!(super::ram_idle_for(Some((12 << 30) - 1), true), 10_000);
-        assert_eq!(super::ram_idle_for(None, true), 10_000);
+        let ram_idle_ms = |avail| super::ram_idle_for(avail, false, false);
+        assert_eq!(super::ram_idle_for(Some(12 << 30), true, false), 300_000);
+        assert_eq!(super::ram_idle_for(Some(12 << 30), true, true), 15_000);
+        assert_eq!(super::ram_idle_for(Some((12 << 30) - 1), true, false), 10_000);
+        assert_eq!(super::ram_idle_for(None, true, false), 10_000);
         let gib = 1024 * 1024 * 1024;
         // Normal (>= 4 GiB)
         assert_eq!(ram_idle_ms(Some(8 * gib)), 10_000);

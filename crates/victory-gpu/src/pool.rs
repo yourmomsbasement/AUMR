@@ -38,12 +38,21 @@ const STAGING_KEPT: usize = 8;
 /// How many are kept now.
 static SPARES: AtomicUsize = AtomicUsize::new(SPARE);
 
+/// Phase 2 upload/staging pool bound (`VICTORY_UPLOAD_RING=0` disables and
+/// restores the older uncapped staging/spare limits).
+fn upload_ring_bounded() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_RING").is_none_or(|v| v != "0"))
+}
+
 /// Sets how many empty blocks stay, by the card's memory (budget and use):
 /// [`SPARE_KEPT`] below 85 % ([`crate::host::keep_freed`]), else [`SPARE`].
 /// Asked once a second.
 pub(crate) fn room(memory: Option<[u64; 4]>) {
+    let bounded = upload_ring_bounded();
     let pressure = crate::residency::pressured();
-    let limit = spares(memory, crate::host::keep_freed() && !pressure);
+    let raw_limit = spares(memory, crate::host::keep_freed() && !pressure);
+    let limit = if bounded { raw_limit.min(16) } else { raw_limit };
     SPARES.store(limit, Ordering::Relaxed);
     let tick = now();
     // A full pool can become idle while another subsystem needs the VRAM.
@@ -56,6 +65,10 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
             0
         } else if pressure {
             1
+        } else if bounded {
+            // Cap idle 64 MiB write-combined staging blocks (4 = 256 MiB)
+            // instead of inheriting `SPARE_KEPT` (64 = 4 GiB).
+            limit.min(4)
         } else {
             limit
         };
@@ -65,7 +78,15 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // none kept, the blocks emptied each second were made again within it
     // (about two a second, each waited for, all of run listpool-run2). The
     // card's side is not the PC's memory at all.
-    let shared_limit = if crate::residency::critical_commit() { 0 } else { BUFFER_SPARE };
+    let shared_limit = if crate::residency::critical_commit() {
+        0
+    } else if bounded && pressure {
+        0
+    } else if bounded {
+        1
+    } else {
+        BUFFER_SPARE
+    };
     for (pool, most) in [(&CARD_BUFFERS, BUFFER_SPARE), (&SHARED_BUFFERS, shared_limit)] {
         if let Ok(mut pool) = pool.try_lock() {
             pool.reclaim(tick, most, true);

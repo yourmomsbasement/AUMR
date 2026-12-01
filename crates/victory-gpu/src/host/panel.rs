@@ -11,7 +11,7 @@
 //! see the title's own.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -171,6 +171,44 @@ fn generated(fps: f64, per: u32) -> String {
     }
 }
 
+/// Active panel page: `0` = Perf stats, `1` = MEM ledger (diagnostics builds).
+static PAGE: AtomicU8 = AtomicU8::new(0);
+
+/// The MEM page text (Phase 1 ledger top categories: committed / reserved / resident).
+#[cfg(feature = "diagnostics")]
+fn mem_text(host: &Host) -> Vec<String> {
+    let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
+    let mb = |bytes: u64| bytes as f64 / (1u64 << 20) as f64;
+    let (working, private) = process_memory();
+    let [budget, used, _, _] = host.video_memory().unwrap_or_default();
+    let snap = victory_memory::ledger().snapshot(
+        crate::frame::current(),
+        private,
+        working,
+        working,
+        used,
+        budget,
+        false,
+    );
+    let mut lines = vec![
+        format!("MEM  PRIV {:.1}G  WS {:.1}G  ACC {:.0}%", gb(private), gb(working), snap.accounted_pct),
+        format!("VRAM {:.1}/{:.1}G  UNATTR {:.1}G", gb(used), gb(budget), gb(snap.unattributed_private_bytes)),
+        "CAT          COMM   RESV   RES".to_owned(),
+    ];
+    let mut cats: Vec<_> = snap.categories.into_iter().collect();
+    cats.sort_by(|a, b| b.1.committed.cmp(&a.1.committed));
+    for (cat, cs) in cats.into_iter().take(7) {
+        lines.push(format!(
+            "{:<11} {:5.0}M {:5.0}M {:5.0}M",
+            cat.short_label(),
+            mb(cs.committed),
+            mb(cs.reserved),
+            mb(cs.resident),
+        ));
+    }
+    lines
+}
+
 /// The text. `c`: [`Counters`] per frame, `ms` a frame's time, `worst` the
 /// longest frame's, `cost` what this takes of a frame, in microseconds.
 fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec<String> {
@@ -289,7 +327,16 @@ impl Panel {
     /// this call. (Not shown it asks for the key's state and no more.)
     pub(super) fn frame(&mut self, line: bool) {
         if pressed() {
-            shown().fetch_xor(true, Ordering::Relaxed);
+            if !shown().load(Ordering::Relaxed) {
+                PAGE.store(0, Ordering::Relaxed);
+                shown().store(true, Ordering::Relaxed);
+            } else if cfg!(feature = "diagnostics") && PAGE.load(Ordering::Relaxed) == 0 {
+                PAGE.store(1, Ordering::Relaxed);
+                self.frames = 0;
+            } else {
+                PAGE.store(0, Ordering::Relaxed);
+                shown().store(false, Ordering::Relaxed);
+            }
         }
         if !shown().load(Ordering::Relaxed) {
             self.frames = 0;
@@ -314,7 +361,18 @@ impl Panel {
         let c = counters.since(self.before, frames);
         self.before = counters;
         let cost = self.cost.as_secs_f64() * 1e6 / frames;
-        self.lines = text(&c, elapsed.as_secs_f64() * 1e3 / frames, self.worst, cost, host);
+        #[cfg(feature = "diagnostics")]
+        {
+            self.lines = if PAGE.load(Ordering::Relaxed) == 1 {
+                mem_text(host)
+            } else {
+                text(&c, elapsed.as_secs_f64() * 1e3 / frames, self.worst, cost, host)
+            };
+        }
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            self.lines = text(&c, elapsed.as_secs_f64() * 1e3 / frames, self.worst, cost, host);
+        }
         self.changed = true;
         (self.since, self.frames, self.worst) = (now, 0, 0.0);
         self.cost = now.elapsed();

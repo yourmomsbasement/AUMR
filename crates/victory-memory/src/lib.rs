@@ -1,0 +1,17 @@
+//! Memory ledger, explicit page-ownership state model, residency sampling,
+//! and pressure policies for VIctory-nvidia.
+//!
+//! All `unsafe` code is isolated to [`os`] under `#[cfg(windows)]`.
+
+pub mod ledger;
+#[cfg(windows)]
+pub mod os;
+pub mod policy;
+pub mod state;
+
+pub use ledger::{
+    AllocationRecord, Category, CategorySummary, Ledger, LedgerSnapshot, MemoryTrace, Owner,
+    global as ledger,
+};
+pub use policy::{MemoryPolicy, PressureLevel, PressureTracker};
+pub use state::{PageEntry, PageState, PageTable, ReclaimRejection};

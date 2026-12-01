@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 blake3.workspace = true
+victory-memory.workspace = true
 zlib-rs.workspace = true
 tracing.workspace = true
 anyhow.workspace = true
@@ -24,7 +25,7 @@ tempfile.workspace = true
 
 [features]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
-diagnostics = []
+diagnostics = ["victory-memory/diagnostics"]
 
 [lints]
 workspace = true

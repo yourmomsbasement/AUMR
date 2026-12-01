@@ -5,6 +5,7 @@
 
 mod census;
 mod inspect;
+mod memreport;
 #[cfg(windows)]
 mod play;
 #[cfg(all(windows, feature = "diagnostics"))]
@@ -165,6 +166,21 @@ enum Command {
     Replay(replay::Replay),
     /// Show the resolved configuration and check it.
     Config,
+    /// Summarize a Phase 1 memory-ledger JSON trace (top allocations, categories,
+    /// alias groups, and timeline).
+    Memreport {
+        /// Path to a trace written via `VICTORY_MEMORY_TRACE=<path>`.
+        trace: PathBuf,
+        /// Maximum number of top allocations to display.
+        #[arg(long, default_value_t = 20)]
+        top: usize,
+        /// Include the per-second timeline table.
+        #[arg(long)]
+        timeline: bool,
+        /// List physical sections with multiple mapped views.
+        #[arg(long)]
+        aliases: bool,
+    },
     /// Check NVIDIA Streamline, DLSS and DLSS Frame Generation on this PC
     /// without the title (`VICTORY_STREAMLINE_DIR`, `VICTORY_DLSS_MODE`,
     /// `VICTORY_DLSS_PRESET`): what loads and what this GPU supports; with
@@ -286,6 +302,12 @@ fn main() -> Result<()> {
         #[cfg(all(windows, feature = "diagnostics"))]
         Command::Replay(options) => replay::run(options),
         Command::Config => show_config(),
+        Command::Memreport {
+            trace,
+            top,
+            timeline,
+            aliases,
+        } => memreport::run(&trace, top, timeline, aliases),
         #[cfg(windows)]
         Command::UpscalerCheck { output, device, present } => {
             let size = output

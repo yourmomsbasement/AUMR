@@ -2359,6 +2359,59 @@ pub(crate) fn let_go_idle() {
             crate::host::retire(host);
         }
     }
+    // Phase 2B: even while VRAM is below `room_line`, retire placed title-filled
+    // textures whose backing title memory has already been unmapped and that no
+    // list or descriptor slot references (`VICTORY_SWEEP_UNMAPPED=0` disables).
+    static SWEEP_UNMAPPED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    if *SWEEP_UNMAPPED.get_or_init(|| std::env::var_os("VICTORY_SWEEP_UNMAPPED").is_none_or(|v| v != "0")) {
+        const UNMAPPED_PART: usize = 4096;
+        static UNMAPPED_FROM: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let ufrom = UNMAPPED_FROM.load(Relaxed);
+        let mut ulooked = 0usize;
+        for &at in all.range(ufrom..).take(UNMAPPED_PART) {
+            ulooked += 1;
+            UNMAPPED_FROM.store(if ulooked == UNMAPPED_PART { at + 1 } else { 0 }, Relaxed);
+            // SAFETY: a texture leaves the table before it is freed, under `all`.
+            let r = unsafe { &*(at as *const Resource) };
+            let used = r.host.used.load(Relaxed);
+            if used == 0
+                || !r.host.placed.load(Relaxed)
+                || !fills(&r.desc)
+                || !crate::host::long_ago(used, 2_000, IDLE_FRAMES)
+                || crate::texture::host_wrote(at)
+                || crate::texture::committed(r.data().cast_const(), 1)
+            {
+                continue;
+            }
+            let gone = {
+                let mut made = r.host.made.lock().unwrap_or_else(|e| e.into_inner());
+                let dead = made.as_ref().is_some_and(|(host, _)| {
+                    crate::host::long_ago(r.host.used.load(Relaxed), 2_000, IDLE_FRAMES)
+                        && std::sync::Arc::strong_count(host) == 1
+                        && crate::host::references(&host.texture) == 1
+                        && !crate::texture::committed(r.data().cast_const(), 1)
+                });
+                if dead {
+                    crate::texture::unstage(at as This);
+                    r.host.wanted.store(u32::MAX, Relaxed);
+                    made.take()
+                } else {
+                    None
+                }
+            };
+            if let Some((host, _)) = gone {
+                r.host.gone.store(true, Relaxed);
+                KINDS[2].fetch_add(1, Relaxed);
+                KINDS[3].fetch_add(host.bytes, Relaxed);
+                went += 1;
+                bytes += host.bytes;
+                if first.is_none() {
+                    first = Some(at);
+                }
+                crate::host::retire(host);
+            }
+        }
+    }
     SWEPT_US[0].fetch_add(1, Relaxed);
     SWEPT_US[1].fetch_add(began.elapsed().as_micros() as u64, Relaxed);
     SWEPT_US[2].fetch_max(began.elapsed().as_micros() as u64, Relaxed);
