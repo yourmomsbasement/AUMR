@@ -1,0 +1,499 @@
+//! Phase 7e SHR-L1 compute kernel library: precompiled DXIL pipelines loaded
+//! from `crates/victory-gpu/kernels/*.dxil` (rebuilt via `build-kernels.ps1`).
+
+use windows::Win32::Graphics::Direct3D12::*;
+
+pub(crate) const REDUCE_ANY_U32_DXIL: &[u8] = include_bytes!("../kernels/reduce_any_u32.dxil");
+pub(crate) const REDUCE_SUM_U32_DXIL: &[u8] = include_bytes!("../kernels/reduce_sum_u32.dxil");
+pub(crate) const COMPACT_VISIBILITY_DXIL: &[u8] =
+    include_bytes!("../kernels/compact_visibility.dxil");
+
+/// Maximum workgroups per dimension allowed by D3D12 (prevents dispatch truncation).
+pub(crate) const MAX_GROUPS_X: u32 = 65_535;
+pub(crate) const GROUP_SIZE: u32 = 256;
+
+/// Precompiled compute PSO + its embedded root signature.
+#[allow(dead_code)]
+pub(crate) struct CompiledKernel {
+    pub(crate) root: ID3D12RootSignature,
+    pub(crate) pso: ID3D12PipelineState,
+}
+
+impl CompiledKernel {
+    #[allow(dead_code)]
+    pub(crate) fn new(device: &ID3D12Device, dxil: &[u8]) -> windows::core::Result<Self> {
+        // SAFETY: `dxil` is a validated `cs_6_0` shader with an embedded `[RootSignature]`.
+        let root: ID3D12RootSignature = unsafe { device.CreateRootSignature(0, dxil)? };
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(root.clone())),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: dxil.as_ptr().cast(),
+                BytecodeLength: dxil.len(),
+            },
+            ..Default::default()
+        };
+        // SAFETY: `desc` points to `dxil` and `root` which outlive the call.
+        let pso: ID3D12PipelineState = unsafe { device.CreateComputePipelineState(&desc)? };
+        let _ = std::mem::ManuallyDrop::into_inner(desc.pRootSignature);
+        Ok(Self { root, pso })
+    }
+}
+
+/// Precompiled Phase 7e SHR-L1 kernel set.
+#[allow(dead_code)]
+pub(crate) struct KernelLibrary {
+    pub(crate) reduce_any_u32: CompiledKernel,
+    pub(crate) reduce_sum_u32: CompiledKernel,
+    pub(crate) compact_visibility: CompiledKernel,
+}
+
+impl KernelLibrary {
+    #[allow(dead_code)]
+    pub(crate) fn new(device: &ID3D12Device) -> windows::core::Result<Self> {
+        Ok(Self {
+            reduce_any_u32: CompiledKernel::new(device, REDUCE_ANY_U32_DXIL)?,
+            reduce_sum_u32: CompiledKernel::new(device, REDUCE_SUM_U32_DXIL)?,
+            compact_visibility: CompiledKernel::new(device, COMPACT_VISIBILITY_DXIL)?,
+        })
+    }
+}
+
+/// Compute safe dispatch group count and stride-threads for grid-stride kernels.
+#[allow(dead_code)]
+pub(crate) fn grid_stride_dispatch(elements: u32) -> (u32, u32) {
+    if elements == 0 {
+        return (1, GROUP_SIZE);
+    }
+    let groups = elements.div_ceil(GROUP_SIZE).min(MAX_GROUPS_X);
+    (groups, groups.saturating_mul(GROUP_SIZE))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
+    use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
+    use windows::core::Interface;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    struct ObjectRecord {
+        index_count: u32,
+        first_index: u32,
+        base_vertex: i32,
+        first_instance: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    struct DrawIndexedArgs {
+        index_count: u32,
+        instance_count: u32,
+        first_index: u32,
+        base_vertex: i32,
+        first_instance: u32,
+    }
+
+    fn make_buffer(
+        device: &ID3D12Device,
+        heap_type: D3D12_HEAP_TYPE,
+        bytes: u64,
+        flags: D3D12_RESOURCE_FLAGS,
+        state: D3D12_RESOURCE_STATES,
+    ) -> ID3D12Resource {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: heap_type,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: bytes.max(256),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: flags,
+            ..Default::default()
+        };
+        let mut res: Option<ID3D12Resource> = None;
+        // SAFETY: standard committed buffer creation.
+        unsafe {
+            device
+                .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, state, None, &mut res)
+                .unwrap();
+        }
+        res.unwrap()
+    }
+
+    fn write_upload<T: Copy>(res: &ID3D12Resource, data: &[T]) {
+        if data.is_empty() {
+            return;
+        }
+        let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: upload heap buffer is CPU-mappable for writing.
+        unsafe {
+            res.Map(0, None, Some(&mut ptr)).unwrap();
+            std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), ptr.cast::<u8>(), std::mem::size_of_val(data));
+            res.Unmap(0, None);
+        }
+    }
+
+    fn read_readback<T: Copy + Default>(res: &ID3D12Resource, count: usize) -> Vec<T> {
+        let mut out = vec![T::default(); count];
+        if count == 0 {
+            return out;
+        }
+        let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        // SAFETY: readback heap buffer is CPU-mappable for reading after fence completion.
+        unsafe {
+            res.Map(0, None, Some(&mut ptr)).unwrap();
+            std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), out.as_mut_ptr().cast::<u8>(), std::mem::size_of_val(out.as_slice()));
+            res.Unmap(0, None);
+        }
+        out
+    }
+
+    struct TestGpu {
+        device: ID3D12Device,
+        queue: ID3D12CommandQueue,
+        alloc: ID3D12CommandAllocator,
+        list: ID3D12GraphicsCommandList,
+        fence: ID3D12Fence,
+        event: windows::Win32::Foundation::HANDLE,
+        fence_val: u64,
+        lib: KernelLibrary,
+    }
+
+    impl TestGpu {
+        fn new() -> Option<Self> {
+            let host = crate::host::host()?;
+            let device = host.device.clone();
+            let lib = KernelLibrary::new(&device).unwrap();
+            // SAFETY: standalone D3D12 test queue/list/fence.
+            unsafe {
+                let queue: ID3D12CommandQueue = device
+                    .CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+                        Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let alloc: ID3D12CommandAllocator =
+                    device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+                let list: ID3D12GraphicsCommandList =
+                    device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &alloc, None).unwrap();
+                list.Close().unwrap();
+                let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).unwrap();
+                let event = CreateEventW(None, false, false, None).unwrap();
+                Some(Self { device, queue, alloc, list, fence, event, fence_val: 0, lib })
+            }
+        }
+
+        fn run(&mut self, record: impl FnOnce(&ID3D12GraphicsCommandList, &KernelLibrary)) {
+            // SAFETY: allocator/list are idle between synchronous test submissions.
+            unsafe {
+                self.alloc.Reset().unwrap();
+                self.list.Reset(&self.alloc, None).unwrap();
+                record(&self.list, &self.lib);
+                self.list.Close().unwrap();
+                self.queue
+                    .ExecuteCommandLists(&[Some(self.list.cast::<ID3D12CommandList>().unwrap())]);
+                self.fence_val += 1;
+                self.queue.Signal(&self.fence, self.fence_val).unwrap();
+                self.fence.SetEventOnCompletion(self.fence_val, self.event).unwrap();
+                WaitForSingleObject(self.event, INFINITE);
+            }
+        }
+    }
+
+    impl Drop for TestGpu {
+        fn drop(&mut self) {
+            // SAFETY: owned Win32 event handle.
+            unsafe {
+                let _ = CloseHandle(self.event);
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_diff_reduce_any_and_sum_u32() {
+        let Some(mut gpu) = TestGpu::new() else { return };
+        let sizes = [0usize, 1, 255, 256, 257, 4096, 65_536, 262_144];
+        let mut rng = 0xCAFE_BABE_1234_5678u64;
+        let next = |s: &mut u64| -> u32 {
+            *s ^= *s << 13;
+            *s ^= *s >> 7;
+            *s ^= *s << 17;
+            *s as u32
+        };
+
+        for &n in &sizes {
+            let mut cases: Vec<Vec<u32>> = vec![vec![0u32; n]];
+            if n > 0 {
+                let mut last_only = vec![0u32; n];
+                last_only[n - 1] = 1;
+                cases.push(last_only);
+                cases.push((0..n).map(|_| next(&mut rng)).collect());
+            }
+            for input in cases {
+                let bytes = (n * 4).max(4) as u64;
+                let up_in = make_buffer(
+                    &gpu.device,
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    bytes,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                );
+                write_upload(&up_in, &input);
+                let up_zero = make_buffer(
+                    &gpu.device,
+                    D3D12_HEAP_TYPE_UPLOAD,
+                    256,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_GENERIC_READ,
+                );
+                write_upload(&up_zero, &[0u32; 4]);
+                let dev_out = make_buffer(
+                    &gpu.device,
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    256,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                );
+                let rb_out = make_buffer(
+                    &gpu.device,
+                    D3D12_HEAP_TYPE_READBACK,
+                    256,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                );
+
+                // 1) reduce_any_u32
+                let (groups, stride) = grid_stride_dispatch(n as u32);
+                gpu.run(|list, lib| unsafe {
+                    list.CopyBufferRegion(&dev_out, 0, &up_zero, 0, 4);
+                    let to_uav = D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                                pResource: std::mem::ManuallyDrop::new(Some(dev_out.clone())),
+                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                                StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            }),
+                        },
+                    };
+                    list.ResourceBarrier(&[to_uav]);
+                    list.SetComputeRootSignature(&lib.reduce_any_u32.root);
+                    list.SetPipelineState(&lib.reduce_any_u32.pso);
+                    list.SetComputeRoot32BitConstant(0, n as u32, 0);
+                    list.SetComputeRoot32BitConstant(0, stride, 1);
+                    list.SetComputeRootShaderResourceView(1, up_in.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(2, dev_out.GetGPUVirtualAddress());
+                    list.Dispatch(groups, 1, 1);
+                    let to_src = D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                                pResource: std::mem::ManuallyDrop::new(Some(dev_out.clone())),
+                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            }),
+                        },
+                    };
+                    list.ResourceBarrier(&[to_src]);
+                    list.CopyBufferRegion(&rb_out, 0, &dev_out, 0, 4);
+                });
+                let gpu_any = read_readback::<u32>(&rb_out, 1)[0];
+                let cpu_any = u32::from(input.iter().any(|&v| v != 0));
+                assert_eq!(gpu_any, cpu_any, "reduce_any_u32 mismatch for n={n}");
+
+                // 2) reduce_sum_u32
+                let dev_sum = make_buffer(
+                    &gpu.device,
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    256,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                );
+                gpu.run(|list, lib| unsafe {
+                    list.CopyBufferRegion(&dev_sum, 0, &up_zero, 0, 4);
+                    let to_uav = D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                                pResource: std::mem::ManuallyDrop::new(Some(dev_sum.clone())),
+                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                                StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            }),
+                        },
+                    };
+                    list.ResourceBarrier(&[to_uav]);
+                    list.SetComputeRootSignature(&lib.reduce_sum_u32.root);
+                    list.SetPipelineState(&lib.reduce_sum_u32.pso);
+                    list.SetComputeRoot32BitConstant(0, n as u32, 0);
+                    list.SetComputeRoot32BitConstant(0, stride, 1);
+                    list.SetComputeRootShaderResourceView(1, up_in.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(2, dev_sum.GetGPUVirtualAddress());
+                    list.Dispatch(groups, 1, 1);
+                    let to_src = D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                                pResource: std::mem::ManuallyDrop::new(Some(dev_sum.clone())),
+                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            }),
+                        },
+                    };
+                    list.ResourceBarrier(&[to_src]);
+                    list.CopyBufferRegion(&rb_out, 0, &dev_sum, 0, 4);
+                });
+                let gpu_sum = read_readback::<u32>(&rb_out, 1)[0];
+                let cpu_sum = input.iter().fold(0u32, |acc, &v| acc.wrapping_add(v));
+                assert_eq!(gpu_sum, cpu_sum, "reduce_sum_u32 mismatch for n={n}");
+            }
+        }
+    }
+
+    #[test]
+    fn gpu_diff_compact_visibility_preserves_order_and_untouched_tail() {
+        let Some(mut gpu) = TestGpu::new() else { return };
+        let sentinel = DrawIndexedArgs {
+            index_count: 0xDEAD_BEEF,
+            instance_count: 0xCAFE_BABE,
+            first_index: 0x1122_3344,
+            base_vertex: -777,
+            first_instance: 0x5566_7788,
+        };
+
+        for &n in &[0usize, 1, 255, 257, 4096, 16_384] {
+            for &pct in &[0u32, 1, 50, 100] {
+                let vis: Vec<u32> = (0..n)
+                    .map(|i| u32::from(((i as u32).wrapping_mul(37) % 100) < pct))
+                    .collect();
+                let objs: Vec<ObjectRecord> = (0..n)
+                    .map(|i| ObjectRecord {
+                        index_count: 36 + (i as u32 % 12),
+                        first_index: (i as u32) * 3,
+                        base_vertex: (i as i32) - 500, // negative signed base_vertex
+                        first_instance: 100 + (i as u32),
+                    })
+                    .collect();
+                let groups = (n as u32).div_ceil(GROUP_SIZE).max(1);
+                let mut block_offsets = vec![0u32; groups as usize];
+                let mut running = 0u32;
+                for g in 0..groups as usize {
+                    block_offsets[g] = running;
+                    let start = g * GROUP_SIZE as usize;
+                    let end = (start + GROUP_SIZE as usize).min(n);
+                    running += vis[start..end].iter().filter(|&&v| v != 0).count() as u32;
+                }
+
+                // CPU reference oracle
+                let mut cpu_cmds: Vec<DrawIndexedArgs> = Vec::new();
+                for i in 0..n {
+                    if vis[i] != 0 {
+                        cpu_cmds.push(DrawIndexedArgs {
+                            index_count: objs[i].index_count,
+                            instance_count: 1,
+                            first_index: objs[i].first_index,
+                            base_vertex: objs[i].base_vertex,
+                            first_instance: objs[i].first_instance,
+                        });
+                    }
+                }
+                let cap = n + 32; // extra sentinel tail
+                let sentinel_init = vec![sentinel; cap];
+
+                let up_vis = make_buffer(&gpu.device, D3D12_HEAP_TYPE_UPLOAD, (n * 4).max(4) as u64, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let up_obj = make_buffer(&gpu.device, D3D12_HEAP_TYPE_UPLOAD, (n * 16).max(16) as u64, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let up_off = make_buffer(&gpu.device, D3D12_HEAP_TYPE_UPLOAD, (groups as u64 * 4).max(4), D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+                let up_cmds = make_buffer(&gpu.device, D3D12_HEAP_TYPE_UPLOAD, (cap * 20) as u64, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+                write_upload(&up_vis, &vis);
+                write_upload(&up_obj, &objs);
+                write_upload(&up_off, &block_offsets);
+                write_upload(&up_cmds, &sentinel_init);
+
+                let dev_cmds = make_buffer(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, (cap * 20) as u64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+                let dev_cnt = make_buffer(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 256, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                let rb_cmds = make_buffer(&gpu.device, D3D12_HEAP_TYPE_READBACK, (cap * 20) as u64, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+                let rb_cnt = make_buffer(&gpu.device, D3D12_HEAP_TYPE_READBACK, 256, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+
+                gpu.run(|list, lib| unsafe {
+                    list.CopyBufferRegion(&dev_cmds, 0, &up_cmds, 0, (cap * 20) as u64);
+                    let to_uav = D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                                pResource: std::mem::ManuallyDrop::new(Some(dev_cmds.clone())),
+                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                                StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            }),
+                        },
+                    };
+                    list.ResourceBarrier(&[to_uav]);
+                    list.SetComputeRootSignature(&lib.compact_visibility.root);
+                    list.SetPipelineState(&lib.compact_visibility.pso);
+                    list.SetComputeRoot32BitConstant(0, n as u32, 0);
+                    list.SetComputeRoot32BitConstant(0, cap as u32, 1);
+                    list.SetComputeRootShaderResourceView(1, up_vis.GetGPUVirtualAddress());
+                    list.SetComputeRootShaderResourceView(2, up_obj.GetGPUVirtualAddress());
+                    list.SetComputeRootShaderResourceView(3, up_off.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(4, dev_cmds.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(5, dev_cnt.GetGPUVirtualAddress());
+                    list.Dispatch(groups, 1, 1);
+                    let barriers = [
+                        D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                                    pResource: std::mem::ManuallyDrop::new(Some(dev_cmds.clone())),
+                                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                    StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                    StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                }),
+                            },
+                        },
+                        D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                                    pResource: std::mem::ManuallyDrop::new(Some(dev_cnt.clone())),
+                                    Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                    StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                    StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                                }),
+                            },
+                        },
+                    ];
+                    list.ResourceBarrier(&barriers);
+                    list.CopyBufferRegion(&rb_cmds, 0, &dev_cmds, 0, (cap * 20) as u64);
+                    list.CopyBufferRegion(&rb_cnt, 0, &dev_cnt, 0, 4);
+                });
+
+                let gpu_cnt = read_readback::<u32>(&rb_cnt, 1)[0] as usize;
+                assert_eq!(gpu_cnt, cpu_cmds.len(), "count mismatch n={n} pct={pct}");
+                let gpu_cmds = read_readback::<DrawIndexedArgs>(&rb_cmds, cap);
+                assert_eq!(&gpu_cmds[..gpu_cnt], cpu_cmds.as_slice(), "order/payload mismatch n={n} pct={pct}");
+                // Untouched tail check (Phase 7f requirement): every sentinel past gpu_cnt must be intact!
+                assert!(
+                    gpu_cmds[gpu_cnt..].iter().all(|&c| c == sentinel),
+                    "untouched tail corrupted for n={n} pct={pct}"
+                );
+            }
+        }
+    }
+}

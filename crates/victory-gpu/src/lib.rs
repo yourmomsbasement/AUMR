@@ -53,6 +53,8 @@ mod indirect;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
+mod kernels;
+#[cfg(windows)]
 mod port;
 #[cfg(windows)]
 mod land;
