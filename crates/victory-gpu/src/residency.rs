@@ -295,6 +295,15 @@ fn update_memory_ledger() {
             );
         }
     }
+    if tick.is_multiple_of(10) && crate::shadow::lazy_readback_on() {
+        let ranges = crate::shadow::LAZY_READBACK_STATS[0].load(Ordering::Relaxed);
+        let bytes = crate::shadow::LAZY_READBACK_STATS[1].load(Ordering::Relaxed);
+        tracing::info!(
+            skipped_ranges = ranges,
+            skipped_mib = bytes >> 20,
+            "Phase 4 lazy readback telemetry"
+        );
+    }
     if tick.is_multiple_of(10) && reclaim_on() {
         let (zero_p, lz4_p, restored_p, saved_bytes) =
             victory_memory::global_restore_table().stats.snapshot();

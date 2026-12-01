@@ -2375,6 +2375,17 @@ fn coherent_host_max() -> u64 {
 /// `[3]` total small `GPU_COHERENT`/`GPU_NOCACHE` buffers kept in host shared memory.
 pub(crate) static XMEM_SKIPPED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Phase 4 on-demand readback switch (`VICTORY_LAZY_READBACK=1`; default off
+/// until proven). Keeps large (>= 2 MiB) non-coherent write-combined shader
+/// outputs `GpuAuthoritative` on the card instead of eagerly reading them back.
+pub(crate) fn lazy_readback_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_READBACK").is_some_and(|v| v == "1"))
+}
+
+/// Phase 4 telemetry: `[skipped_ranges, skipped_bytes]`.
+pub(crate) static LAZY_READBACK_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Whether what shaders write into copies in the card's memory of
 /// write-combined title memory stays on the card and is not compared,
 /// fetched and merged into title memory (`VICTORY_WC_NO_BACK=1`; off by
@@ -3579,8 +3590,18 @@ impl Shadow {
                 min_wc
             };
             let min_eff = xmem_wc_min.min(min_wc);
-            if self.card.is_some() && wc_no_back() && self.len >= min_eff || self.mapped && !self.window {
+            let lazy_wc = lazy_readback_on() && self.card.is_some() && self.len >= (2 << 20);
+            if lazy_wc || (self.card.is_some() && wc_no_back() && self.len >= min_eff) || (self.mapped && !self.window) {
                 self.written.store(true, Ordering::Relaxed);
+                let bytes = len.min(self.left(address));
+                if lazy_wc {
+                    LAZY_READBACK_STATS[0].fetch_add(1, Ordering::Relaxed);
+                    LAZY_READBACK_STATS[1].fetch_add(bytes, Ordering::Relaxed);
+                    if victory_memory::PageStateMode::from_env().is_enabled() {
+                        victory_memory::global_page_table().on_gpu_upload(address, bytes);
+                    }
+                    return;
+                }
                 if !self.wc_logged.swap(true, Ordering::Relaxed) {
                     tracing::info!(
                         start = format_args!("{:#x}", self.start),
@@ -3589,7 +3610,6 @@ impl Shadow {
                         "write-combined title memory: what shaders write in its copy is not copied back (VICTORY_WC_NO_BACK)"
                     );
                 }
-                let bytes = len.min(self.left(address));
                 if xmem_hints() && self.len < min_wc {
                     XMEM_SKIPPED[2].fetch_add(bytes, Ordering::Relaxed);
                 } else {
