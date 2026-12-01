@@ -48,9 +48,9 @@ fn sample_commit(now: u64) -> u64 {
         && NEXT_COMMIT_SAMPLE
             .compare_exchange(next, now.saturating_add(32), Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
-        && let Some(status) = memory_status()
+        && let Some((_, commit)) = victory_memory::os::effective_memory_headroom()
     {
-        AVAILABLE_COMMIT.store(status.ullAvailPageFile, Ordering::Relaxed);
+        AVAILABLE_COMMIT.store(commit, Ordering::Relaxed);
     }
     AVAILABLE_COMMIT.load(Ordering::Relaxed)
 }
@@ -92,7 +92,47 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
 
 pub(crate) fn limited_host_ram() -> bool {
     static LIMITED: OnceLock<bool> = OnceLock::new();
-    *LIMITED.get_or_init(|| memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB))
+    *LIMITED.get_or_init(|| {
+        let sys_limited = memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB);
+        let job_limited = victory_memory::os::query_job_commit_limit().is_some_and(|cap| cap <= 32 * GIB);
+        sys_limited || job_limited
+    })
+}
+
+/// Phase 5/6 policy (`VICTORY_MEM_POLICY`).
+pub(crate) fn policy() -> victory_memory::MemoryPolicy {
+    static POLICY: OnceLock<victory_memory::MemoryPolicy> = OnceLock::new();
+    *POLICY.get_or_init(victory_memory::MemoryPolicy::from_env)
+}
+
+/// Phase 5 Stage 1 reclamation switch (`VICTORY_RECLAIM=1`, default off until proven;
+/// forced off under `performance` / `compatibility` policies).
+pub(crate) fn reclaim_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let pol = policy();
+        if !pol.allows_reclamation() {
+            return false;
+        }
+        match std::env::var_os("VICTORY_RECLAIM") {
+            Some(v) => v != "0",
+            None => matches!(
+                pol,
+                victory_memory::MemoryPolicy::LowMemory | victory_memory::MemoryPolicy::ExtremeLowMemory
+            ),
+        }
+    })
+}
+
+static PRESSURE_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+pub(crate) fn pressure_level() -> victory_memory::PressureLevel {
+    match PRESSURE_LEVEL.load(Ordering::Relaxed) {
+        1 => victory_memory::PressureLevel::Elevated,
+        2 => victory_memory::PressureLevel::High,
+        3 => victory_memory::PressureLevel::Critical,
+        _ => victory_memory::PressureLevel::Normal,
+    }
 }
 
 fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
@@ -107,8 +147,27 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
 pub(crate) fn refresh() {
     #[cfg(feature = "diagnostics")]
     update_memory_ledger();
-    let Some(status) = memory_status() else { return };
-    let (physical, commit) = (status.ullAvailPhys, status.ullAvailPageFile);
+    let Some((physical, commit)) = victory_memory::os::effective_memory_headroom() else {
+        return;
+    };
+    let vram = crate::host::host()
+        .and_then(|h| h.video_memory())
+        .map(|[budget, used, ..]| (used, budget));
+    {
+        static TRACKER: OnceLock<std::sync::Mutex<victory_memory::PressureTracker>> = OnceLock::new();
+        let mut t = TRACKER
+            .get_or_init(|| std::sync::Mutex::new(victory_memory::PressureTracker::new(policy())))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let lvl = t.update(physical, commit, vram, std::time::Instant::now());
+        let code = match lvl {
+            victory_memory::PressureLevel::Normal => 0,
+            victory_memory::PressureLevel::Elevated => 1,
+            victory_memory::PressureLevel::High => 2,
+            victory_memory::PressureLevel::Critical => 3,
+        };
+        PRESSURE_LEVEL.store(code, Ordering::Relaxed);
+    }
     HEADROOM.store(physical.min(commit), Ordering::Relaxed);
     let was = pressured();
     let pressure = next_pressure(was, physical, commit);

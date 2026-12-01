@@ -3298,7 +3298,16 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        if crate::residency::reclaim_on() {
+            let cap_ms = match crate::residency::pressure_level() {
+                victory_memory::PressureLevel::Normal => 5_000,
+                victory_memory::PressureLevel::Elevated => 2_000,
+                victory_memory::PressureLevel::High => 1_000,
+                victory_memory::PressureLevel::Critical => 250,
+            };
+            idle_ms = idle_ms.min(cap_ms);
+        }
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {

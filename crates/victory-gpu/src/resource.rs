@@ -2276,7 +2276,17 @@ pub(crate) fn let_go_idle() {
             let used = used.saturating_sub(crate::pool::texture_room())
                 + crate::shadow::card_room_kept()
                 + targets_room_kept();
-            crate::host::vram_keep_below(budget, used, room_line(budget))
+            let line = if crate::residency::reclaim_on() {
+                match crate::residency::pressure_level() {
+                    victory_memory::PressureLevel::Critical => budget / 100 * 60,
+                    victory_memory::PressureLevel::High => budget / 100 * 70,
+                    victory_memory::PressureLevel::Elevated => budget / 100 * 80,
+                    victory_memory::PressureLevel::Normal => room_line(budget),
+                }
+            } else {
+                room_line(budget)
+            };
+            crate::host::vram_keep_below(budget, used, line)
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };

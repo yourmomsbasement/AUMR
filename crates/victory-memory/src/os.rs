@@ -3,6 +3,11 @@
 //! This is the only module in `victory-memory` that contains `unsafe` code.
 //! See `docs/memory-unsafe.md` for the invariants.
 
+use windows_sys::Win32::System::JobObjects::{
+    JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+    QueryInformationJobObject,
+};
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, K32QueryWorkingSetEx, PROCESS_MEMORY_COUNTERS_EX,
 };
@@ -61,6 +66,55 @@ pub fn query_system_memory() -> Option<SystemMemory> {
         total_commit: status.ullTotalPageFile,
         avail_commit: status.ullAvailPageFile,
     })
+}
+
+/// Query the active Windows Job Object commit limit for the current process, if any.
+/// Returns `Some(limit_bytes)` when `JOB_OBJECT_LIMIT_JOB_MEMORY` or
+/// `JOB_OBJECT_LIMIT_PROCESS_MEMORY` is enforced on the process's job.
+pub fn query_job_commit_limit() -> Option<u64> {
+    // SAFETY: `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` is a plain Win32 POD struct.
+    let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: passing `null_mut()` as `hJob` queries the job associated with the
+    // current process (if any); `info` is valid for `size_of_val(&info)` bytes.
+    let ok = unsafe {
+        QueryInformationJobObject(
+            std::ptr::null_mut(),
+            JobObjectExtendedLimitInformation,
+            (&raw mut info).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    let flags = info.BasicLimitInformation.LimitFlags;
+    let mut cap: Option<u64> = None;
+    if flags & JOB_OBJECT_LIMIT_JOB_MEMORY != 0 && info.JobMemoryLimit > 0 {
+        cap = Some(info.JobMemoryLimit as u64);
+    }
+    if flags & JOB_OBJECT_LIMIT_PROCESS_MEMORY != 0 && info.ProcessMemoryLimit > 0 {
+        let p = info.ProcessMemoryLimit as u64;
+        cap = Some(cap.map_or(p, |c| c.min(p)));
+    }
+    cap
+}
+
+/// Effective `(avail_phys, avail_commit)` bytes for this process, clamped by any
+/// active Windows Job Object commit limit so pressure policies trigger BEFORE
+/// hitting `ERROR_COMMITMENT_LIMIT` / `E_OUTOFMEMORY`.
+pub fn effective_memory_headroom() -> Option<(u64, u64)> {
+    let sys = query_system_memory()?;
+    let mut avail_commit = sys.avail_commit;
+    let mut avail_phys = sys.avail_phys;
+    if let Some(job_cap) = query_job_commit_limit()
+        && let Some(pm) = query_process_memory()
+    {
+        let job_rem = job_cap.saturating_sub(pm.private_bytes);
+        avail_commit = avail_commit.min(job_rem);
+        avail_phys = avail_phys.min(job_rem);
+    }
+    Some((avail_phys, avail_commit))
 }
 
 /// Estimate resident bytes in `[base, base + size)` by probing one 4 KiB page
