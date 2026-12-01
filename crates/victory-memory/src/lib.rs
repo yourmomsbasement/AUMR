@@ -3,10 +3,12 @@
 //!
 //! All `unsafe` code is isolated to [`os`] under `#[cfg(windows)]`.
 
+pub mod compress;
 pub mod ledger;
 #[cfg(windows)]
 pub mod os;
 pub mod policy;
+pub mod restore;
 pub mod state;
 
 pub use ledger::{
@@ -14,6 +16,7 @@ pub use ledger::{
     global as ledger,
 };
 pub use policy::{MemoryPolicy, PressureLevel, PressureTracker};
+pub use restore::{RestoreStats, RestoreTable, global_restore_table};
 pub use state::{
     PageEntry, PageState, PageStateMode, PageStateStats, PageTable, ReclaimRejection,
     ShardedPageTable, global_page_table,

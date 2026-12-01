@@ -303,6 +303,18 @@ impl Ledger {
             .collect()
     }
 
+    /// Return live private `TitleVirtualAlloc` `(base, reserved)` ranges eligible for
+    /// Phase 5 cold-page zero reclamation (excludes section views and heaps).
+    pub fn private_valloc_ranges(&self) -> Vec<(u64, u64)> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .live
+            .values()
+            .filter(|r| r.category == Category::TitleVirtualAlloc && r.committed > 0)
+            .map(|r| (r.base, r.reserved.max(r.committed)))
+            .collect()
+    }
+
     /// Capture a snapshot combining live allocations, layer gauges, and OS process counters.
     pub fn snapshot(
         &self,

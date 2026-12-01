@@ -295,6 +295,43 @@ fn update_memory_ledger() {
             );
         }
     }
+    if tick.is_multiple_of(10) && reclaim_on() {
+        let (zero_p, lz4_p, restored_p, saved_bytes) =
+            victory_memory::global_restore_table().stats.snapshot();
+        if zero_p > 0 || lz4_p > 0 || restored_p > 0 {
+            tracing::info!(
+                reclaimed_zero_pages = zero_p,
+                reclaimed_lz4_pages = lz4_p,
+                restored_pages = restored_p,
+                saved_mib = saved_bytes >> 20,
+                pressure = pressure_level().as_str(),
+                "Phase 5 page reclamation telemetry"
+            );
+        }
+    }
+    if reclaim_on() && pressure_level() >= victory_memory::PressureLevel::Elevated {
+        let budget = match pressure_level() {
+            victory_memory::PressureLevel::Critical => 4096, // up to 256 MiB / tick
+            victory_memory::PressureLevel::High => 2048,     // up to 128 MiB / tick
+            _ => 1024,                                       // up to 64 MiB / tick
+        };
+        let mut remaining = budget;
+        for (base, size) in victory_memory::ledger().private_valloc_ranges() {
+            if remaining == 0 {
+                break;
+            }
+            // SAFETY: `private_valloc_ranges` returns only `TitleVirtualAlloc` reservations,
+            // and `reclaim_cold_zero_pages_in_range` verifies `MEM_PRIVATE | MEM_COMMIT | PAGE_READWRITE`.
+            let done = unsafe {
+                victory_memory::os::reclaim_cold_zero_pages_in_range(
+                    base as usize,
+                    size as usize,
+                    remaining,
+                )
+            };
+            remaining = remaining.saturating_sub(done);
+        }
+    }
     if tick.is_multiple_of(10)
         && let Some(path) = TRACE_PATH
             .get_or_init(|| std::env::var_os("VICTORY_MEMORY_TRACE").map(std::path::PathBuf::from))

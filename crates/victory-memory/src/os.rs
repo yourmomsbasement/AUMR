@@ -3,10 +3,23 @@
 //! This is the only module in `victory-memory` that contains `unsafe` code.
 //! See `docs/memory-unsafe.md` for the invariants.
 
+use std::cell::Cell;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use windows_sys::Win32::Foundation::EXCEPTION_ACCESS_VIOLATION;
+use windows_sys::Win32::System::Diagnostics::Debug::{
+    AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH,
+    EXCEPTION_POINTERS,
+};
 use windows_sys::Win32::System::JobObjects::{
     JOB_OBJECT_LIMIT_JOB_MEMORY, JOB_OBJECT_LIMIT_PROCESS_MEMORY,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     QueryInformationJobObject,
+};
+use windows_sys::Win32::System::Memory::{
+    MEM_COMMIT, MEM_DECOMMIT, PAGE_READONLY, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    VirtualProtect,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetProcessMemoryInfo, K32QueryWorkingSetEx, PROCESS_MEMORY_COUNTERS_EX,
@@ -170,6 +183,229 @@ pub fn sample_residency_bytes(base: usize, size: usize, stride: usize) -> u64 {
     resident
 }
 
+thread_local! {
+    /// Per-thread recursion guard inside the Phase 5 VEH restore handler.
+    /// A second fault while restoring aborts immediately with a diagnostic (never loops).
+    static IN_RESTORE: Cell<bool> = const { Cell::new(false) };
+}
+
+static VEH_INSTALLED: AtomicBool = AtomicBool::new(false);
+
+/// Install the Phase 5 lock-free VEH restore handler (idempotent).
+pub fn install_restore_veh() {
+    static INIT: OnceLock<()> = OnceLock::new();
+    INIT.get_or_init(|| {
+        // Ensure the global restore table + slab are pre-allocated BEFORE the
+        // VEH handler can ever fire (no heap allocation in the handler!).
+        let _ = crate::restore::global_restore_table();
+        // SAFETY: `restore_veh_handler` has the exact Win32 `PVECTORED_EXCEPTION_HANDLER`
+        // signature, uses zero heap allocation, zero mutexes, and aborts on re-entry.
+        unsafe {
+            AddVectoredExceptionHandler(1, Some(restore_veh_handler));
+        }
+        VEH_INSTALLED.store(true, Ordering::Release);
+    });
+}
+
+unsafe extern "system" fn restore_veh_handler(info: *mut EXCEPTION_POINTERS) -> i32 {
+    if info.is_null() {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    // SAFETY: Win32 guarantees `info` and `ExceptionRecord` are valid for the handler's duration.
+    let record = unsafe { &*(*info).ExceptionRecord };
+    if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.NumberParameters < 2 {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    let fault_addr = record.ExceptionInformation[1] as u64;
+    let page_addr = fault_addr & !(crate::state::PAGE_SIZE - 1);
+
+    let table = crate::restore::global_restore_table();
+    let mut scratch = [0u8; crate::restore::MAX_COMPRESSED_LEN];
+    match table.try_begin_restore(page_addr, &mut scratch) {
+        crate::restore::BeginRestore::NotFound => EXCEPTION_CONTINUE_SEARCH,
+        crate::restore::BeginRestore::AlreadyRestored => {
+            use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+            // SAFETY: verify the page is genuinely committed before retrying execution
+            // so a real invalid-memory fault on a freed address never loops.
+            let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let ok = unsafe { VirtualQuery(page_addr as *const _, &mut mbi, size_of_val(&mbi)) };
+            if ok != 0 && mbi.State == MEM_COMMIT {
+                EXCEPTION_CONTINUE_EXECUTION
+            } else {
+                EXCEPTION_CONTINUE_SEARCH
+            }
+        }
+        crate::restore::BeginRestore::WaitOtherThread => {
+            while table.is_restoring(page_addr) {
+                std::hint::spin_loop();
+            }
+            EXCEPTION_CONTINUE_EXECUTION
+        }
+        crate::restore::BeginRestore::Acquired(claim) => {
+            let reentered = IN_RESTORE.with(|f| f.replace(true));
+            if reentered {
+                // Forbidden recursion inside restore handler: abort immediately.
+                std::process::abort();
+            }
+            // SAFETY: `page_addr` is a 64 KiB-aligned private virtual page previously
+            // decommitted by `reclaim_private_page`; committing it back with `MEM_COMMIT`
+            // restores zero-filled backing at the exact virtual address.
+            let committed = unsafe {
+                VirtualAlloc(
+                    page_addr as *mut _,
+                    crate::state::PAGE_SIZE as usize,
+                    MEM_COMMIT,
+                    PAGE_READWRITE,
+                )
+            };
+            if committed.is_null() {
+                std::process::abort();
+            }
+            if claim.kind == crate::restore::KIND_LZ4 {
+                // SAFETY: `committed` is a freshly committed, writable 64 KiB page.
+                let dst = unsafe {
+                    std::slice::from_raw_parts_mut(
+                        page_addr as *mut u8,
+                        crate::state::PAGE_SIZE as usize,
+                    )
+                };
+                if crate::compress::decompress_into(claim.compressed, dst).is_err() {
+                    std::process::abort();
+                }
+            }
+            if claim.orig_protect != 0 && claim.orig_protect != PAGE_READWRITE {
+                let mut old = 0u32;
+                // SAFETY: restoring the page's original Win32 protection.
+                unsafe {
+                    VirtualProtect(
+                        page_addr as *mut _,
+                        crate::state::PAGE_SIZE as usize,
+                        claim.orig_protect,
+                        &mut old,
+                    );
+                }
+            }
+            claim.finish();
+            IN_RESTORE.with(|f| f.set(false));
+            EXCEPTION_CONTINUE_EXECUTION
+        }
+    }
+}
+
+/// Controls which cold private pages [`reclaim_private_page`] may decommit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReclaimMode {
+    /// Only decommit all-zero 64 KiB pages. `VirtualAlloc(MEM_COMMIT)` restores
+    /// zero-filled PTEs atomically in the kernel, so this mode is 100% race-free
+    /// even when multiple title threads concurrently touch the same page.
+    ZeroOnly,
+    /// Decommit both all-zero and LZ4-compressible 64 KiB pages. Only safe when
+    /// no other thread can concurrently read the page while VEH decompresses it
+    /// (e.g. single-threaded or quiesced regions).
+    ZeroAndLz4,
+}
+
+/// Safely compress (or detect all-zero) and decommit a single private 64 KiB page
+/// at `page_addr` (`VirtualFree(MEM_DECOMMIT)`), registering it in the lock-free
+/// VEH restore table so any subsequent CPU access restores it byte-for-byte.
+///
+/// Caller MUST ensure `page_addr` is a 64 KiB-aligned **private** (non-section)
+/// committed virtual page that is not leased, not pending GPU work, and not written
+/// within the cooldown window.
+///
+/// # Safety
+/// `page_addr` must point to a valid, committed 64 KiB private virtual memory page
+/// belonging to this process.
+pub unsafe fn reclaim_private_page(page_addr: usize, orig_protect: u32, mode: ReclaimMode) -> bool {
+    if !VEH_INSTALLED.load(Ordering::Acquire) {
+        install_restore_veh();
+    }
+    let page_size = crate::state::PAGE_SIZE as usize;
+    if page_addr == 0 || (page_addr & (page_size - 1)) != 0 {
+        return false;
+    }
+    let mut old = 0u32;
+    // SAFETY: mark read-only while snapshotting so concurrent writes cannot tear.
+    if unsafe { VirtualProtect(page_addr as *mut _, page_size, PAGE_READONLY, &mut old) } == 0 {
+        return false;
+    }
+    // SAFETY: caller guarantees `[page_addr, page_addr + 64 KiB)` is committed & readable.
+    let slice = unsafe { std::slice::from_raw_parts(page_addr as *const u8, page_size) };
+    if mode == ReclaimMode::ZeroOnly && !crate::compress::is_all_zero(slice) {
+        // SAFETY: restoring `old` protection on the same page.
+        unsafe { VirtualProtect(page_addr as *mut _, page_size, old, &mut old) };
+        return false;
+    }
+    let stored = crate::restore::global_restore_table()
+        .store_page(page_addr as u64, slice, orig_protect)
+        .unwrap_or(false);
+    if !stored {
+        // Restore original protection when incompressible or table/slab full.
+        // SAFETY: restoring `old` protection on the same page.
+        unsafe { VirtualProtect(page_addr as *mut _, page_size, old, &mut old) };
+        return false;
+    }
+    // SAFETY: page is safely stored in the lock-free restore table; decommitting
+    // releases its commit charge immediately and faults into `restore_veh_handler`.
+    let freed = unsafe { VirtualFree(page_addr as *mut _, page_size, MEM_DECOMMIT) };
+    freed != 0
+}
+
+/// Scan `[base, base + size)` for committed, private `PAGE_READWRITE` 64 KiB pages
+/// that are currently non-resident (cold) and all-zero, and decommit up to `budget_pages`
+/// of them using [`ReclaimMode::ZeroOnly`].
+///
+/// Returns the number of 64 KiB pages reclaimed in this pass.
+///
+/// # Safety
+/// `[base, base + size)` must be a title private `VirtualAlloc` reservation tracked
+/// by `xmem`. `VirtualQuery` validates `MEM_PRIVATE | MEM_COMMIT | PAGE_READWRITE`
+/// on every sub-region before touching any page.
+pub unsafe fn reclaim_cold_zero_pages_in_range(
+    base: usize,
+    size: usize,
+    budget_pages: usize,
+) -> usize {
+    use windows_sys::Win32::System::Memory::{MEM_PRIVATE, MEMORY_BASIC_INFORMATION, VirtualQuery};
+    if base == 0 || size == 0 || budget_pages == 0 {
+        return 0;
+    }
+    let ps = crate::state::PAGE_SIZE as usize;
+    let end = base.saturating_add(size);
+    let mut at = (base + ps - 1) & !(ps - 1);
+    let mut reclaimed = 0usize;
+
+    while at + ps <= end && reclaimed < budget_pages {
+        // SAFETY: plain VirtualQuery on this process's virtual address space.
+        let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { VirtualQuery(at as *const _, &mut mbi, size_of_val(&mbi)) } == 0 {
+            break;
+        }
+        let region_end = (mbi.BaseAddress as usize).saturating_add(mbi.RegionSize).min(end);
+        if mbi.State == MEM_COMMIT && mbi.Type == MEM_PRIVATE && mbi.Protect == PAGE_READWRITE {
+            let mut p = at;
+            while p + ps <= region_end && reclaimed < budget_pages {
+                // Only inspect pages that are not currently resident in working set
+                // (probing 1 page via K32QueryWorkingSetEx avoids faulting cold pages in
+                // unless we actually intend to check/reclaim them).
+                if sample_residency_bytes(p, ps, ps) == 0 {
+                    // SAFETY: verified `MEM_PRIVATE | MEM_COMMIT | PAGE_READWRITE` above.
+                    if unsafe { reclaim_private_page(p, PAGE_READWRITE, ReclaimMode::ZeroOnly) } {
+                        reclaimed += 1;
+                    }
+                }
+                p += ps;
+            }
+        }
+        let next = (region_end + ps - 1) & !(ps - 1);
+        if next <= at {
+            break;
+        }
+        at = next;
+    }
+    reclaimed
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -187,5 +423,89 @@ mod tests {
         let buf = vec![0xA5u8; 256 * 1024];
         let res = sample_residency_bytes(buf.as_ptr() as usize, buf.len(), 65536);
         assert!(res >= 65536, "expected touched buffer to be resident, got {res}");
+    }
+
+    #[test]
+    fn veh_decommit_and_restore_roundtrip_byte_exact() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE};
+        let ps = crate::state::PAGE_SIZE as usize;
+        let total = ps * 4;
+        // SAFETY: reserving and committing 4 private 64 KiB pages for this test.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), total, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!base.is_null());
+        let ptr = base as *mut u8;
+
+        // Page 0: all zeros; Pages 1..3: distinct compressible patterns.
+        let mut expected = vec![0u8; total];
+        for p in 1..4 {
+            for i in 0..ps {
+                let v = ((i / 16).wrapping_add(p * 37) ^ (i & 7)) as u8;
+                expected[p * ps + i] = v;
+                // SAFETY: within committed test allocation.
+                unsafe { *ptr.add(p * ps + i) = v };
+            }
+        }
+
+        for p in 0..4 {
+            // SAFETY: valid private 64 KiB page.
+            assert!(unsafe {
+                reclaim_private_page(ptr as usize + p * ps, PAGE_READWRITE, ReclaimMode::ZeroAndLz4)
+            });
+        }
+
+        // Read all 4 pages directly -> triggers real Win32 VEH restore!
+        // SAFETY: VEH restores each page on fault before returning execution.
+        let actual = unsafe { std::slice::from_raw_parts(ptr, total) };
+        assert_eq!(actual, expected.as_slice());
+
+        // Verify pages are writable again after restore.
+        // SAFETY: restored with PAGE_READWRITE.
+        unsafe {
+            *ptr.add(ps) = 0xFE;
+            assert_eq!(*ptr.add(ps), 0xFE);
+            VirtualFree(base, 0, MEM_RELEASE);
+        }
+    }
+
+    #[test]
+    fn veh_concurrent_8_threads_faulting_same_reclaimed_zero_pages() {
+        use windows_sys::Win32::System::Memory::{MEM_RELEASE, MEM_RESERVE};
+        let ps = crate::state::PAGE_SIZE as usize;
+        let pages = 64usize;
+        let total = ps * pages;
+        // SAFETY: reserving and committing 64 private 64 KiB pages for this test.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), total, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!base.is_null());
+        let base_addr = base as usize;
+
+        for p in 0..pages {
+            // SAFETY: valid private 64 KiB zero page.
+            assert!(unsafe {
+                reclaim_private_page(base_addr + p * ps, PAGE_READWRITE, ReclaimMode::ZeroOnly)
+            });
+        }
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let b = barrier.clone();
+                std::thread::spawn(move || {
+                    b.wait();
+                    for p in 0..pages {
+                        for i in (0..ps).step_by(257) {
+                            // SAFETY: VEH commits zero-filled PTE atomically across threads.
+                            let got = unsafe { *((base_addr + p * ps + i) as *const u8) };
+                            assert_eq!(got, 0, "mismatch at page {p} offset {i}");
+                        }
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        // SAFETY: freeing test allocation after all threads joined.
+        unsafe { VirtualFree(base, 0, MEM_RELEASE) };
     }
 }
