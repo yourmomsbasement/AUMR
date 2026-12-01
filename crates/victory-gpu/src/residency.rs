@@ -220,6 +220,22 @@ fn update_memory_ledger() {
     static TRACE_PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
     static TICKS: AtomicU64 = AtomicU64::new(0);
     let tick = TICKS.fetch_add(1, Ordering::Relaxed);
+    if tick.is_multiple_of(10) {
+        let mode = victory_memory::PageStateMode::from_env();
+        if mode.is_enabled() {
+            let (events, checks, matches, mismatches, fast_skips) =
+                victory_memory::global_page_table().stats.snapshot();
+            tracing::info!(
+                ?mode,
+                events,
+                checks,
+                matches,
+                mismatches,
+                fast_skips,
+                "page-state model telemetry"
+            );
+        }
+    }
     if tick.is_multiple_of(10)
         && let Some(path) = TRACE_PATH
             .get_or_init(|| std::env::var_os("VICTORY_MEMORY_TRACE").map(std::path::PathBuf::from))

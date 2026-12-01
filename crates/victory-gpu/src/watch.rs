@@ -111,6 +111,13 @@ impl Journal {
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         PAGE_MAX_WRITE[page & PAGE_MAX_MASK].fetch_max(now, std::sync::atomic::Ordering::Release);
+        if victory_memory::PageStateMode::from_env().is_enabled() {
+            victory_memory::global_page_table().on_cpu_write_page(
+                page as u64,
+                now,
+                crate::frame::current(),
+            );
+        }
         let before = self.written.insert(page, now).unwrap_or(0);
         if parts == WHOLE || !parts_on() {
             self.parts.remove(&page);
@@ -754,7 +761,28 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
         materialize(start, end.saturating_sub(start));
     }
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-    let of = |j: &Journal| -> Vec<(usize, u64)> { j.written.range(first..last).map(|(&p, &w)| (p, w)).collect() };
+    let of = |j: &Journal| -> Vec<(usize, u64)> {
+        let mode = victory_memory::PageStateMode::from_env();
+        if mode == victory_memory::PageStateMode::Active
+            && !victory_memory::global_page_table().any_written_since(first as u64, last as u64, 0)
+        {
+            victory_memory::global_page_table()
+                .stats
+                .fast_skips
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            return Vec::new();
+        }
+        let out: Vec<(usize, u64)> = j.written.range(first..last).map(|(&p, &w)| (p, w)).collect();
+        if mode == victory_memory::PageStateMode::Shadow {
+            victory_memory::global_page_table().shadow_check(
+                first as u64,
+                last as u64,
+                0,
+                !out.is_empty(),
+            );
+        }
+        out
+    };
     // Asked ahead with the submission's other ranges: the journal has it.
     let ahead = |j: &Journal| ahead_contains(&j.ahead, first, last).then(|| (j.ahead_asked, of(j)));
     if let Some(known) = ahead(&journal()) {
@@ -1491,6 +1519,9 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
+    if len != 0 && victory_memory::PageStateMode::from_env().is_enabled() {
+        victory_memory::global_page_table().register_range(at as u64, len as u64, false);
+    }
     if len == 0 || !known_holes() {
         return;
     }

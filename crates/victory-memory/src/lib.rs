@@ -14,4 +14,7 @@ pub use ledger::{
     global as ledger,
 };
 pub use policy::{MemoryPolicy, PressureLevel, PressureTracker};
-pub use state::{PageEntry, PageState, PageTable, ReclaimRejection};
+pub use state::{
+    PageEntry, PageState, PageStateMode, PageStateStats, PageTable, ReclaimRejection,
+    ShardedPageTable, global_page_table,
+};
