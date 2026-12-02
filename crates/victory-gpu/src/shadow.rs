@@ -1396,15 +1396,22 @@ fn snapshots_kept() -> usize {
 /// Returns a snapshot buffer to the pool: at most [`snapshots_kept`] kept,
 /// the largest, and of those the largest one and the next ones up to `KEPT`
 /// bytes in all.
+/// Phase 3 DMC off-switch (`VICTORY_SHADOW_ELIM=1`, default off): bounds the spare
+/// shadow-snapshot pool to 32 MiB (down from 512 MiB) and disables snapshot hoarding.
+pub(crate) fn shadow_elim_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADOW_ELIM").is_some_and(|v| v == "1"))
+}
+
 fn give_back(v: Vec<u8>) {
-    const KEPT: usize = 512 << 20;
+    let cap_limit: usize = if shadow_elim_on() { 32 << 20 } else { 512 << 20 };
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
     let (mut kept, mut total) = (0, 0usize);
     for v in pool.iter().take(snapshots_kept()) {
         total = total.saturating_add(v.capacity());
-        if kept > 0 && total > KEPT {
+        if kept > 0 && total > cap_limit {
             break;
         }
         kept += 1;
@@ -2306,6 +2313,11 @@ fn memory_props_of(start: u64, len: u64) -> u8 {
 /// Whether all of `[start, start + len)` lies in write-combined title memory
 /// that is NOT coherent or GPU-uncached (`PAGE_GRAPHICS_COHERENT` /
 /// `PAGE_GRAPHICS_NOCACHE`).
+#[cfg(feature = "diagnostics")]
+pub(crate) fn is_write_combined_range(start: u64, len: u64) -> bool {
+    is_write_combined(start, len)
+}
+
 fn is_write_combined(start: u64, len: u64) -> bool {
     let p = memory_props_of(start, len);
     (p & memory_props::WRITE_COMBINED) != 0
@@ -2993,6 +3005,9 @@ impl Drop for Shadow {
 /// write of a later submission and put back then, over whatever the title
 /// wrote there since.
 fn keeps() -> bool {
+    if shadow_elim_on() {
+        return false;
+    }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_SNAPSHOTS").is_some_and(|v| v == "1"))
 }
@@ -3867,6 +3882,8 @@ impl Shadow {
     /// never see each other half done. `now` and `title` are scratch
     /// memory. Returns the bytes written to title memory.
     pub(crate) fn relay_merge(&self, at: usize, n: usize, now: &mut Vec<u8>, title: &mut Vec<u8>) -> usize {
+        #[cfg(feature = "diagnostics")]
+        let started = std::time::Instant::now();
         let start = self.start as usize;
         if self.card.is_some() || n == 0 || at + n > self.len as usize {
             return 0;
@@ -3890,6 +3907,16 @@ impl Shadow {
         // without the lock held here.
         let held = unsafe { std::slice::from_raw_parts_mut(before.as_mut_ptr().add(at), n) };
         let Some(first) = first_difference(now, held) else {
+            #[cfg(feature = "diagnostics")]
+            victory_memory::dmc::global_relay_audit().record(
+                victory_memory::dmc::TransferReason::HostShadowComparison,
+                n as u64,
+                started.elapsed().as_nanos() as u64,
+                0,
+                0,
+                is_write_combined((start + at) as u64, n as u64),
+                None,
+            );
             return 0;
         };
         let last = last_difference(now, held).unwrap_or(first);
@@ -3906,7 +3933,24 @@ impl Shadow {
         if !merge_piece(now, held, title) {
             return 0;
         }
-        put_changed(start + at, &was, title)
+        let put = put_changed(start + at, &was, title);
+        #[cfg(feature = "diagnostics")]
+        {
+            let backing = match crate::inplace::cover(start + at, 4) {
+                crate::inplace::Cover::Run(sec, off) => victory_memory::dmc::BackingKey { backing_id: sec as u64, offset: off as u64 },
+                _ => victory_memory::dmc::BackingKey { backing_id: 0, offset: ((start + at) & !0xFFFF) as u64 },
+            };
+            victory_memory::dmc::global_relay_audit().record(
+                victory_memory::dmc::TransferReason::HostMerge,
+                put as u64,
+                started.elapsed().as_nanos() as u64,
+                0,
+                0,
+                is_write_combined((start + at) as u64, n as u64),
+                Some(backing),
+            );
+        }
+        put
     }
 
     /// The 64 KiB pieces (cut at multiples of 64 KiB of title memory) of

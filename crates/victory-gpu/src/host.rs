@@ -5866,6 +5866,40 @@ impl Host {
             }
         }
         land::spent(land::stat::CARD, merging);
+        #[cfg(feature = "diagnostics")]
+        {
+            use victory_memory::dmc::{BackingKey, TransferReason, global_relay_audit};
+            let first_backing = pieces.first().map(|(shadow, lo, _, _)| {
+                let addr = shadow.span().0 as usize + *lo;
+                match crate::inplace::cover(addr, 4) {
+                    crate::inplace::Cover::Run(sec, off) => BackingKey { backing_id: sec as u64, offset: off as u64 },
+                    _ => BackingKey { backing_id: 0, offset: (addr & !0xFFFF) as u64 },
+                }
+            });
+            let wc_any = pieces
+                .first()
+                .is_some_and(|(shadow, lo, hi, _)| crate::shadow::is_write_combined_range(shadow.span().0 + *lo as u64, (*hi - *lo) as u64));
+            let merge_ns = merging.elapsed().as_nanos() as u64;
+            let total_ns = gathering.elapsed().as_nanos() as u64;
+            global_relay_audit().record(
+                TransferReason::HostRelayCopy,
+                total,
+                total_ns.saturating_sub(merge_ns),
+                pieces.len() as u64,
+                0,
+                wc_any,
+                first_backing,
+            );
+            global_relay_audit().record(
+                TransferReason::HostMerge,
+                written,
+                merge_ns,
+                0,
+                0,
+                wc_any,
+                first_backing,
+            );
+        }
         COPY_BACK[1].fetch_add(written, Ordering::Relaxed);
         if let Some(f) = fetch.as_mut() {
             if let Some(check) = &check {

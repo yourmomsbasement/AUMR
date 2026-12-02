@@ -247,6 +247,21 @@ pub fn run(
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
         unsafe { victory_loader::write_sites::apply_asked(&image_name, image.base(), size) };
+        // Phase 7.0 (P1): guarded CLFLUSHOPT range-publish hook (`VICTORY_HOOK_CLFLUSH=1`, default off).
+        #[cfg(windows)]
+        unsafe {
+            victory_loader::mem_hooks::try_install_clflush_hook(image.base(), size, |_addr, len| {
+                victory_memory::dmc::global_relay_audit().record(
+                    victory_memory::dmc::TransferReason::ExplicitGuestSynchronization,
+                    len as u64,
+                    0,
+                    0,
+                    0,
+                    false,
+                    None,
+                );
+            });
+        }
     }
     // The frame rate (VICTORY_FRAME_INTERVAL_MS, off without it): our frame
     // clock ticks at that interval (victory-gpu), and the title is given

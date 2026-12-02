@@ -338,6 +338,34 @@ fn update_memory_ledger() {
             "Phase 4 lazy readback telemetry"
         );
     }
+    if tick.is_multiple_of(10) {
+        let rows = victory_memory::dmc::global_relay_audit().snapshot_ranked();
+        if !rows.is_empty() {
+            for r in rows.iter().take(4) {
+                tracing::info!(
+                    reason = r.reason.as_str(),
+                    calls = r.calls,
+                    mib = format_args!("{:.1}", r.bytes as f64 / (1024.0 * 1024.0)),
+                    cpu_ms = format_args!("{:.1}", r.cpu_ns as f64 / 1_000_000.0),
+                    d3d12_copies = r.d3d12_copies,
+                    wc_reads = r.wc_reads,
+                    wc_mib = format_args!("{:.1}", r.wc_read_bytes as f64 / (1024.0 * 1024.0)),
+                    "Phase 1B host relay attribution"
+                );
+            }
+            for (k, a) in victory_memory::dmc::global_relay_audit().top_backings(3) {
+                tracing::info!(
+                    backing_id = k.backing_id,
+                    offset = format_args!("{:#x}", k.offset),
+                    calls = a.calls,
+                    mib = format_args!("{:.1}", a.bytes as f64 / (1024.0 * 1024.0)),
+                    cpu_ms = format_args!("{:.1}", a.cpu_ns as f64 / 1_000_000.0),
+                    wc_tagged = a.wc_tagged,
+                    "Phase 1B top relay backing"
+                );
+            }
+        }
+    }
     if tick.is_multiple_of(10) && reclaim_on() {
         let (zero_p, lz4_p, restored_p, saved_bytes) =
             victory_memory::global_restore_table().stats.snapshot();

@@ -7,6 +7,8 @@ pub(crate) const REDUCE_ANY_U32_DXIL: &[u8] = include_bytes!("../kernels/reduce_
 pub(crate) const REDUCE_SUM_U32_DXIL: &[u8] = include_bytes!("../kernels/reduce_sum_u32.dxil");
 pub(crate) const COMPACT_VISIBILITY_DXIL: &[u8] =
     include_bytes!("../kernels/compact_visibility.dxil");
+pub(crate) const APPLY_PATCHES_DXIL: &[u8] =
+    include_bytes!("../kernels/apply_patches.dxil");
 
 /// Maximum workgroups per dimension allowed by D3D12 (prevents dispatch truncation).
 pub(crate) const MAX_GROUPS_X: u32 = 65_535;
@@ -45,6 +47,7 @@ pub(crate) struct KernelLibrary {
     pub(crate) reduce_any_u32: CompiledKernel,
     pub(crate) reduce_sum_u32: CompiledKernel,
     pub(crate) compact_visibility: CompiledKernel,
+    pub(crate) apply_patches: CompiledKernel,
 }
 
 impl KernelLibrary {
@@ -54,6 +57,7 @@ impl KernelLibrary {
             reduce_any_u32: CompiledKernel::new(device, REDUCE_ANY_U32_DXIL)?,
             reduce_sum_u32: CompiledKernel::new(device, REDUCE_SUM_U32_DXIL)?,
             compact_visibility: CompiledKernel::new(device, COMPACT_VISIBILITY_DXIL)?,
+            apply_patches: CompiledKernel::new(device, APPLY_PATCHES_DXIL)?,
         })
     }
 }
@@ -782,5 +786,113 @@ mod tests {
             assert_eq!(late_cmds, cpu_cmds);
         }
         assert!(any_gpu_faster, "expected GPU island to beat CPU round-trip on at least one workload size");
+    }
+
+    /// Phase 4 DMC live GPU differential test for `apply_patches.hlsl`:
+    /// verifies aligned, unaligned, sub-dword (1-3 byte), and generation-ordered
+    /// overlapping CPU partial-write patches applied directly onto a GPU buffer.
+    #[test]
+    fn gpu_diff_apply_patches_aligned_unaligned_and_overlapping() {
+        let Some(mut gpu) = TestGpu::new() else {
+            eprintln!("skipping GPU apply_patches test: no D3D12 adapter");
+            return;
+        };
+
+        let dst_size = 4096usize;
+        let initial: Vec<u8> = (0..dst_size).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+        let mut cpu_dst = initial.clone();
+
+        // Pack diverse patches into one small upload ring buffer:
+        // (dst_offset, payload)
+        let patches: Vec<(usize, Vec<u8>)> = vec![
+            (0, vec![0xAA; 16]),                           // aligned 16-byte SIMD store
+            (1, vec![0x11, 0x22]),                         // unaligned 2-byte interior word
+            (3, vec![0x33, 0x44, 0x55, 0x66, 0x77]),       // unaligned crossing 2 words
+            (64, (0..257).map(|i| (i ^ 0x5A) as u8).collect()), // non-multiple-of-4 bulk
+            (70, vec![0xFE, 0xED, 0xFA, 0xCE, 0x99]),      // overlapping later generation
+            (dst_size - 3, vec![0xDE, 0xAD, 0xBE]),        // exact tail boundary
+        ];
+
+        let mut ring = Vec::<u8>::new();
+        let mut descs = Vec::<(u32, u32, u32)>::new();
+        for (dst_off, bytes) in &patches {
+            let data_off = ring.len() as u32;
+            ring.extend_from_slice(bytes);
+            descs.push((*dst_off as u32, data_off, bytes.len() as u32));
+            cpu_dst[*dst_off..*dst_off + bytes.len()].copy_from_slice(bytes);
+        }
+        // Pad ring to 4-byte multiple for ByteAddressBuffer reads.
+        while ring.len() % 4 != 0 {
+            ring.push(0);
+        }
+
+        let up_init = make_buffer(&gpu.device, D3D12_HEAP_TYPE_UPLOAD, dst_size as u64, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        let up_ring = make_buffer(&gpu.device, D3D12_HEAP_TYPE_UPLOAD, ring.len().max(256) as u64, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ);
+        write_upload(&up_init, &initial);
+        write_upload(&up_ring, &ring);
+
+        let dev_dst = make_buffer(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, dst_size as u64, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+        let rb_dst = make_buffer(&gpu.device, D3D12_HEAP_TYPE_READBACK, dst_size as u64, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST);
+
+        gpu.run(|list, lib| unsafe {
+            list.CopyBufferRegion(&dev_dst, 0, &up_init, 0, dst_size as u64);
+            let to_uav = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(dev_dst.clone())),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_COPY_DEST,
+                        StateAfter: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    }),
+                },
+            };
+            list.ResourceBarrier(&[to_uav]);
+
+            list.SetComputeRootSignature(&lib.apply_patches.root);
+            list.SetPipelineState(&lib.apply_patches.pso);
+            list.SetComputeRootShaderResourceView(1, up_ring.GetGPUVirtualAddress());
+            list.SetComputeRootUnorderedAccessView(2, dev_dst.GetGPUVirtualAddress());
+
+            for &(dst_off, data_off, len) in &descs {
+                list.SetComputeRoot32BitConstant(0, dst_off, 0);
+                list.SetComputeRoot32BitConstant(0, data_off, 1);
+                list.SetComputeRoot32BitConstant(0, len, 2);
+                list.SetComputeRoot32BitConstant(0, dst_size as u32, 3);
+                let words = ((dst_off + len - 1) >> 2) - (dst_off >> 2) + 1;
+                let (groups, _) = grid_stride_dispatch(words);
+                list.Dispatch(groups, 1, 1);
+                // UAV barrier preserves generation ordering across overlapping patches.
+                let uav = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(Some(dev_dst.clone())),
+                        }),
+                    },
+                };
+                list.ResourceBarrier(&[uav]);
+            }
+
+            let to_src = D3D12_RESOURCE_BARRIER {
+                Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                    Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                        pResource: std::mem::ManuallyDrop::new(Some(dev_dst.clone())),
+                        Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                    }),
+                },
+            };
+            list.ResourceBarrier(&[to_src]);
+            list.CopyBufferRegion(&rb_dst, 0, &dev_dst, 0, dst_size as u64);
+        });
+
+        let gpu_dst = read_readback::<u8>(&rb_dst, dst_size);
+        assert_eq!(gpu_dst, cpu_dst, "GPU apply_patches output diverged from CPU reference");
     }
 }
