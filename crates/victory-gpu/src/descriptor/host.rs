@@ -3472,18 +3472,32 @@ impl HostHeap {
                 *views = Some(ListViews::new()?);
             }
             let views = views.as_mut()?;
-            if views.recording != recording {
+            if persist_list_views() {
+                let epoch = LIST_VIEWS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+                if views.epoch != epoch {
+                    views.epoch = epoch;
+                    views.made.clear();
+                }
+                views.recording = recording;
+            } else if views.recording != recording {
                 views.recording = recording;
                 views.made.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
             if !views.made.contains_key(&words) {
                 let view = super::view_at(words[1], words[2])?;
-                let at = 2 * views.made.len() as u32;
                 // (A constant buffer's bytes are copied for each draw.)
-                if at >= ListViews::SLOTS || matches!(view, View::Constant(..)) {
+                if matches!(view, View::Constant(..)) {
                     return None;
                 }
+                if 2 * views.made.len() as u32 >= ListViews::SLOTS {
+                    if persist_list_views() {
+                        views.made.clear();
+                    } else {
+                        return None;
+                    }
+                }
+                let at = 2 * views.made.len() as u32;
                 let twin = twinned(&view);
                 let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
                 let stride_word = view_stride_word(&view);
@@ -3493,22 +3507,32 @@ impl HostHeap {
                     ready: (0, 0, false),
                     tabled: None,
                 };
-                views.made.insert(words, ListView { view, at, twin, stride_word, kept, listed });
+                views.made.insert(
+                    words,
+                    ListView { view, at, twin, stride_word, kept, listed, listed_recording: recording },
+                );
             }
-            let made = &views.made[&words];
+            let made = views.made.get_mut(&words)?;
+            if made.listed_recording != recording {
+                made.listed.ready = (0, 0, false);
+                made.listed.tabled = None;
+                made.listed_recording = recording;
+            }
+            let (at, twin, stride_word, kept, listed) =
+                (made.at, made.twin, made.stride_word, made.kept.clone(), made.listed);
             mark.next(crate::draw::phase::L_LOOKUP);
-            self.copy_from(index, views.slot(made.at));
-            if made.twin && twins {
-                self.copy_from(self.raw + index, views.slot(made.at + 1));
+            self.copy_from(index, views.slot(at));
+            if twin && twins {
+                self.copy_from(self.raw + index, views.slot(at + 1));
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
                 self.clear_twin(index);
             }
-            self.write_stride(index, made.stride_word);
+            self.write_stride(index, stride_word);
             mark.next(crate::draw::phase::L_COPY);
-            self.keep(index, made.kept.clone());
+            self.keep(index, kept);
             mark.next(crate::draw::phase::L_KEEP);
-            Some(made.listed)
+            Some(listed)
         })
     }
 
@@ -6952,6 +6976,23 @@ struct ListView {
     stride_word: u32,
     kept: Kept,
     listed: Listed,
+    /// The recording for which `listed.ready` and `listed.tabled` were computed.
+    listed_recording: u64,
+}
+
+/// Global invalidation epoch for persistent [`ListViews`] caches across worker threads.
+/// Bumped whenever a host texture or backing shadow buffer is created/replaced/dropped.
+static LIST_VIEWS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Invalidates all thread-local [`ListViews`] descriptor caches.
+pub(crate) fn invalidate_list_views() {
+    LIST_VIEWS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// Whether thread-local [`ListViews`] persist across command-list recordings
+/// instead of clearing 220x/frame (`VICTORY_PERSIST_LIST_VIEWS=0`: clear per list).
+pub(crate) fn persist_list_views() -> bool {
+    crate::toggled!("VICTORY_PERSIST_LIST_VIEWS")
 }
 
 /// The descriptors a thread made for one recording of a list, by the record
@@ -6966,6 +7007,7 @@ struct ListView {
 /// copies its descriptor.
 struct ListViews {
     recording: u64,
+    epoch: u64,
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
@@ -6973,7 +7015,7 @@ struct ListViews {
 }
 
 impl ListViews {
-    const SLOTS: u32 = 8192;
+    const SLOTS: u32 = 16384;
 
     fn new() -> Option<ListViews> {
         let host = host()?;
@@ -6989,7 +7031,14 @@ impl ListViews {
                 .ok()?;
             let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
             let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-            Some(ListViews { recording: 0, heap, step, start, made: Default::default() })
+            Some(ListViews {
+                recording: 0,
+                epoch: LIST_VIEWS_EPOCH.load(std::sync::atomic::Ordering::Acquire),
+                heap,
+                step,
+                start,
+                made: Default::default(),
+            })
         }
     }
 
