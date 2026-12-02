@@ -544,8 +544,8 @@ pub(crate) struct State {
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// Direct (non-snapshot, non-UAV) table entries already mirrored and made
-    /// readable at the current list epoch: (handle, kind) → (descriptor_key, list_epoch, depth_handle).
-    direct_ready: std::collections::HashMap<(u64, u8), (u64, u64, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// readable at the current list epoch: (handle, kind) → (descriptor_key, list_epoch, tested_depth, depth_hit).
+    direct_ready: std::collections::HashMap<(u64, u8), (u64, u64, usize, bool), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
@@ -4558,15 +4558,24 @@ impl State {
             _ => 0u8,
         };
         let cacheable = kind_tag != 0 && crate::toggled!("VICTORY_CACHE_DIRECT_TABLES");
+        let tested_before = TESTED_DEPTH.get();
         if cacheable
             && let Some(key) = host.quick_key_at(index, handle)
-            && self.direct_ready.get(&(handle, kind_tag))
-                == Some(&(key, list.epoch(), self.depth_handle))
+            && let Some(&(ckey, cepoch, ctested, cdepth)) = self.direct_ready.get(&(handle, kind_tag))
+            && ckey == key
+            && cepoch == list.epoch()
+            && ctested == tested_before.0
         {
+            if cdepth {
+                TESTED_DEPTH.set((tested_before.0, true));
+            }
             return;
         }
         if let Some(view) = host.mirror(index, handle, true) {
+            TESTED_DEPTH.set((tested_before.0, false));
             readable(list, u.kind, &view);
+            let depth_hit = TESTED_DEPTH.get().1;
+            TESTED_DEPTH.set((tested_before.0, tested_before.1 || depth_hit));
             // Up to date by this draw: not the texture pass's to make.
             if crate::descriptor::host::is_texture_view(&view) {
                 host.texture_slot_tabled(index, true);
@@ -4577,7 +4586,7 @@ impl State {
                 && let Some(key) = host.quick_key_at(index, handle)
             {
                 self.direct_ready
-                    .insert((handle, kind_tag), (key, list.epoch(), self.depth_handle));
+                    .insert((handle, kind_tag), (key, list.epoch(), tested_before.0, depth_hit));
             }
         }
     }

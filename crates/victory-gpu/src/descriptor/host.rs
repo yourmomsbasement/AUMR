@@ -3507,6 +3507,22 @@ impl HostHeap {
                     ready: (0, 0, false),
                     tabled: None,
                 };
+                if persist_list_views() && kept.is_none() {
+                    // Never pin a null/unbacked placeholder descriptor across lists.
+                    mark.next(crate::draw::phase::L_LOOKUP);
+                    self.copy_from(index, views.slot(at));
+                    if twin && twins {
+                        self.copy_from(self.raw + index, views.slot(at + 1));
+                        self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                    } else {
+                        self.clear_twin(index);
+                    }
+                    self.write_stride(index, stride_word);
+                    mark.next(crate::draw::phase::L_COPY);
+                    self.keep(index, kept);
+                    mark.next(crate::draw::phase::L_KEEP);
+                    return Some(listed);
+                }
                 views.made.insert(
                     words,
                     ListView { view, at, twin, stride_word, kept, listed, listed_recording: recording },
