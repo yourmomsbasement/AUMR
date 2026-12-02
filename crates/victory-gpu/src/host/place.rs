@@ -325,6 +325,7 @@ impl HostList {
         let mut deferred = self.deferred();
         let from = scratch.map(|s| s.2 as usize);
         deferred.forward.placed(dst, src, len, from.is_some());
+        deferred.has_placed = true;
         deferred.copies.push(Step::Placed(Placed {
             dst,
             src,

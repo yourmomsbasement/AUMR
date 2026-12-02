@@ -3025,6 +3025,11 @@ fn forward_at_submission(runs: &[&HostList]) {
         }
         line.written.clone()
     };
+    if crate::toggled!("VICTORY_FAST_FORWARD_SKIP")
+        && !runs.iter().any(|l| l.deferred().has_placed)
+    {
+        return;
+    }
     let mut seen = Vec::new();
     let mut at = Vec::with_capacity(runs.len());
     let mut any = false;
@@ -3133,6 +3138,9 @@ struct Deferred {
     back_wanted: Vec<crate::texback::Target>,
     /// Those copies, whose texels go to title memory once the list has run.
     texture_backs: Vec<crate::texback::Back>,
+    /// Whether any `Step::Placed` was pushed into `copies` (lets
+    /// `forward_at_submission` skip scanning ~13K steps when false).
+    has_placed: bool,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -3186,6 +3194,7 @@ impl Deferred {
         self.backs.clear();
         self.back_wanted.clear();
         self.texture_backs.clear();
+        self.has_placed = false;
         self.budget_zeroed = false;
         self.indirect_readable = 0;
     }
