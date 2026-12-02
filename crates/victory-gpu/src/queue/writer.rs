@@ -234,8 +234,13 @@ unsafe extern "system" fn shr_trap(info:*mut EXCEPTION_POINTERS) -> i32 {
     let mut ours = 0u64;
     for (i,actual) in [c.Dr0,c.Dr1,c.Dr2,c.Dr3].into_iter().enumerate() {
         if c.Dr6 & (1<<i) == 0 || actual == 0 || c.Dr7 & (3<<(2*i)) != 1<<(2*i)
-            || (c.Dr7>>(16+4*i))&15 != 15 || SHR_WORDS[i].load(Relaxed) != actual as usize { continue; }
+            || (c.Dr7>>(16+4*i))&15 != 15 { continue; }
         ours |= 1<<i;
+        if SHR_WORDS[i].load(Relaxed) != actual as usize {
+            // Stale watch from a prior batch (e.g. thread missed during clear); disarm cleanly.
+            c.Dr7 &= !((3u64 << (2 * i)) | (15u64 << (16 + 4 * i)));
+            continue;
+        }
         // User-mode RIP fits below bit 62. Keep statistics even after the
         // ordered example buffer fills, without allocating in the handler.
         let key=(c.Rip as usize)<<2|i;

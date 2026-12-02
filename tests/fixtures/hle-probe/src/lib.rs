@@ -121,3 +121,99 @@ pub extern "system" fn probe_thread_starts() -> u64 {
     u64::from(TLS_THREAD_STARTS.load(Ordering::Relaxed)) << 32
         | u64::from(MAIN_THREAD_STARTS.load(Ordering::Relaxed))
 }
+
+// ---------------------------------------------------------------------------
+// Phase 7h (SHR-L1) stand-in title routines: hooked by build hash + RVA.
+// ---------------------------------------------------------------------------
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ProbeObjectRecord {
+    pub index_count: u32,
+    pub first_index: u32,
+    pub base_vertex: i32,
+    pub first_instance: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct ProbeDrawIndexedArgs {
+    pub index_count: u32,
+    pub instance_count: u32,
+    pub first_index: u32,
+    pub base_vertex: i32,
+    pub first_instance: u32,
+}
+
+/// Phase 7h reference routine #2: Boolean `any()` reduction returning a 4-byte u32.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "system" fn probe_any_u32(flags: *const u32, count: u32) -> u32 {
+    if flags.is_null() || count == 0 {
+        return 0;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(flags, count as usize) };
+    u32::from(slice.iter().any(|&v| v != 0))
+}
+
+/// Phase 7h reference routine #1: stable visibility compaction into D3D12
+/// `DrawIndexedArguments` + count, leaving the output tail untouched.
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "system" fn probe_compact_visibility(
+    flags: *const u32,
+    objs: *const ProbeObjectRecord,
+    count: u32,
+    out_cmds: *mut ProbeDrawIndexedArgs,
+    cap: u32,
+    out_count: *mut u32,
+) {
+    if out_count.is_null() {
+        return;
+    }
+    if flags.is_null() || objs.is_null() || out_cmds.is_null() || count == 0 || cap == 0 {
+        unsafe { *out_count = 0 };
+        return;
+    }
+    let n = count as usize;
+    let max_out = cap as usize;
+    let vis = unsafe { std::slice::from_raw_parts(flags, n) };
+    let recs = unsafe { std::slice::from_raw_parts(objs, n) };
+    let dst = unsafe { std::slice::from_raw_parts_mut(out_cmds, max_out) };
+    let mut written = 0usize;
+    for i in 0..n {
+        if vis[i] != 0 && written < max_out {
+            dst[written] = ProbeDrawIndexedArgs {
+                index_count: recs[i].index_count,
+                instance_count: 1,
+                first_index: recs[i].first_index,
+                base_vertex: recs[i].base_vertex,
+                first_instance: recs[i].first_instance,
+            };
+            written += 1;
+        }
+    }
+    unsafe { *out_count = written as u32 };
+}
+
+/// Phase 7h reference routine #3: two-function island (`any` + `compact`).
+#[unsafe(no_mangle)]
+#[inline(never)]
+pub extern "system" fn probe_visibility_island(
+    flags: *const u32,
+    objs: *const ProbeObjectRecord,
+    count: u32,
+    out_cmds: *mut ProbeDrawIndexedArgs,
+    cap: u32,
+    out_count: *mut u32,
+) -> u32 {
+    let any = probe_any_u32(flags, count);
+    if any == 0 {
+        if !out_count.is_null() {
+            unsafe { *out_count = 0 };
+        }
+        return 0;
+    }
+    probe_compact_visibility(flags, objs, count, out_cmds, cap, out_count);
+    1
+}

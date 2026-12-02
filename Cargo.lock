@@ -716,6 +716,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "victory-core",
+ "victory-memory",
  "victory-pe",
  "windows-sys",
 ]

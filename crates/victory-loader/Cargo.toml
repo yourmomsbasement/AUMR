@@ -30,6 +30,7 @@ windows-sys = { workspace = true, features = [
 
 [dev-dependencies]
 tempfile.workspace = true
+victory-memory.workspace = true
 
 [features]
 # Debugging switches (scheduled stack dumps and the like).

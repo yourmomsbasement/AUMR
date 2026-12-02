@@ -40,7 +40,11 @@ param(
 
     [hashtable]$EnvVars = @{},
 
-    [string[]]$SceneKeys = @()
+    [string[]]$SceneKeys = @(),
+
+    [switch]$NoPlayPreset,
+
+    [switch]$MemoryMap
 )
 
 $ErrorActionPreference = 'Stop'
@@ -252,8 +256,56 @@ for ($r = 1; $r -le $Runs; $r++) {
         $psi.EnvironmentVariables['VICTORY_CONFIG'] = $resolved.Config
     }
     $psi.EnvironmentVariables['VICTORY_LOG'] = 'info'
-    $psi.EnvironmentVariables['VICTORY_MEMORY_MAP'] = '1'
+    $psi.EnvironmentVariables['VICTORY_MEMORY_MAP'] = if ($MemoryMap) { '1' } else { '0' }
     $psi.EnvironmentVariables['VICTORY_MEMORY_TRACE'] = $tracePath
+    if (-not $NoPlayPreset) {
+        # Mirror apps/victory/src/play.rs SETTINGS so measurements run at the real play config.
+        $playPreset = @{
+            VICTORY_THIN = '1'
+            VICTORY_JOIN_PARTS = '8'
+            VICTORY_RELAY = '2'
+            VICTORY_RELAY_COPY = '1'
+            VICTORY_WIDE_BACK = '1'
+            VICTORY_CARD_REHASH_RUNS = '1'
+            VICTORY_JOIN_COPIES = '1'
+            VICTORY_CARD_STEPS = '2'
+            VICTORY_CARD_AWAKE = '1'
+            VICTORY_CARD_BUFFERS_MIN_KB = '64'
+            VICTORY_INDIRECT_WINDOW = '1'
+            VICTORY_INDIRECT_BATCH = '2'
+            VICTORY_UPLOAD_AHEAD = '1'
+            VICTORY_SHOW_AFTER = '1'
+            VICTORY_MAP_THREADS = '1'
+            VICTORY_WC_NO_BACK = '1'
+            VICTORY_WC_NO_BACK_MIN_KB = '1024'
+            VICTORY_SOFT_VIEWS = 'copies'
+            VICTORY_TEXTURE_POOL = '1'
+            VICTORY_RIPE_BLOCKS = '0'
+            VICTORY_TEXTURE_NO_WAIT = '1'
+            VICTORY_TEXTURE_CATCHUP = '0'
+            VICTORY_TEXTURE_STAGE_MS = '16'
+            VICTORY_LEVELS_ON_DEMAND = '0'
+            VICTORY_PRELUDE_UPLOADS = '1'
+            VICTORY_SHOW_NEW_LATER = '1'
+            VICTORY_POOL_SMALL = '0'
+            VICTORY_TABLED_REREAD = '1'
+            VICTORY_QUEUE_HOST_TEXTURES = '0'
+            VICTORY_HEAP_SYNC_FIRST = '1'
+            VICTORY_SYNC_IN_PLACE = '1'
+            VICTORY_SPANS_QUICK = '1'
+            VICTORY_SYNC_FINE = '1'
+            VICTORY_HEAP_SYNC_AT_SUBMIT = '1'
+            VICTORY_AMBIENT = '0.8'
+            VICTORY_AMBIENT_AIR = '1.5'
+            VICTORY_AMBIENT_SPECULAR = '1'
+            VICTORY_EARLY_DEPTH = '1'
+            VICTORY_LEAVE_OUT = '02384a60fda6f2d0,731a39171b568298'
+            VICTORY_PIPELINE_BOOK = '1'
+        }
+        foreach ($pk in $playPreset.Keys) {
+            $psi.EnvironmentVariables[$pk] = $playPreset[$pk]
+        }
+    }
     $effectiveKeys = $SceneKeys
     if ($effectiveKeys.Count -eq 0 -and $Scene -eq 'opening-rooms') {
         $effectiveKeys = @(50..86 | Where-Object { ($_ - 50) % 4 -eq 0 } | ForEach-Object { "${_}:Enter" })
