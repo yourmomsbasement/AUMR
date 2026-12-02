@@ -2559,6 +2559,9 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    // Re-commit any Phase 5 reclaimed pages before kernel-mode I/O (ReadFile / dstorage)
+    // writes into title memory (kernel I/O returns ERROR_NOACCESS instead of invoking VEH).
+    victory_memory::os::ensure_committed_if_reclaimed(at, len);
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {

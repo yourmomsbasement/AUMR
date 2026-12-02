@@ -26,12 +26,8 @@ pub enum MemoryPolicy {
 }
 
 impl MemoryPolicy {
-    pub fn from_env() -> Self {
-        match std::env::var("VICTORY_MEM_POLICY")
-            .unwrap_or_default()
-            .to_ascii_lowercase()
-            .as_str()
-        {
+    pub fn parse(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
             "performance" | "perf" => Self::Performance,
             "balanced" => Self::Balanced,
             "low-memory" | "low_memory" | "low" => Self::LowMemory,
@@ -39,6 +35,10 @@ impl MemoryPolicy {
             "compatibility" | "compat" | "off" => Self::Compatibility,
             _ => Self::Balanced,
         }
+    }
+
+    pub fn from_env() -> Self {
+        Self::parse(&std::env::var("VICTORY_MEM_POLICY").unwrap_or_default())
     }
 
     pub fn as_str(self) -> &'static str {
@@ -125,6 +125,10 @@ impl PressureTracker {
 
     pub fn policy(&self) -> MemoryPolicy {
         self.policy
+    }
+
+    pub fn set_policy(&mut self, policy: MemoryPolicy) {
+        self.policy = policy;
     }
 
     pub fn level(&self) -> PressureLevel {

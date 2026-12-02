@@ -99,29 +99,62 @@ pub(crate) fn limited_host_ram() -> bool {
     })
 }
 
-/// Phase 5/6 policy (`VICTORY_MEM_POLICY`).
-pub(crate) fn policy() -> victory_memory::MemoryPolicy {
-    static POLICY: OnceLock<victory_memory::MemoryPolicy> = OnceLock::new();
-    *POLICY.get_or_init(victory_memory::MemoryPolicy::from_env)
+fn encode_policy(p: victory_memory::MemoryPolicy) -> u8 {
+    match p {
+        victory_memory::MemoryPolicy::Performance => 1,
+        victory_memory::MemoryPolicy::Balanced => 2,
+        victory_memory::MemoryPolicy::LowMemory => 3,
+        victory_memory::MemoryPolicy::ExtremeLowMemory => 4,
+        victory_memory::MemoryPolicy::Compatibility => 5,
+    }
 }
 
-/// Phase 5 Stage 1 reclamation switch (`VICTORY_RECLAIM=1`, default off until proven;
-/// forced off under `performance` / `compatibility` policies).
+fn decode_policy(raw: u8) -> victory_memory::MemoryPolicy {
+    match raw {
+        1 => victory_memory::MemoryPolicy::Performance,
+        3 => victory_memory::MemoryPolicy::LowMemory,
+        4 => victory_memory::MemoryPolicy::ExtremeLowMemory,
+        5 => victory_memory::MemoryPolicy::Compatibility,
+        _ => victory_memory::MemoryPolicy::Balanced,
+    }
+}
+
+static POLICY_RAW: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Phase 5/6 policy (`VICTORY_MEM_POLICY`), updatable live from the F1 menu.
+pub(crate) fn policy() -> victory_memory::MemoryPolicy {
+    let raw = POLICY_RAW.load(Ordering::Relaxed);
+    if raw != 0 {
+        return decode_policy(raw);
+    }
+    let init = victory_memory::MemoryPolicy::from_env();
+    let enc = encode_policy(init);
+    let _ = POLICY_RAW.compare_exchange(0, enc, Ordering::Relaxed, Ordering::Relaxed);
+    decode_policy(POLICY_RAW.load(Ordering::Relaxed))
+}
+
+/// Updates the active memory policy live (called from the F1 settings menu).
+pub(crate) fn set_policy_str(value: &str) {
+    let pol = victory_memory::MemoryPolicy::parse(value);
+    POLICY_RAW.store(encode_policy(pol), Ordering::Relaxed);
+    tracing::info!(policy = pol.as_str(), "memory policy updated live");
+}
+
+/// Phase 5/6 reclamation switch (`VICTORY_RECLAIM=1`, default on under `low-memory`
+/// / `extreme-low-memory`; forced off under `performance` / `compatibility`).
 pub(crate) fn reclaim_on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let pol = policy();
-        if !pol.allows_reclamation() {
-            return false;
-        }
-        match std::env::var_os("VICTORY_RECLAIM") {
-            Some(v) => v != "0",
-            None => matches!(
-                pol,
-                victory_memory::MemoryPolicy::LowMemory | victory_memory::MemoryPolicy::ExtremeLowMemory
-            ),
-        }
-    })
+    let pol = policy();
+    if !pol.allows_reclamation() {
+        return false;
+    }
+    static ENV_OVERRIDE: OnceLock<Option<bool>> = OnceLock::new();
+    match *ENV_OVERRIDE.get_or_init(|| std::env::var_os("VICTORY_RECLAIM").map(|v| v != "0")) {
+        Some(flag) => flag,
+        None => matches!(
+            pol,
+            victory_memory::MemoryPolicy::LowMemory | victory_memory::MemoryPolicy::ExtremeLowMemory
+        ),
+    }
 }
 
 static PRESSURE_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
@@ -159,6 +192,7 @@ pub(crate) fn refresh() {
             .get_or_init(|| std::sync::Mutex::new(victory_memory::PressureTracker::new(policy())))
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        t.set_policy(policy());
         let lvl = t.update(physical, commit, vram, std::time::Instant::now());
         let code = match lvl {
             victory_memory::PressureLevel::Normal => 0,
@@ -318,11 +352,16 @@ fn update_memory_ledger() {
             );
         }
     }
-    if reclaim_on() && pressure_level() >= victory_memory::PressureLevel::Elevated {
+    let extreme = policy() == victory_memory::MemoryPolicy::ExtremeLowMemory;
+    if reclaim_on()
+        && crate::frame::current() >= 60
+        && (extreme || pressure_level() >= victory_memory::PressureLevel::Elevated)
+    {
         let budget = match pressure_level() {
-            victory_memory::PressureLevel::Critical => 4096, // up to 256 MiB / tick
-            victory_memory::PressureLevel::High => 2048,     // up to 128 MiB / tick
-            _ => 1024,                                       // up to 64 MiB / tick
+            victory_memory::PressureLevel::Critical => 16_384, // up to 1024 MiB / tick
+            victory_memory::PressureLevel::High => 8_192,      // up to 512 MiB / tick
+            victory_memory::PressureLevel::Elevated => if extreme { 8_192 } else { 2_048 },
+            victory_memory::PressureLevel::Normal => 4_096,    // proactive 256 MiB / tick in extreme-low-memory
         };
         let mut remaining = budget;
         for (base, size) in victory_memory::ledger().private_valloc_ranges() {

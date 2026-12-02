@@ -292,6 +292,61 @@ unsafe extern "system" fn restore_veh_handler(info: *mut EXCEPTION_POINTERS) -> 
     }
 }
 
+/// Ensures any 64 KiB page in `[base, base + len)` that was decommitted by Phase 5
+/// cold-page reclamation is re-committed before a Windows kernel call (e.g. `ReadFile`
+/// in DirectStorage) writes into it, since kernel-mode I/O returns `ERROR_NOACCESS`
+/// (998) instead of dispatching a user-mode VEH fault.
+pub fn ensure_committed_if_reclaimed(base: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let table = crate::restore::global_restore_table();
+    let (z, l, _, _) = table.stats.snapshot();
+    if z == 0 && l == 0 {
+        return;
+    }
+    let page_size = crate::state::PAGE_SIZE as usize;
+    let start = base & !(page_size - 1);
+    let end = base.saturating_add(len).div_ceil(page_size).saturating_mul(page_size);
+    let mut scratch = [0u8; crate::restore::MAX_COMPRESSED_LEN];
+    let mut page_addr = start;
+    while page_addr < end {
+        match table.try_begin_restore(page_addr as u64, &mut scratch) {
+            crate::restore::BeginRestore::NotFound
+            | crate::restore::BeginRestore::AlreadyRestored => {}
+            crate::restore::BeginRestore::WaitOtherThread => {
+                while table.is_restoring(page_addr as u64) {
+                    std::hint::spin_loop();
+                }
+            }
+            crate::restore::BeginRestore::Acquired(claim) => {
+                // SAFETY: `page_addr` was decommitted by `reclaim_private_page`; re-committing
+                // restores the page at the exact virtual address before kernel I/O touches it.
+                let committed = unsafe {
+                    VirtualAlloc(page_addr as *mut _, page_size, MEM_COMMIT, PAGE_READWRITE)
+                };
+                if committed.is_null() {
+                    std::process::abort();
+                }
+                if claim.kind == crate::restore::KIND_LZ4 {
+                    let dst = unsafe { std::slice::from_raw_parts_mut(page_addr as *mut u8, page_size) };
+                    if crate::compress::decompress_into(claim.compressed, dst).is_err() {
+                        std::process::abort();
+                    }
+                }
+                if claim.orig_protect != 0 && claim.orig_protect != PAGE_READWRITE {
+                    let mut old = 0u32;
+                    unsafe {
+                        VirtualProtect(page_addr as *mut _, page_size, claim.orig_protect, &mut old);
+                    }
+                }
+                claim.finish();
+            }
+        }
+        page_addr = page_addr.saturating_add(page_size);
+    }
+}
+
 /// Controls which cold private pages [`reclaim_private_page`] may decommit.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReclaimMode {

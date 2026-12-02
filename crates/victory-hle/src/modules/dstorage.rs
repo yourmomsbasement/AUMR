@@ -1551,6 +1551,8 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
         .state
         .files;
     let started = std::time::Instant::now();
+    // Ensure any GPU guards or Phase 5 reclaimed pages are open before the first kernel ReadFile.
+    victory_gpu::kernel_will_write(out.as_ptr() as usize, out.len());
     let (mut done, mut tries) = (0, 0);
     let result = loop {
         if done == out.len() {
