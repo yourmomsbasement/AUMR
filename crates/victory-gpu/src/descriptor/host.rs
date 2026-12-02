@@ -3608,12 +3608,18 @@ impl HostHeap {
             std::mem::replace(&mut *slot, resource)
         };
         // A running submission may still read the old resource through
-        // this slot.
+        // this slot, EXCEPT for dynamic slots (`index >= self.count`), which
+        // are exclusively owned per command list and only released after that
+        // list's GPU fence has completed (`State::tables_done`).
         if let Some(old) = old {
-            crate::draw::phase::count(crate::draw::phase::C_RETIRED, 1);
-            // While a table is made, retired with the table's others.
-            if let Some(old) = copy_batch::retire(old) {
-                crate::host::retire_resource(old);
+            if index >= self.count && crate::toggled!("VICTORY_FAST_DYNAMIC_KEEP") {
+                drop(old);
+            } else {
+                crate::draw::phase::count(crate::draw::phase::C_RETIRED, 1);
+                // While a table is made, retired with the table's others.
+                if let Some(old) = copy_batch::retire(old) {
+                    crate::host::retire_resource(old);
+                }
             }
         }
     }
