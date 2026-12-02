@@ -108,7 +108,275 @@ fn ahead_contains(ahead: &[(usize, usize)], first: usize, last: usize) -> bool {
     i > 0 && ahead[i - 1].1 >= last
 }
 
+/// Whether `Journal::written` uses the 2-level sparse chunked bitmap + hierarchical
+/// max table (`VICTORY_FLAT_JOURNAL=0`: legacy `BTreeMap<usize, u64>`).
+fn flat_journal_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FLAT_JOURNAL").is_none_or(|v| v != "0"))
+}
+
+const FLAT_CHUNK_SHIFT: usize = 12;
+const FLAT_CHUNK_PAGES: usize = 1 << FLAT_CHUNK_SHIFT; // 4096 pages = 256 MiB
+const FLAT_CHUNK_MASK: usize = FLAT_CHUNK_PAGES - 1;
+const FLAT_GROUPS: usize = FLAT_CHUNK_PAGES / 64; // 64 groups of 4 MiB
+
+struct WrittenChunk {
+    present: [u64; FLAT_GROUPS],
+    group_max: [u64; FLAT_GROUPS],
+    chunk_max: u64,
+    ts: [u64; FLAT_CHUNK_PAGES],
+}
+
+impl WrittenChunk {
+    fn new_boxed() -> Box<Self> {
+        // SAFETY: WrittenChunk is plain old data where all-zeros is valid.
+        let layout = std::alloc::Layout::new::<Self>();
+        let ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut Self };
+        if ptr.is_null() {
+            std::alloc::handle_alloc_error(layout);
+        }
+        unsafe { Box::from_raw(ptr) }
+    }
+}
+
+struct FlatWritten {
+    chunks: std::collections::HashMap<usize, Box<WrittenChunk>, std::hash::BuildHasherDefault<PageHash>>,
+    keys: Vec<usize>,
+}
+
+impl FlatWritten {
+    const fn new() -> Self {
+        Self {
+            chunks: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
+            keys: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, page: usize, now: u64) -> u64 {
+        let c = page >> FLAT_CHUNK_SHIFT;
+        let o = page & FLAT_CHUNK_MASK;
+        let g = o >> 6;
+        let b = o & 63;
+        let chunk = match self.chunks.entry(c) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(e) => {
+                if let Err(pos) = self.keys.binary_search(&c) {
+                    self.keys.insert(pos, c);
+                }
+                e.insert(WrittenChunk::new_boxed())
+            }
+        };
+        let prev = chunk.ts[o];
+        chunk.ts[o] = now;
+        if now != 0 {
+            chunk.present[g] |= 1u64 << b;
+            if now > chunk.group_max[g] {
+                chunk.group_max[g] = now;
+            }
+            if now > chunk.chunk_max {
+                chunk.chunk_max = now;
+            }
+        }
+        prev
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn get(&self, page: usize) -> Option<u64> {
+        let c = page >> FLAT_CHUNK_SHIFT;
+        let o = page & FLAT_CHUNK_MASK;
+        let v = self.chunks.get(&c)?.ts[o];
+        (v != 0).then_some(v)
+    }
+
+    #[inline]
+    fn chunk_range_bounds(c: usize, c0: usize, c1: usize, first: usize, last: usize) -> (usize, usize) {
+        let lo = if c == c0 { first & FLAT_CHUNK_MASK } else { 0 };
+        let hi = if c == c1 { ((last - 1) & FLAT_CHUNK_MASK) + 1 } else { FLAT_CHUNK_PAGES };
+        (lo, hi)
+    }
+
+    #[inline]
+    fn group_mask(g: usize, g0: usize, g1: usize, lo: usize, hi: usize) -> u64 {
+        let mut mask = u64::MAX;
+        if g == g0 {
+            mask &= !((1u64 << (lo & 63)) - 1);
+        }
+        if g == g1 {
+            let hi_b = hi & 63;
+            if hi_b != 0 {
+                mask &= (1u64 << hi_b) - 1;
+            }
+        }
+        mask
+    }
+
+    #[inline]
+    fn collect_chunk(chunk: &WrittenChunk, c: usize, lo: usize, hi: usize, out: &mut Vec<(usize, u64)>) {
+        let g0 = lo >> 6;
+        let g1 = (hi - 1) >> 6;
+        let base = c << FLAT_CHUNK_SHIFT;
+        for g in g0..=g1 {
+            let mut bits = chunk.present[g];
+            if bits == 0 {
+                continue;
+            }
+            bits &= Self::group_mask(g, g0, g1, lo, hi);
+            let g_base = g << 6;
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let o = g_base | b;
+                out.push((base | o, chunk.ts[o]));
+            }
+        }
+    }
+
+    fn range_collect(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
+        if first >= last {
+            return Vec::new();
+        }
+        let c0 = first >> FLAT_CHUNK_SHIFT;
+        let c1 = (last - 1) >> FLAT_CHUNK_SHIFT;
+        let mut out = Vec::new();
+        if c0 == c1 {
+            if let Some(chunk) = self.chunks.get(&c0) {
+                let (lo, hi) = Self::chunk_range_bounds(c0, c0, c1, first, last);
+                Self::collect_chunk(chunk, c0, lo, hi, &mut out);
+            }
+            return out;
+        }
+        if c1 - c0 <= 8 {
+            for c in c0..=c1 {
+                if let Some(chunk) = self.chunks.get(&c) {
+                    let (lo, hi) = Self::chunk_range_bounds(c, c0, c1, first, last);
+                    Self::collect_chunk(chunk, c, lo, hi, &mut out);
+                }
+            }
+        } else {
+            let idx = self.keys.partition_point(|&k| k < c0);
+            for &c in &self.keys[idx..] {
+                if c > c1 {
+                    break;
+                }
+                if let Some(chunk) = self.chunks.get(&c) {
+                    let (lo, hi) = Self::chunk_range_bounds(c, c0, c1, first, last);
+                    Self::collect_chunk(chunk, c, lo, hi, &mut out);
+                }
+            }
+        }
+        out
+    }
+
+    #[inline]
+    fn check_chunk_all_le(
+        chunk: &WrittenChunk,
+        c: usize,
+        lo: usize,
+        hi: usize,
+        first: usize,
+        taken: &[u64],
+        ranged: u64,
+    ) -> bool {
+        if ranged != 0 && chunk.chunk_max <= ranged {
+            return true;
+        }
+        let g0 = lo >> 6;
+        let g1 = (hi - 1) >> 6;
+        let base = c << FLAT_CHUNK_SHIFT;
+        for g in g0..=g1 {
+            let mut bits = chunk.present[g];
+            if bits == 0 || (ranged != 0 && chunk.group_max[g] <= ranged) {
+                continue;
+            }
+            bits &= Self::group_mask(g, g0, g1, lo, hi);
+            let g_base = g << 6;
+            while bits != 0 {
+                let b = bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                let o = g_base | b;
+                let page = base | o;
+                if chunk.ts[o] > taken[page - first].max(ranged) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn all_le(&self, first: usize, last: usize, taken: &[u64], ranged: u64) -> bool {
+        if first >= last {
+            return true;
+        }
+        let c0 = first >> FLAT_CHUNK_SHIFT;
+        let c1 = (last - 1) >> FLAT_CHUNK_SHIFT;
+        if c0 == c1 {
+            return match self.chunks.get(&c0) {
+                Some(chunk) => {
+                    let (lo, hi) = Self::chunk_range_bounds(c0, c0, c1, first, last);
+                    Self::check_chunk_all_le(chunk, c0, lo, hi, first, taken, ranged)
+                }
+                None => true,
+            };
+        }
+        if c1 - c0 <= 8 {
+            for c in c0..=c1 {
+                if let Some(chunk) = self.chunks.get(&c) {
+                    let (lo, hi) = Self::chunk_range_bounds(c, c0, c1, first, last);
+                    if !Self::check_chunk_all_le(chunk, c, lo, hi, first, taken, ranged) {
+                        return false;
+                    }
+                }
+            }
+        } else {
+            let idx = self.keys.partition_point(|&k| k < c0);
+            for &c in &self.keys[idx..] {
+                if c > c1 {
+                    break;
+                }
+                if let Some(chunk) = self.chunks.get(&c) {
+                    let (lo, hi) = Self::chunk_range_bounds(c, c0, c1, first, last);
+                    if !Self::check_chunk_all_le(chunk, c, lo, hi, first, taken, ranged) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
 impl Journal {
+    #[inline]
+    fn written_range(&self, first: usize, last: usize) -> Vec<(usize, u64)> {
+        if flat_journal_on() {
+            self.flat.range_collect(first, last)
+        } else {
+            self.written.range(first..last).map(|(&p, &w)| (p, w)).collect()
+        }
+    }
+
+    #[inline]
+    fn written_all_le(&self, first: usize, last: usize, taken: &[u64], ranged: u64) -> bool {
+        if flat_journal_on() {
+            self.flat.all_le(first, last, taken, ranged)
+        } else {
+            self.written
+                .range(first..last)
+                .all(|(&page, &write)| write <= taken[page - first].max(ranged))
+        }
+    }
+
+    #[cfg(test)]
+    fn written_at(&self, page: usize) -> Option<u64> {
+        if flat_journal_on() {
+            self.flat.get(page)
+        } else {
+            self.written.get(&page).copied()
+        }
+    }
+
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
@@ -121,7 +389,11 @@ impl Journal {
                 crate::frame::current(),
             );
         }
-        let before = self.written.insert(page, now).unwrap_or(0);
+        let before = if flat_journal_on() {
+            self.flat.insert(page, now)
+        } else {
+            self.written.insert(page, now).unwrap_or(0)
+        };
         if parts == WHOLE || !parts_on() {
             self.parts.remove(&page);
             return before;
@@ -182,8 +454,10 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
 }
 
 struct Journal {
-    /// Page number → the asking that last found it written.
+    /// Page number → the asking that last found it written (`VICTORY_FLAT_JOURNAL=0`).
     written: BTreeMap<usize, u64>,
+    /// 2-level sparse chunked bitmap + hierarchical max table (`VICTORY_FLAT_JOURNAL=1`).
+    flat: FlatWritten,
     /// The same for each of a page's sixteen parts ([`KERNEL_PAGE`]), where
     /// the parts are known ([`parts_on`]); a page that is not here was
     /// written whole, as far as anyone knows.
@@ -207,6 +481,7 @@ struct Journal {
 /// it, found it waiting for that lock (run pooloff1).
 static JOURNAL: RwLock<Journal> = RwLock::new(Journal {
     written: BTreeMap::new(),
+    flat: FlatWritten::new(),
     parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
     ahead: Vec::new(),
     ahead_asked: 0,
@@ -783,8 +1058,7 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
 pub(crate) fn asked(start: usize, end: usize) -> Option<(u64, Vec<(usize, u64)>)> {
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let j = journal();
-    ahead_contains(&j.ahead, first, last)
-        .then(|| (j.ahead_asked, j.written.range(first..last).map(|(&p, &w)| (p, w)).collect()))
+    ahead_contains(&j.ahead, first, last).then(|| (j.ahead_asked, j.written_range(first, last)))
 }
 
 /// The pages of `[start, end)` (whole pages) as last written, for pages
@@ -811,7 +1085,7 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             return Vec::new();
         }
-        let out: Vec<(usize, u64)> = j.written.range(first..last).map(|(&p, &w)| (p, w)).collect();
+        let out: Vec<(usize, u64)> = j.written_range(first, last);
         if mode == victory_memory::PageStateMode::Shadow {
             victory_memory::global_page_table().shadow_check(
                 first as u64,
@@ -956,12 +1230,7 @@ impl JournalRead<'_> {
         let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
             return false;
         };
-        (ranged != 0 || taken.iter().all(|&at| at != 0))
-            && self
-                .0
-                .written
-                .range(first..last)
-                .all(|(&page, &write)| write <= taken[page - first].max(ranged))
+        (ranged != 0 || taken.iter().all(|&at| at != 0)) && self.0.written_all_le(first, last, taken, ranged)
     }
 }
 
@@ -3448,6 +3717,7 @@ mod parts_tests {
     fn the_parts_of_a_page_written_since_it_was_taken() {
         let mut j = Journal {
             written: BTreeMap::new(),
+            flat: FlatWritten::new(),
             parts: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
             ahead: Vec::new(),
             ahead_asked: 0,
@@ -3862,7 +4132,7 @@ mod tests {
         // SAFETY: committed pages of ours.
         unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };
         ask_rest(&ranges);
-        let last = journal().written.get(&(p / PAGE + 1)).copied();
+        let last = journal().written_at(p / PAGE + 1);
         ask_once_end();
         assert!(last.is_some_and(|last| last > copied), "{last:?} is not after {copied}");
         // SAFETY: our allocation.
@@ -5495,5 +5765,62 @@ mod many_askers_tests {
         assert!(super::ahead_contains(&ranges, 100, 105));
         assert!(!super::ahead_contains(&ranges, 100, 106));
         assert!(!super::ahead_contains(&[], 5, 6));
+    }
+
+    #[test]
+    fn flat_written_matches_btreemap_exactly() {
+        let mut flat = super::FlatWritten::new();
+        let mut map = std::collections::BTreeMap::<usize, u64>::new();
+        let pages = [
+            0usize, 1, 63, 64, 65, 127, 128, 4095, 4096, 4097, 8191, 8192, 50000, 50063, 50064,
+            100_000, 100_001,
+        ];
+        for (i, &p) in pages.iter().enumerate() {
+            let v = (i as u64 + 1) * 10;
+            assert_eq!(flat.insert(p, v), map.insert(p, v).unwrap_or(0));
+        }
+        // Overwrite a few entries with higher asking numbers.
+        for &(p, v) in &[(63, 500), (4096, 600), (50063, 700)] {
+            assert_eq!(flat.insert(p, v), map.insert(p, v).unwrap_or(0));
+        }
+        for &p in &pages {
+            assert_eq!(flat.get(p), map.get(&p).copied());
+        }
+        assert_eq!(flat.get(2), None);
+        assert_eq!(flat.get(999_999), None);
+
+        let queries = [
+            (0, 0),
+            (0, 1),
+            (0, 64),
+            (63, 65),
+            (64, 128),
+            (0, 4096),
+            (4095, 4097),
+            (0, 10_000),
+            (4090, 50_100),
+            (0, 120_000),
+            (50_000, 50_065),
+        ];
+        for (first, last) in queries {
+            let expected: Vec<(usize, u64)> = map.range(first..last).map(|(&p, &w)| (p, w)).collect();
+            assert_eq!(flat.range_collect(first, last), expected, "range {first}..{last}");
+
+            let len = last.saturating_sub(first);
+            let taken_hi = vec![1000u64; len];
+            assert!(flat.all_le(first, last, &taken_hi, 0));
+            assert!(flat.all_le(first, last, &vec![0u64; len], 1000));
+            for ranged in [0u64, 100, 550, 700] {
+                let taken: Vec<u64> = (0..len).map(|i| ((i % 7) as u64) * 100).collect();
+                let exp_le = map
+                    .range(first..last)
+                    .all(|(&p, &w)| w <= taken[p - first].max(ranged));
+                assert_eq!(
+                    flat.all_le(first, last, &taken, ranged),
+                    exp_le,
+                    "all_le {first}..{last} ranged={ranged}"
+                );
+            }
+        }
     }
 }
