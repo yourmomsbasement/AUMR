@@ -491,6 +491,7 @@ impl<W: Work> Lane<W> {
 
     /// Looks at the line for as long as the process runs.
     fn serve(&self) -> ! {
+        let mut value_spin_from: Option<Instant> = None;
         loop {
             let (asked, limit) = {
                 let mut state = self.lock();
@@ -499,7 +500,19 @@ impl<W: Work> Lane<W> {
                 while state.asked == state.served {
                     idled = true;
                     if state.items.is_empty() {
+                        value_spin_from = None;
                         state = self.work.wait(state).unwrap_or_else(|e| e.into_inner());
+                    } else if self.why.load(Relaxed) == IDLE_VALUE
+                        && crate::toggled!("VICTORY_FAST_VALUE_WAIT")
+                        && value_spin_from.get_or_insert(idle_from).elapsed() < Duration::from_micros(300)
+                    {
+                        // Title-CPU memory waits (e.g. compute queue fences in title memory)
+                        // do not call `wake()`. Yielding briefly avoids paying a 1-2 ms Windows
+                        // OS timer tick per wait when the title writes the value microseconds later.
+                        drop(state);
+                        std::thread::yield_now();
+                        state = self.lock();
+                        break;
                     } else {
                         // It stands at something the CPU may write without
                         // a call of ours.
@@ -510,6 +523,9 @@ impl<W: Work> Lane<W> {
                             break;
                         }
                     }
+                }
+                if !idled || self.why.load(Relaxed) != IDLE_VALUE {
+                    value_spin_from = None;
                 }
                 if idled {
                     let why = self.why.load(Relaxed).min(IDLE_KINDS - 1);
