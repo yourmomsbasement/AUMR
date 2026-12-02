@@ -3160,6 +3160,35 @@ impl Deferred {
         self.gpu_written.clear();
         self.filled.clear();
     }
+
+    /// Resets all deferred state in-place while retaining heap capacities across
+    /// list reuse (`VICTORY_REUSE_DEFERRED=0` falls back to `Deferred::default()`).
+    fn clear_reuse(&mut self) {
+        give_chunks(std::mem::take(&mut self.plane_uploads));
+        give_uploads(std::mem::take(&mut self.pooled_uploads));
+        ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
+        ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+        self.upload_bytes = 0;
+        self.clamp_timings.clear();
+        self.forward = place::forward::Notes::default();
+        self.copies.clear();
+        self.uploads.clear();
+        self.prelude_uploads.clear();
+        self.kept.clear();
+        self.kept_shadows.clear();
+        self.kept_shadow_ptrs.clear();
+        self.bound.clear();
+        self.refreshed.clear();
+        self.gpu_written.clear();
+        self.filled.clear();
+        self.textures.clear();
+        self.writes.clear();
+        self.backs.clear();
+        self.back_wanted.clear();
+        self.texture_backs.clear();
+        self.budget_zeroed = false;
+        self.indirect_readable = 0;
+    }
 }
 
 impl Drop for Deferred {
@@ -7567,7 +7596,11 @@ impl HostList {
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        if crate::toggled!("VICTORY_REUSE_DEFERRED") {
+            self.deferred().clear_reuse();
+        } else {
+            *self.deferred() = Deferred::default();
+        }
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
