@@ -583,6 +583,52 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
     }
 }
 
+/// Whether the periodic idle sweep runs asynchronously on a dedicated
+/// background thread (`victory-sweep`) instead of stalling the GPU pipeline
+/// and blocking `victory-submit` (`VICTORY_ASYNC_SWEEP=0`: legacy synchronous
+/// `settle` + `sweep`).
+fn async_sweep_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_SWEEP").is_none_or(|v| v != "0"))
+}
+
+/// Signals the background `victory-sweep` thread to run one `sweep()` pass.
+/// Non-blocking on `victory-submit`; coalesces repeated kicks while a sweep is
+/// already running.
+fn kick_async_sweep() {
+    static SWEEPER: OnceLock<(Mutex<bool>, std::sync::Condvar)> = OnceLock::new();
+    let pair = SWEEPER.get_or_init(|| {
+        let state = (Mutex::new(false), std::sync::Condvar::new());
+        state
+    });
+    static STARTED: std::sync::Once = std::sync::Once::new();
+    STARTED.call_once(|| {
+        let _ = std::thread::Builder::new()
+            .name("victory-sweep".into())
+            .spawn(move || {
+                let Some(pair) = SWEEPER.get() else {
+                    return;
+                };
+                loop {
+                    {
+                        let mut due = pair.0.lock().unwrap_or_else(|e| e.into_inner());
+                        while !*due {
+                            due = pair.1.wait(due).unwrap_or_else(|e| e.into_inner());
+                        }
+                        *due = false;
+                    }
+                    sweep();
+                }
+            });
+    });
+    if let Ok(mut due) = pair.0.try_lock()
+        && !*due
+    {
+        *due = true;
+        pair.1.notify_one();
+    }
+}
+
 /// Once a second, before a submission starts: lets go of what nothing
 /// names any more (copies of windows of title memory, staging buffers,
 /// host copies of textures the title fills).
@@ -6755,7 +6801,13 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        if !behind {
+        if async_sweep_on() && !upcheck::on() {
+            let now = now_ms();
+            if now > SWEPT.load(Ordering::Relaxed) + 1500 {
+                SWEPT.store(now, Ordering::Relaxed);
+                kick_async_sweep();
+            }
+        } else if !behind {
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
