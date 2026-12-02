@@ -119,6 +119,12 @@ pub(crate) struct Shadow {
     /// Asking number at or after which every page of this copy is known to
     /// have been copied (`0` until every page in `copied` is non-zero).
     full_copied_at: AtomicU64,
+    /// Lock-free single-span cache `(from, to, at)` for partial buffers whose
+    /// `full_copied_at` is still 0 (`VICTORY_CLEAN_SPAN_CACHE`).
+    clean_span_from: AtomicU64,
+    clean_span_to: AtomicU64,
+    clean_span_at: AtomicU64,
+    clean_span_busy: std::sync::atomic::AtomicBool,
     /// Number of pages in `copied` still at `0` (never copied yet).
     unfilled_pages: std::sync::atomic::AtomicUsize,
     /// Private host-owned copy (`memory.rs` directory and arenas) whose CPU
@@ -3551,6 +3557,10 @@ impl Shadow {
             track_inplace_writes: false,
             pending_count: std::sync::atomic::AtomicU32::new(0),
             full_copied_at: AtomicU64::new(0),
+            clean_span_from: AtomicU64::new(0),
+            clean_span_to: AtomicU64::new(0),
+            clean_span_at: AtomicU64::new(0),
+            clean_span_busy: std::sync::atomic::AtomicBool::new(false),
             unfilled_pages: std::sync::atomic::AtomicUsize::new(pages as usize),
             direct: false,
             by_address_card: 0,
@@ -4435,6 +4445,43 @@ impl Shadow {
     /// [`Shadow::nothing_new`] reusing a held write-watch journal read guard,
     /// using the lock-free `pending_count` + `full_copied_at` + `PAGE_MAX_WRITE`
     /// fast path when enabled (`VICTORY_FAST_REFRESH`).
+    #[inline]
+    fn note_clean_span(&self, from: usize, to: usize, at: u64) {
+        if at == 0 || from >= to || !crate::toggled!("VICTORY_CLEAN_SPAN_CACHE") {
+            return;
+        }
+        if self
+            .clean_span_busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_ok()
+        {
+            self.clean_span_at.store(0, Ordering::Release);
+            self.clean_span_from.store(from as u64, Ordering::Relaxed);
+            self.clean_span_to.store(to as u64, Ordering::Relaxed);
+            self.clean_span_at.store(at, Ordering::Release);
+            self.clean_span_busy.store(false, Ordering::Release);
+        }
+    }
+
+    #[inline]
+    fn clean_at_for(&self, from: usize, to: usize) -> u64 {
+        let full = self.full_copied_at.load(Ordering::Acquire);
+        if full != 0 {
+            return full;
+        }
+        if crate::toggled!("VICTORY_CLEAN_SPAN_CACHE") {
+            let at = self.clean_span_at.load(Ordering::Acquire);
+            if at != 0 {
+                let cf = self.clean_span_from.load(Ordering::Acquire) as usize;
+                let ct = self.clean_span_to.load(Ordering::Acquire) as usize;
+                if self.clean_span_at.load(Ordering::Acquire) == at && cf <= from && to <= ct {
+                    return at;
+                }
+            }
+        }
+        0
+    }
+
     pub(crate) fn nothing_new_in(&self, j: &crate::watch::JournalRead<'_>, address: usize, len: usize) -> bool {
         if self.place.is_some() {
             return true;
@@ -4460,7 +4507,7 @@ impl Shadow {
             return false;
         }
         if crate::watch::light() {
-            let clean = self.full_copied_at.load(Ordering::Acquire);
+            let clean = self.clean_at_for(from, to);
             if let Some(same) = j.nothing_new_fast(from, to, clean) {
                 #[cfg(feature = "diagnostics")]
                 if same {
@@ -4473,6 +4520,12 @@ impl Shadow {
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
         let same = j.nothing_new_slow(from, to, start / PAGE, &copied, self.ranged(from, to));
+        if same {
+            let asked = j.ahead_asked();
+            if asked != 0 {
+                self.note_clean_span(from, to, asked);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if same {
             use crate::copystat::{C, add};
@@ -4645,6 +4698,8 @@ impl Shadow {
         let (buf_start, buf_end) = (self.start as usize, (self.start + self.len) as usize);
         if from == buf_start && to == buf_end && now != 0 {
             self.full_copied_at.fetch_max(now, Ordering::Release);
+        } else if now != 0 {
+            self.note_clean_span(from, to, now);
         }
         if crate::watch::light() {
             // All of the range is in the copy as of this asking.

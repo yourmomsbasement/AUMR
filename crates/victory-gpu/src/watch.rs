@@ -57,10 +57,12 @@ fn parts_on() -> bool {
 /// Lock-free 64 KiB page-granularity upper bound on the latest asking that
 /// wrote any page (`page & PAGE_MAX_MASK`). Updated monotonically in
 /// [`Journal::note`], the sole mutator of `Journal::written`.
-const PAGE_MAX_SLOTS: usize = 8192;
+const PAGE_MAX_SLOTS: usize = 65536;
 const PAGE_MAX_MASK: usize = PAGE_MAX_SLOTS - 1;
 static PAGE_MAX_WRITE: [std::sync::atomic::AtomicU64; PAGE_MAX_SLOTS] =
     [const { std::sync::atomic::AtomicU64::new(0) }; PAGE_MAX_SLOTS];
+/// Global upper bound on the latest asking that wrote any page in `Journal::note`.
+static GLOBAL_MAX_WRITE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Lock-free mirror of `Journal::kept` so callers avoid building/sorting
 /// `ask_ahead` ranges while `ask_once` already stands.
@@ -111,6 +113,7 @@ impl Journal {
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         PAGE_MAX_WRITE[page & PAGE_MAX_MASK].fetch_max(now, std::sync::atomic::Ordering::Release);
+        GLOBAL_MAX_WRITE.fetch_max(now, std::sync::atomic::Ordering::Release);
         if victory_memory::PageStateMode::from_env().is_enabled() {
             victory_memory::global_page_table().on_cpu_write_page(
                 page as u64,
@@ -906,7 +909,12 @@ impl JournalRead<'_> {
     ///   `BTreeMap` traversal);
     /// - `None` if a bucket had a newer write or the range exceeds 32 pages
     ///   (caller falls back to [`Self::nothing_new_slow`]).
+    /// The asking number of the current `ask_once` snapshot (0 if none).
     #[inline]
+    pub(crate) fn ahead_asked(&self) -> u64 {
+        self.0.ahead_asked
+    }
+
     pub(crate) fn nothing_new_fast(&self, start: usize, end: usize, clean: u64) -> Option<bool> {
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
         let known = published(start, end);
@@ -917,12 +925,17 @@ impl JournalRead<'_> {
         if !known && !ahead_contains(&self.0.ahead, first, last) {
             return Some(false);
         }
-        if clean != 0 && last.saturating_sub(first) <= 64 {
-            let unchanged = (first..last).all(|p| {
-                PAGE_MAX_WRITE[p & PAGE_MAX_MASK].load(std::sync::atomic::Ordering::Acquire) <= clean
-            });
-            if unchanged {
+        if clean != 0 {
+            if GLOBAL_MAX_WRITE.load(std::sync::atomic::Ordering::Acquire) <= clean {
                 return Some(true);
+            }
+            if last.saturating_sub(first) <= 512 {
+                let unchanged = (first..last).all(|p| {
+                    PAGE_MAX_WRITE[p & PAGE_MAX_MASK].load(std::sync::atomic::Ordering::Acquire) <= clean
+                });
+                if unchanged {
+                    return Some(true);
+                }
             }
         }
         None
