@@ -432,11 +432,23 @@ fn next_asking() -> u64 {
     ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
 
+/// Whether [`Tracked::seen`] uses a flat page-indexed `Vec<u64>` instead of
+/// `BTreeMap<usize, u64>` (`VICTORY_FLAT_TRACKED=0`: legacy `BTreeMap`).
+fn flat_tracked_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FLAT_TRACKED").is_none_or(|v| v != "0"))
+}
+
+enum TrackedSeen {
+    Flat { base: usize, pages: Vec<u64> },
+    Map(BTreeMap<usize, u64>),
+}
+
 /// A title-memory range whose changed pages another subsystem needs to read.
 pub(crate) struct Tracked {
     start: usize,
     end: usize,
-    seen: Mutex<BTreeMap<usize, u64>>,
+    seen: Mutex<TrackedSeen>,
 }
 
 /// Tracks a runtime GPU-memory range, including physical-page views when
@@ -446,10 +458,17 @@ pub(crate) fn track(start: usize, len: usize, views: bool) -> Option<Tracked> {
     if len == 0 || writes(start, end, views).is_none() {
         return None;
     }
+    let seen = if flat_tracked_on() {
+        let base = start / PAGE;
+        let count = end.div_ceil(PAGE).saturating_sub(base);
+        TrackedSeen::Flat { base, pages: vec![0u64; count] }
+    } else {
+        TrackedSeen::Map(BTreeMap::new())
+    };
     Some(Tracked {
         start,
         end,
-        seen: Mutex::default(),
+        seen: Mutex::new(seen),
     })
 }
 
@@ -1245,20 +1264,46 @@ impl Tracked {
         let Some((_, pages)) = writes(from, to, true) else {
             return Vec::new();
         };
-        let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
         let mut new: Vec<(usize, u64)> = Vec::new();
-        for (page, write) in pages {
-            let last = seen.get(&page).copied();
-            if last.is_some_and(|last| last >= write) || (page * PAGE).max(from) >= ((page + 1) * PAGE).min(to) {
-                continue;
+        {
+            let mut seen = self.seen.lock().unwrap_or_else(|e| e.into_inner());
+            match &mut *seen {
+                TrackedSeen::Flat { base, pages: seen_pages } => {
+                    let base = *base;
+                    for (page, write) in pages {
+                        let idx = page.wrapping_sub(base);
+                        let last = seen_pages.get(idx).copied().unwrap_or(0);
+                        if (last != 0 && last >= write) || (page * PAGE).max(from) >= ((page + 1) * PAGE).min(to) {
+                            continue;
+                        }
+                        if (page * PAGE).max(self.start) >= from
+                            && ((page + 1) * PAGE).min(self.end) <= to
+                            && let Some(slot) = seen_pages.get_mut(idx)
+                        {
+                            *slot = write;
+                        }
+                        new.push((page, last));
+                    }
+                }
+                TrackedSeen::Map(seen_map) => {
+                    for (page, write) in pages {
+                        let last = seen_map.get(&page).copied();
+                        if last.is_some_and(|last| last >= write) || (page * PAGE).max(from) >= ((page + 1) * PAGE).min(to) {
+                            continue;
+                        }
+                        // Keep partial pages dirty: the caller has not taken the rest.
+                        if (page * PAGE).max(self.start) >= from
+                            && ((page + 1) * PAGE).min(self.end) <= to
+                        {
+                            seen_map.insert(page, write);
+                        }
+                        new.push((page, last.unwrap_or(0)));
+                    }
+                }
             }
-            // Keep partial pages dirty: the caller has not taken the rest.
-            if (page * PAGE).max(self.start) >= from
-                && ((page + 1) * PAGE).min(self.end) <= to
-            {
-                seen.insert(page, write);
-            }
-            new.push((page, last.unwrap_or(0)));
+        }
+        if new.is_empty() {
+            return Vec::new();
         }
         // Of a page taken before, the parts written since, where they are
         // known (`VICTORY_TAKE_PARTS=0`: the page).
