@@ -6319,8 +6319,27 @@ impl Host {
             LINE_MOVED.notify_one();
         }
         drop(submitted);
-        let _landing = crate::timeline::span("landed lists reset and given back");
-        land();
+        static ASYNC_RECYCLE: OnceLock<bool> = OnceLock::new();
+        let async_recycle = *ASYNC_RECYCLE
+            .get_or_init(|| std::env::var_os("VICTORY_ASYNC_RECYCLE").is_none_or(|v| v != "0"));
+        if async_recycle {
+            let need_help = {
+                let mut l = line();
+                let n = l.landed.len();
+                if n > bury_lag() as usize {
+                    l.poke = true;
+                }
+                n > 64
+            };
+            LINE_MOVED.notify_one();
+            if need_help {
+                let _landing = crate::timeline::span("landed lists reset and given back");
+                land();
+            }
+        } else {
+            let _landing = crate::timeline::span("landed lists reset and given back");
+            land();
+        }
         AFTER_SEND.fetch_add(after.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
