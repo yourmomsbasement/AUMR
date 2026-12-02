@@ -7197,11 +7197,21 @@ pub(crate) mod copy_batch {
 
     /// The most copies in one call.
     const MOST: usize = 1024;
+    static ONES: [u32; MOST] = [1u32; MOST];
+
+    /// Whether `copy_batch` stores `D3D12_CPU_DESCRIPTOR_HANDLE` arrays directly
+    /// and reuses them without per-table `Vec` allocations or 4 KiB stack fills
+    /// (`VICTORY_FAST_COPY_BATCH=0`: legacy per-call `Vec::collect` path).
+    fn fast_copy_batch_on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_FAST_COPY_BATCH").is_none_or(|v| v != "0"))
+    }
 
     thread_local! {
         /// Whether a table is being made, and its copies (destination,
-        /// source); the vector is kept from table to table.
-        static BATCH: RefCell<(bool, Vec<(usize, usize)>)> = const { RefCell::new((false, Vec::new())) };
+        /// source); the vectors are kept from table to table.
+        static BATCH: RefCell<(bool, Vec<D3D12_CPU_DESCRIPTOR_HANDLE>, Vec<D3D12_CPU_DESCRIPTOR_HANDLE>)> =
+            const { RefCell::new((false, Vec::new(), Vec::new())) };
         /// While a table is made: what its slots let go of, retired together
         /// at its end (one lock of the retired line for the table, not one
         /// for each of its entries: 71,000 a frame, run keep-timing).
@@ -7268,6 +7278,7 @@ pub(crate) mod copy_batch {
                 let mut b = b.borrow_mut();
                 b.0 = true;
                 b.1.clear();
+                b.2.clear();
             });
         }
     }
@@ -7277,7 +7288,8 @@ pub(crate) mod copy_batch {
         BATCH.with(|b| {
             let mut b = b.borrow_mut();
             if b.0 {
-                b.1.push((dst.ptr, src.ptr));
+                b.1.push(dst);
+                b.2.push(src);
             }
             b.0
         })
@@ -7286,15 +7298,41 @@ pub(crate) mod copy_batch {
     /// The table is made: its copies are done, and copies go one by one
     /// again.
     pub(crate) fn end() {
-        let copies = BATCH.with(|b| {
-            let mut b = b.borrow_mut();
-            b.0 = false;
-            std::mem::take(&mut b.1)
-        });
-        if !copies.is_empty()
-            && let Some(host) = crate::host::host()
-        {
-            do_copies(&host.device, &copies);
+        if fast_copy_batch_on() {
+            BATCH.with(|b| {
+                let mut b = b.borrow_mut();
+                b.0 = false;
+                if !b.1.is_empty()
+                    && let Some(host) = crate::host::host()
+                {
+                    do_copies_fast(&host.device, &b.1, &b.2);
+                }
+                b.1.clear();
+                b.2.clear();
+            });
+        } else {
+            let (dst, src) = BATCH.with(|b| {
+                let mut b = b.borrow_mut();
+                b.0 = false;
+                (std::mem::take(&mut b.1), std::mem::take(&mut b.2))
+            });
+            if !dst.is_empty()
+                && let Some(host) = crate::host::host()
+            {
+                let pairs: Vec<(usize, usize)> = dst.iter().zip(&src).map(|(d, s)| (d.ptr, s.ptr)).collect();
+                do_copies(&host.device, &pairs);
+            }
+            BATCH.with(|b| {
+                let mut b = b.borrow_mut();
+                if b.1.capacity() < dst.capacity() {
+                    b.1 = dst;
+                    b.1.clear();
+                }
+                if b.2.capacity() < src.capacity() {
+                    b.2 = src;
+                    b.2.clear();
+                }
+            });
         }
         // Inside [`retiring_together`] what the table let go of waits for its
         // end (a piece of a list: some 310 a frame, against 11,000 tables, each
@@ -7303,7 +7341,9 @@ pub(crate) mod copy_batch {
         if !TOGETHER.with(std::cell::Cell::get) {
             // (Taken out of the cell first: retiring may drop resources.)
             let mut retiring = RETIRING.with(|r| std::mem::take(&mut *r.borrow_mut()));
-            crate::host::retire_resources(&mut retiring);
+            if !retiring.is_empty() {
+                crate::host::retire_resources(&mut retiring);
+            }
             RETIRING.with(|r| {
                 let mut r = r.borrow_mut();
                 if r.capacity() < retiring.capacity() {
@@ -7311,19 +7351,43 @@ pub(crate) mod copy_batch {
                 }
             });
         }
-        BATCH.with(|b| {
-            let mut b = b.borrow_mut();
-            if b.1.capacity() < copies.capacity() {
-                b.1 = copies;
-                b.1.clear();
+    }
+
+    fn do_copies_fast(
+        device: &windows::Win32::Graphics::Direct3D12::ID3D12Device,
+        dst: &[D3D12_CPU_DESCRIPTOR_HANDLE],
+        src: &[D3D12_CPU_DESCRIPTOR_HANDLE],
+    ) {
+        if dst.len() == 1 {
+            // SAFETY: live CPU descriptor handles of views, one descriptor.
+            unsafe {
+                device.CopyDescriptorsSimple(1, dst[0], src[0], D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
             }
-        });
+            return;
+        }
+        let mut off = 0;
+        while off < dst.len() {
+            let n = (dst.len() - off).min(MOST);
+            // SAFETY: live CPU descriptor handles of views (destinations of
+            // our heaps, sources of this thread's), one descriptor each.
+            unsafe {
+                device.CopyDescriptors(
+                    n as u32,
+                    dst[off..].as_ptr(),
+                    Some(ONES.as_ptr()),
+                    n as u32,
+                    src[off..].as_ptr(),
+                    Some(ONES.as_ptr()),
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+            }
+            off += n;
+        }
     }
 
     /// `copies` (destination, source; one descriptor each) in as few calls
     /// as there are [`MOST`] of them.
     pub(super) fn do_copies(device: &windows::Win32::Graphics::Direct3D12::ID3D12Device, copies: &[(usize, usize)]) {
-        let ones = [1u32; MOST];
         for chunk in copies.chunks(MOST) {
             let dst: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = chunk.iter().map(|&(d, _)| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: d }).collect();
             let src: Vec<D3D12_CPU_DESCRIPTOR_HANDLE> = chunk.iter().map(|&(_, s)| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: s }).collect();
@@ -7334,10 +7398,10 @@ pub(crate) mod copy_batch {
                 device.CopyDescriptors(
                     n,
                     dst.as_ptr(),
-                    Some(ones.as_ptr()),
+                    Some(ONES.as_ptr()),
                     n,
                     src.as_ptr(),
-                    Some(ones.as_ptr()),
+                    Some(ONES.as_ptr()),
                     D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
                 );
             }
