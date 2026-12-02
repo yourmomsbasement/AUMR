@@ -2398,6 +2398,29 @@ pub(crate) fn lazy_readback_on() -> bool {
 /// Phase 4 telemetry: `[skipped_ranges, skipped_bytes]`.
 pub(crate) static LAZY_READBACK_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
+/// Phase 4 DMC GPU-side patch & merge switch (`VICTORY_GPU_PATCH_MERGE=1`, default off):
+/// keeps large non-coherent card-backed GPU-written buffers (e.g. the 174 MiB shared ring)
+/// `GpuAuthoritative` on the card without eager `relay_card_back` download, and switches
+/// their CPU refreshes to `changes_only` delta-run patching onto the GPU buffer.
+pub(crate) fn gpu_patch_merge_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_GPU_PATCH_MERGE").is_some_and(|v| v == "1"))
+}
+
+fn gpu_patch_merge_min_bytes() -> u64 {
+    static MIN: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MIN.get_or_init(|| {
+        std::env::var("VICTORY_GPU_PATCH_MERGE_MIN_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(32)
+            << 20
+    })
+}
+
+/// Phase 4 DMC GPU patch-merge telemetry: `[kept_ranges, kept_bytes]`.
+pub(crate) static GPU_PATCH_MERGE_STATS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
 /// Whether what shaders write into copies in the card's memory of
 /// write-combined title memory stays on the card and is not compared,
 /// fetched and merged into title memory (`VICTORY_WC_NO_BACK=1`; off by
@@ -3632,6 +3655,24 @@ impl Shadow {
                 }
                 return;
             }
+        }
+        // Phase 4 DMC (`VICTORY_GPU_PATCH_MERGE=1`, default off): keep large non-coherent
+        // card-backed buffers (e.g. the 174 MiB shared ring) GPU-authoritative without eager
+        // `relay_card_back` downloads; CPU refreshes use the fast AVX2 diff-copy path
+        // (`Shadow::copy` with `VICTORY_SKIP_UNCHANGED_UPLOAD`) to patch only mutated spans.
+        if gpu_patch_merge_on()
+            && self.card.is_some()
+            && self.len >= gpu_patch_merge_min_bytes()
+            && (props & (memory_props::GPU_COHERENT | memory_props::GPU_NOCACHE)) == 0
+        {
+            self.written.store(true, Ordering::Relaxed);
+            let bytes = len.min(self.left(address));
+            GPU_PATCH_MERGE_STATS[0].fetch_add(1, Ordering::Relaxed);
+            GPU_PATCH_MERGE_STATS[1].fetch_add(bytes, Ordering::Relaxed);
+            if victory_memory::PageStateMode::from_env().is_enabled() {
+                victory_memory::global_page_table().on_gpu_upload(address, bytes);
+            }
+            return;
         }
         self.written.store(true, Ordering::Relaxed);
         let len = len.min(self.left(address));

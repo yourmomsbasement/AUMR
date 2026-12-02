@@ -329,6 +329,15 @@ fn update_memory_ledger() {
             );
         }
     }
+    if tick.is_multiple_of(10) && crate::shadow::gpu_patch_merge_on() {
+        let ranges = crate::shadow::GPU_PATCH_MERGE_STATS[0].load(Ordering::Relaxed);
+        let bytes = crate::shadow::GPU_PATCH_MERGE_STATS[1].load(Ordering::Relaxed);
+        tracing::info!(
+            kept_ranges = ranges,
+            kept_mib = bytes >> 20,
+            "Phase 4 DMC GPU patch-merge telemetry"
+        );
+    }
     if tick.is_multiple_of(10) && crate::shadow::lazy_readback_on() {
         let ranges = crate::shadow::LAZY_READBACK_STATS[0].load(Ordering::Relaxed);
         let bytes = crate::shadow::LAZY_READBACK_STATS[1].load(Ordering::Relaxed);
