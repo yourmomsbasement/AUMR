@@ -53,6 +53,24 @@ pub fn run(
     if execute {
         check_cpu_features()?;
     }
+    if let Some(secs) = std::env::var("VICTORY_EXIT_AFTER_S")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&s| s > 0)
+    {
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            #[cfg(feature = "pgo-flush")]
+            {
+                unsafe extern "C" {
+                    fn __llvm_profile_write_file() -> i32;
+                }
+                // SAFETY: linked by rustc when built with `-C profile-generate`.
+                let _ = unsafe { __llvm_profile_write_file() };
+            }
+            std::process::exit(0);
+        });
+    }
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;

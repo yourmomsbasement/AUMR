@@ -31,6 +31,8 @@ diagnostics = [
     "victory-loader/diagnostics",
     "victory-shader/diagnostics",
 ]
+# Explicitly flush LLVM PGO counters before clean exit (`VICTORY_EXIT_AFTER_S`).
+pgo-flush = []
 
 [lints]
 workspace = true
