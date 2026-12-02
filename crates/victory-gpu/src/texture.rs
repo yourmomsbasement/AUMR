@@ -709,11 +709,84 @@ fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_ONCE").is_none_or(|v| v != "0"))
 }
 
+/// Whether [`digest`] uses the 4-lane hardware AES-NI SIMD path on x86_64
+/// (`VICTORY_SIMD_DIGEST=0`: legacy scalar 4-lane folded-multiply digest).
+fn simd_digest_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            std::env::var_os("VICTORY_SIMD_DIGEST").is_none_or(|v| v != "0")
+                && std::arch::is_x86_feature_detected!("aes")
+                && std::arch::is_x86_feature_detected!("sse2")
+        }
+        #[cfg(not(target_arch = "x86_64"))]
+        {
+            false
+        }
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "aes,sse2")]
+unsafe fn digest_aes(bytes: &[u8]) -> Digest {
+    use std::arch::x86_64::{
+        __m128i, _mm_aesenc_si128, _mm_loadu_si128, _mm_set_epi64x, _mm_storeu_si128, _mm_xor_si128,
+    };
+    let mut acc0 = _mm_set_epi64x(0xa076_1d64_78bd_642fu64 as i64, 0xe703_7ed1_a0b4_28dbu64 as i64);
+    let mut acc1 = _mm_set_epi64x(0x8ebc_6af0_9c88_c6e3u64 as i64, 0x5899_65cc_7537_4cc3u64 as i64);
+    let mut acc2 = _mm_set_epi64x(0x1d8e_4e27_c47d_124fu64 as i64, 0xeb44_acca_b455_d165u64 as i64);
+    let mut acc3 = _mm_set_epi64x(0x9e37_79b9_7f4a_7c15u64 as i64, 0xc2b2_ae3d_27d4_eb4fu64 as i64);
+
+    let mut ptr = bytes.as_ptr();
+    let mut rem = bytes.len();
+    while rem >= 64 {
+        // SAFETY: `rem >= 64` guarantees 64 readable bytes at `ptr`.
+        unsafe {
+            acc0 = _mm_aesenc_si128(acc0, _mm_loadu_si128(ptr.cast::<__m128i>()));
+            acc1 = _mm_aesenc_si128(acc1, _mm_loadu_si128(ptr.add(16).cast::<__m128i>()));
+            acc2 = _mm_aesenc_si128(acc2, _mm_loadu_si128(ptr.add(32).cast::<__m128i>()));
+            acc3 = _mm_aesenc_si128(acc3, _mm_loadu_si128(ptr.add(48).cast::<__m128i>()));
+            ptr = ptr.add(64);
+        }
+        rem -= 64;
+    }
+    let mut tail = [0u8; 64];
+    if rem > 0 {
+        // SAFETY: `rem < 64` remaining bytes at `ptr`.
+        unsafe { std::ptr::copy_nonoverlapping(ptr, tail.as_mut_ptr(), rem) };
+    }
+    let tp = tail.as_ptr();
+    // SAFETY: `tail` is 64 bytes on the stack.
+    unsafe {
+        acc0 = _mm_aesenc_si128(acc0, _mm_loadu_si128(tp.cast::<__m128i>()));
+        acc1 = _mm_aesenc_si128(acc1, _mm_loadu_si128(tp.add(16).cast::<__m128i>()));
+        acc2 = _mm_aesenc_si128(acc2, _mm_loadu_si128(tp.add(32).cast::<__m128i>()));
+        acc3 = _mm_aesenc_si128(acc3, _mm_loadu_si128(tp.add(48).cast::<__m128i>()));
+    }
+    let len_key = _mm_set_epi64x(0x9e37_79b9_7f4a_7c15u64 as i64, bytes.len() as i64);
+    let mix01 = _mm_aesenc_si128(_mm_xor_si128(acc0, len_key), acc1);
+    let mix23 = _mm_aesenc_si128(_mm_xor_si128(acc2, len_key), acc3);
+    let mut out = _mm_aesenc_si128(mix01, mix23);
+    out = _mm_aesenc_si128(out, len_key);
+    out = _mm_aesenc_si128(out, _mm_xor_si128(acc0, acc3));
+    let mut raw = [0u8; 16];
+    // SAFETY: `raw` is 16 bytes on the stack.
+    unsafe { _mm_storeu_si128(raw.as_mut_ptr().cast::<__m128i>(), out) };
+    Digest(u128::from_le_bytes(raw))
+}
+
 /// A 128-bit digest of `bytes`, to tell a texture's memory changed: four
-/// lanes of folded multiplications over 64 bytes at a time. (Not a
-/// cryptographic one, which took 0.27 ms a megabyte, four times the detiling
-/// it was to spare; nobody makes up textures to collide.)
+/// lanes of folded multiplications over 64 bytes at a time (or hardware AES-NI
+/// when `VICTORY_SIMD_DIGEST` is on). (Not a cryptographic one, which took
+/// 0.27 ms a megabyte, four times the detiling it was to spare; nobody makes
+/// up textures to collide.)
 pub(crate) fn digest(bytes: &[u8]) -> Digest {
+    #[cfg(target_arch = "x86_64")]
+    if simd_digest_on() {
+        // SAFETY: `simd_digest_on()` verified AES-NI + SSE2 support.
+        return unsafe { digest_aes(bytes) };
+    }
     const K: [u64; 8] = [
         0xa076_1d64_78bd_642f,
         0xe703_7ed1_a0b4_28db,
