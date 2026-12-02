@@ -707,6 +707,42 @@ pub(crate) fn wrote(at: usize, len: usize) {
     }
 }
 
+/// Batched version of [`wrote`]: acquires `JOURNAL` once and deduplicates repeated
+/// tiny writes hitting the same 64 KiB page (`VICTORY_BATCH_COPY_WATCH`, default on).
+pub(crate) fn wrote_batch(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() {
+        return;
+    }
+    let mut j = journal_mut();
+    if !j.kept {
+        return;
+    }
+    let now = next_asking();
+    j.ahead_asked = now;
+    let mut last_page = usize::MAX;
+    for &(at, len) in ranges {
+        if len == 0 {
+            continue;
+        }
+        let first = at / PAGE;
+        let end = at.saturating_add(len).div_ceil(PAGE);
+        if first == last_page && end == first + 1 {
+            continue;
+        }
+        for page in first..end {
+            if page != last_page {
+                j.note(page, WHOLE, now);
+                last_page = page;
+            }
+        }
+        for (_, others) in elsewhere(at, len) {
+            for other in others {
+                j.note(other / PAGE, WHOLE, now);
+            }
+        }
+    }
+}
+
 /// The blocks of `[at, at + len)` whose pages the title shows at other
 /// addresses too, and there.
 fn elsewhere(at: usize, len: usize) -> Vec<(usize, Vec<usize>)> {

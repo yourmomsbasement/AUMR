@@ -8761,19 +8761,56 @@ impl HostList {
         // The time and the bytes of the copies and fills, some 13,000 a
         // frame between 20,000 refreshes: summed here and added once.
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
+        static BATCH_COPY_WATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        let batch_watch = *BATCH_COPY_WATCH
+            .get_or_init(|| std::env::var_os("VICTORY_BATCH_COPY_WATCH").is_none_or(|v| v != "0"));
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
+        let mut pending_wrote: Vec<(usize, usize)> = Vec::new();
+        let mut copy_run_start: Option<std::time::Instant> = None;
+        let flush_pending_wrote = |pending: &mut Vec<(usize, usize)>,
+                                   run_start: &mut Option<std::time::Instant>,
+                                   us: &mut std::time::Duration| {
+            if !pending.is_empty() {
+                crate::watch::wrote_batch(pending);
+                pending.clear();
+            }
+            if let Some(s) = run_start.take() {
+                *us += s.elapsed();
+            }
+        };
         for (i, step) in self.deferred().copies.iter().enumerate() {
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
             }
+            if !matches!(step, Step::Copy(..)) {
+                flush_pending_wrote(&mut pending_wrote, &mut copy_run_start, &mut us);
+            }
             let (started, copied) = match step {
                 &Step::Copy(dst, src, len) => {
-                    let started = std::time::Instant::now();
                     #[cfg(feature = "diagnostics")]
                     {
                         copies += 1;
                     }
+                    if batch_watch {
+                        if copy_run_start.is_none() {
+                            copy_run_start = Some(std::time::Instant::now());
+                            batch.fill();
+                            batch.title_written();
+                        }
+                        if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
+                            crate::heap_marks::prep_wrote();
+                        }
+                        crate::port::copied(dst, src, len);
+                        copy_mapped(dst as *mut u8, src as *const u8, len, true);
+                        pending_wrote.push((dst, len));
+                        if send::own() {
+                            crate::shadow::send_copied(dst, len);
+                        }
+                        bytes += len as u64;
+                        continue;
+                    }
+                    let started = std::time::Instant::now();
                     batch.fill();
                     batch.title_written();
                     // Into a heap's records: the rounds asked for earlier
@@ -8893,6 +8930,7 @@ impl HostList {
             us += started.elapsed();
             bytes += copied as u64;
         }
+        flush_pending_wrote(&mut pending_wrote, &mut copy_run_start, &mut us);
         PREPARING[0].fetch_add(us.as_micros() as u64, Ordering::Relaxed);
         PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
         SPLIT[7].fetch_add(us.as_nanos() as u64, Ordering::Relaxed);

@@ -44,9 +44,15 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_UPLOAD_AHEAD", "1"),
     ("VICTORY_SHOW_AFTER", "1"),
     ("VICTORY_MAP_THREADS", "1"),
-    // Shader writes into big write-combined copies stay on the card
+    // Shader writes into write-combined copies stay on the card
     ("VICTORY_WC_NO_BACK", "1"),
-    ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),
+    ("VICTORY_WC_NO_BACK_MIN_KB", "0"),
+    // Memory runtime & Directional Memory Coherency (DMC)
+    ("VICTORY_MEM_POLICY", "low-memory"),
+    ("VICTORY_RECLAIM", "1"),
+    ("VICTORY_SHADOW_ELIM", "1"),
+    ("VICTORY_GPU_PATCH_MERGE", "1"),
+    ("VICTORY_HOOK_CLFLUSH", "1"),
     // The title's page-mapping copies kept without Windows views
     ("VICTORY_SOFT_VIEWS", "copies"),
     // Textures
