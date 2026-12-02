@@ -3911,6 +3911,31 @@ impl HostHeap {
     /// if it changed since, and returns the view recorded there. Buffer
     /// views are made only for draws (`for_draw`), which also copy their
     /// data: a host copy of a buffer is made on first use.
+    /// Returns the descriptor's non-zero `(generation << 32 | i)` key if the title
+    /// slot holds a valid `VIEW_TAG` record and `self.quick[index]` already matches it.
+    /// Zero locks, zero `views_read()` RWLock acquisition, zero `View::clone`.
+    #[inline]
+    pub(crate) fn quick_key_at(&self, index: u32, handle: u64) -> Option<u64> {
+        if index >= self.count || !quick_mirror() {
+            return None;
+        }
+        // SAFETY: the handle is a descriptor slot in title memory.
+        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        if tag != VIEW_TAG {
+            return None;
+        }
+        let key = u64::from(generation) << 32 | u64::from(i);
+        if self
+            .quick
+            .get(index as usize)
+            .is_some_and(|k| k.load(std::sync::atomic::Ordering::Acquire) == key)
+        {
+            Some(key)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn mirror(&self, index: u32, handle: u64, for_draw: bool) -> Option<View> {
         if index >= self.count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the

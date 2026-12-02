@@ -543,6 +543,9 @@ pub(crate) struct State {
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
     fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Direct (non-snapshot, non-UAV) table entries already mirrored and made
+    /// readable at the current list epoch: (handle, kind) → (descriptor_key, list_epoch, depth_handle).
+    direct_ready: std::collections::HashMap<(u64, u8), (u64, u64, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
@@ -590,6 +593,7 @@ impl State {
             crate::descriptor::release_dynamic(heap, id, first, n);
         }
         self.fresh_tables.clear();
+        self.direct_ready.clear();
         self.recording = 0;
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
@@ -4517,7 +4521,7 @@ impl State {
         }
     }
 
-    fn table_entry(&self, list: &HostList, u: &UsedResource, compute: bool) {
+    fn table_entry(&mut self, list: &HostList, u: &UsedResource, compute: bool) {
         let Some(Root::Table(table)) = self.roots_ref(compute).get(usize::from(u.slot)) else {
             return;
         };
@@ -4528,6 +4532,20 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
+        let kind_tag = match u.kind {
+            ResourceType::Srv => 1u8,
+            ResourceType::Cbv => 2u8,
+            ResourceType::Sampler => 3u8,
+            _ => 0u8,
+        };
+        let cacheable = kind_tag != 0 && crate::toggled!("VICTORY_CACHE_DIRECT_TABLES");
+        if cacheable
+            && let Some(key) = host.quick_key_at(index, handle)
+            && self.direct_ready.get(&(handle, kind_tag))
+                == Some(&(key, list.epoch(), self.depth_handle))
+        {
+            return;
+        }
         if let Some(view) = host.mirror(index, handle, true) {
             readable(list, u.kind, &view);
             // Up to date by this draw: not the texture pass's to make.
@@ -4535,6 +4553,12 @@ impl State {
                 host.texture_slot_tabled(index, true);
             } else {
                 host.slot_tabled(index);
+            }
+            if cacheable
+                && let Some(key) = host.quick_key_at(index, handle)
+            {
+                self.direct_ready
+                    .insert((handle, kind_tag), (key, list.epoch(), self.depth_handle));
             }
         }
     }
