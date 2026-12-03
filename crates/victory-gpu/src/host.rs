@@ -2991,6 +2991,9 @@ impl CardPlan {
 struct CardPlan {
     _timings: [Option<gpu_samples::Sample>; 3],
     ranges: Vec<CardRange>,
+    /// The sync list (CPU-to-VRAM uploads + hashes), prepended to the submission's lists
+    /// when `VICTORY_BATCH_CARD_EXEC` is on.
+    sync: Option<ID3D12CommandList>,
     /// The compare, run after the submission's lists.
     check: Option<ID3D12CommandList>,
     /// The copies whose card side was brought up to date, alive until the
@@ -5447,6 +5450,8 @@ impl Host {
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
         timer.next(crate::draw::phase::SEND_TAKE);
+        let mut sync_cmd: Option<ID3D12CommandList> = None;
+        let batch_exec = crate::toggled!("VICTORY_BATCH_CARD_EXEC");
         if !dirty.is_empty() {
             let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list to bring host copies in the card's memory up to date"));
@@ -5457,7 +5462,7 @@ impl Host {
             // submission that was waited for, and came back after that);
             // live buffers, and the ranges lie in them.
             let recorded = unsafe {
-                (|| -> windows::core::Result<()> {
+                (|| -> windows::core::Result<Option<ID3D12CommandList>> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
                     timings[0] = gpu_samples::begin(0, list);
@@ -5546,13 +5551,20 @@ impl Host {
                     timer.next(crate::draw::phase::SEND_PASSES);
                     if let Some(s) = &timings[1] { s.end(list); }
                     list.Close()?;
-                    self.queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    let cmd: ID3D12CommandList = list.cast()?;
+                    let out = if batch_exec {
+                        Some(cmd)
+                    } else {
+                        self.queue.ExecuteCommandLists(&[Some(cmd)]);
+                        None
+                    };
                     timer.next(crate::draw::phase::SEND_CLOSE_EXECUTE);
-                    Ok(())
+                    Ok(out)
                 })()
             };
-            if let Err(e) = recorded {
-                fail(format_args!("host copies in the card's memory could not be brought up to date ({e})"));
+            match recorded {
+                Ok(cmd) => sync_cmd = cmd,
+                Err(e) => fail(format_args!("host copies in the card's memory could not be brought up to date ({e})")),
             }
             used.push((false, sync));
         }
@@ -5561,6 +5573,7 @@ impl Host {
         let mut plan = CardPlan {
             _timings: timings,
             ranges: Vec::new(),
+            sync: sync_cmd,
             check: None,
             _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
             lists: used,
@@ -7039,6 +7052,10 @@ impl Host {
         for (shadow, at, bytes) in batch.placed.drain(..) {
             shadow.placed_copy(at, &bytes);
         }
+        if let Some(sync) = card.as_ref().and_then(|c| c.sync.clone()) {
+            lists.insert(0, Some(sync));
+            firsts.iter_mut().for_each(|first| *first += 1);
+        }
         if let Some(check) = card.as_ref().and_then(|c| c.check.clone()) {
             lists.push(Some(check));
         }
@@ -8223,7 +8240,11 @@ impl HostList {
         }
         barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
             let real = copy.state.swap(*last, Ordering::Relaxed);
-            let real = copying.get(key).copied().unwrap_or(real);
+            let real = if copying.is_empty() {
+                real
+            } else {
+                copying.get(key).copied().unwrap_or(real)
+            };
             (real != *first)
                 .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
         }));
@@ -9903,8 +9924,12 @@ impl Batch {
         const FEW: usize = 256;
         let mut spans = spans;
         let fast = crate::watch::fast_refresh();
+        let parallel_fast = fast
+            && spans.len() >= 512
+            && crate::watch::is_kept()
+            && crate::toggled!("VICTORY_PARALLEL_FAST_REFRESH");
         let many = !fast && spans.len() > FEW;
-        if fast || !many {
+        if (fast && !parallel_fast) || !many && !parallel_fast {
             let all = spans.len();
             let j = crate::watch::journal_read();
             spans.retain(|(shadow, from, to)| !shadow.nothing_new_in(&j, *from, *to - *from));
@@ -9918,7 +9943,45 @@ impl Batch {
         }
         let total = spans.len() + due.len();
         if total > 0 {
-            if fast && total < 4 {
+            if parallel_fast {
+                // Coarse parallel scan + update in a single `wide_each` wave:
+                // 8 coarse chunks avoid both single-threaded 11K-span filtering
+                // and 700-task fine-grained chunk dispatch overhead.
+                const PARTS: usize = 8;
+                let chunk = spans.len().div_ceil(PARTS).max(1);
+                let parts = spans.len().div_ceil(chunk);
+                FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
+                let next_due = std::sync::atomic::AtomicUsize::new(0);
+                let total_work = parts.max(due.len().min(PARTS));
+                crate::shadow::wide_each(total_work, move |i| {
+                    loop {
+                        let idx = next_due.fetch_add(1, Ordering::Relaxed);
+                        if idx >= due.len() {
+                            break;
+                        }
+                        due[idx].refresh();
+                    }
+                    if i >= parts {
+                        return;
+                    }
+                    let base = i * chunk;
+                    let end = (base + chunk).min(spans.len());
+                    let mut j = Some(crate::watch::journal_read());
+                    let mut skipped = 0u64;
+                    for (shadow, from, to) in &spans[base..end] {
+                        let jr = j.get_or_insert_with(crate::watch::journal_read);
+                        if shadow.nothing_new_in(jr, *from, *to - *from) {
+                            skipped += 1;
+                            continue;
+                        }
+                        j = None;
+                        Self::update(shadow, *from, *to);
+                    }
+                    if skipped > 0 {
+                        FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+                    }
+                });
+            } else if fast && total < 4 {
                 for staging in &due {
                     staging.refresh();
                 }
