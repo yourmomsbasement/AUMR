@@ -1172,12 +1172,42 @@ fn host_texture_left_out() {
     });
 }
 
+/// Whether `TextureQueue::due_and_census` uses the `(due_frame, slot)` index
+/// and incremental census counters (`VICTORY_DUE_INDEX=0`: legacy full scan).
+fn due_index_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_DUE_INDEX").is_none_or(|v| v != "0"))
+}
+
+/// Which census bucket a `Waiting` entry belongs to:
+/// `0` = none, `1` = `c[2]` (looks > 0), `2` = `c[3]` (mapped > 0), `3` = `c[5]` (again).
+#[inline]
+fn waiting_bucket(w: &Waiting) -> u8 {
+    if w.mapped > 0 {
+        2
+    } else if w.checked.2 != 0 {
+        3
+    } else if w.looks > 0 {
+        1
+    } else {
+        0
+    }
+}
+
 /// The queue of title slots whose texture view waits to be brought up to
 /// date for shaders that pick textures by index: which are due, and in
 /// which order (no host heap needed, so it is tested without one).
 #[derive(Default)]
 pub(crate) struct TextureQueue {
-    slots: std::collections::BTreeMap<u32, Waiting>,
+    slots: std::collections::HashMap<u32, Waiting, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Slots ordered by `(due_frame, slot_index)` so `due_and_census(frame)`
+    /// visits only entries with `due <= frame` instead of scanning all 40,000+
+    /// future-due entries while holding the queue mutex.
+    by_due: std::collections::BTreeSet<(u64, u32)>,
+    /// Incremental census counts matching `c[2]`, `c[3]`, `c[5]`.
+    n_looks: u64,
+    n_mapped: u64,
+    n_again: u64,
     writes: u64,
     /// Slots held back because the card had no room for the host copy
     /// they need ([`TextureQueue::hold`]), each with the write it was
@@ -1194,19 +1224,72 @@ impl TextureQueue {
         TextureQueue { marks, ..Default::default() }
     }
 
+    #[inline]
+    fn add_census(&mut self, w: &Waiting) {
+        match waiting_bucket(w) {
+            1 => self.n_looks += 1,
+            2 => self.n_mapped += 1,
+            3 => self.n_again += 1,
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn sub_census(&mut self, w: &Waiting) {
+        match waiting_bucket(w) {
+            1 => self.n_looks -= 1,
+            2 => self.n_mapped -= 1,
+            3 => self.n_again -= 1,
+            _ => {}
+        }
+    }
+
     /// Slot `index` holds `waiting` now.
     fn put(&mut self, index: u32, waiting: Waiting) {
         self.marks.set(index, waiting.write);
-        self.slots.insert(index, waiting);
+        let new_due = waiting.due;
+        self.add_census(&waiting);
+        if let Some(prev) = self.slots.insert(index, waiting) {
+            self.sub_census(&prev);
+            if prev.due != new_due {
+                self.by_due.remove(&(prev.due, index));
+                self.by_due.insert((new_due, index));
+            }
+        } else {
+            self.by_due.insert((new_due, index));
+        }
     }
 
     /// Slot `index` leaves the queue; whether it was there.
     fn take_out(&mut self, index: u32) -> bool {
-        let was = self.slots.remove(&index).is_some();
-        if was {
+        if let Some(prev) = self.slots.remove(&index) {
+            self.sub_census(&prev);
+            self.by_due.remove(&(prev.due, index));
             self.marks.set(index, 0);
+            true
+        } else {
+            false
         }
-        was
+    }
+
+    /// Mutates slot `index` if its write matches `write`, keeping `by_due`
+    /// and the incremental census counters synchronized.
+    fn update_same(&mut self, index: u32, write: u64, f: impl FnOnce(&mut Waiting)) -> bool {
+        let Some(w) = self.slots.get_mut(&index).filter(|w| w.write == write) else {
+            return false;
+        };
+        let old = *w;
+        f(w);
+        let new = *w;
+        if old.due != new.due {
+            self.by_due.remove(&(old.due, index));
+            self.by_due.insert((new.due, index));
+        }
+        if waiting_bucket(&old) != waiting_bucket(&new) {
+            self.sub_census(&old);
+            self.add_census(&new);
+        }
+        true
     }
 
     /// A texture view was written into slot `index` in `frame`, due from
@@ -1251,6 +1334,25 @@ impl TextureQueue {
     /// here, waited that long behind it (run timeline, 2026-11-26).
     fn due_and_census(&self, frame: u64) -> (Due, [u64; 6]) {
         let mut due = Due::default();
+        if due_index_on() {
+            let mut c = [self.slots.len() as u64, 0, self.n_looks, self.n_mapped, 0, self.n_again];
+            for &(_, index) in self.by_due.range(..=(frame, u32::MAX)) {
+                let Some(w) = self.slots.get(&index) else {
+                    continue;
+                };
+                let again = w.checked.2 != 0;
+                c[1] += 1;
+                if !again {
+                    c[4] = c[4].max(frame.saturating_sub(w.written));
+                }
+                if w.looks > 0 || w.mapped > 0 {
+                    due.again.push((w.written, index, w.write, Some(w.checked).filter(|c| c.2 != 0)));
+                } else {
+                    due.fresh.push((w.written, index, w.write));
+                }
+            }
+            return (due, c);
+        }
         let mut c = [self.slots.len() as u64, 0, 0, 0, 0, 0];
         for (&index, w) in &self.slots {
             let again = w.checked.2 != 0;
@@ -1356,10 +1458,10 @@ impl TextureQueue {
     /// Nothing to upload at slot `index` now: looked at again after 1, 2,
     /// 4, ... frames, at most `most`.
     fn later(&mut self, index: u32, write: u64, frame: u64, most: u64) {
-        if let Some(w) = self.same(index, write) {
+        self.update_same(index, write, |w| {
             w.due = frame + (1u64 << w.looks.min(16)).min(most.max(1));
             w.looks = w.looks.saturating_add(1);
-        }
+        });
     }
 
     /// The card has no room for the host copy slot `index` needs: it is
@@ -1373,8 +1475,7 @@ impl TextureQueue {
     /// to date, and the ones whose memory went, which is what lets host
     /// copies go and makes room.)
     fn hold(&mut self, index: u32, write: u64, due: u64) {
-        if let Some(w) = self.same(index, write) {
-            w.due = w.due.max(due);
+        if self.update_same(index, write, |w| w.due = w.due.max(due)) {
             self.held.insert(index, write);
         }
     }
@@ -1385,8 +1486,7 @@ impl TextureQueue {
         let held = std::mem::take(&mut self.held);
         let mut back = 0;
         for (index, write) in held {
-            if let Some(w) = self.same(index, write) {
-                w.due = w.due.min(frame);
+            if self.update_same(index, write, |w| w.due = w.due.min(frame)) {
                 back += 1;
             }
         }
@@ -1396,9 +1496,9 @@ impl TextureQueue {
     /// Slot `index` was uploaded with `mapped` bytes of its memory there,
     /// not all of it: looked at again from frame `due`.
     fn partly(&mut self, index: u32, write: u64, due: u64, mapped: u64) {
-        if let Some(w) = self.same(index, write) {
+        self.update_same(index, write, |w| {
             (w.due, w.looks, w.mapped) = (due, 0, mapped.max(1));
-        }
+        });
     }
 
     /// Slot `index` was uploaded whole from memory `at` (address, bytes)
@@ -1407,10 +1507,10 @@ impl TextureQueue {
     /// `looks`-th such look; `uploaded` is the upload's frame).
     #[allow(clippy::too_many_arguments)]
     fn recheck(&mut self, index: u32, write: u64, due: u64, at: (u64, u64), print: u64, looks: u8, uploaded: u64) {
-        if let Some(w) = self.same(index, write) {
+        self.update_same(index, write, |w| {
             (w.due, w.looks, w.mapped) = (due, 1, 0);
             w.checked = (at.0, at.1, print, looks, uploaded);
-        }
+        });
     }
 
     /// What [`TextureQueue::recheck`] noted of slot `index`, if it is
@@ -3493,91 +3593,98 @@ impl HostHeap {
                 views.buf_made.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
-            let in_tex = views.made.contains_key(&words);
-            let in_buf = !in_tex && views.buf_made.contains_key(&words);
-            let is_tex_slot = if in_tex {
-                true
-            } else if in_buf {
-                false
+            // Single-lookup fast path: avoid double/triple hashing (`contains_key` + `get_mut`)
+            // and avoid COM `AddRef`/`Release` when the target slot already holds the same resource.
+            if let Some(made) = views.made.get_mut(&words).or_else(|| views.buf_made.get_mut(&words)) {
+                if made.listed_recording != recording {
+                    made.listed.ready = (0, 0, false);
+                    made.listed.tabled = None;
+                    made.listed_recording = recording;
+                }
+                let (at, twin, stride_word, listed) = (made.at, made.twin, made.stride_word, made.listed);
+                let kept_ref = made.kept.as_ref();
+                let slot_at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.start + at as usize * views.step };
+                let slot_at1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.start + (at + 1) as usize * views.step };
+                mark.next(crate::draw::phase::L_LOOKUP);
+                self.copy_from(index, slot_at);
+                if twin && twins {
+                    self.copy_from(self.raw + index, slot_at1);
+                    self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.clear_twin(index);
+                }
+                self.write_stride(index, stride_word);
+                mark.next(crate::draw::phase::L_COPY);
+                self.keep_ref(index, kept_ref);
+                mark.next(crate::draw::phase::L_KEEP);
+                return Some(listed);
+            }
+            let view = super::view_at(words[1], words[2])?;
+            // (A constant buffer's bytes are copied for each draw.)
+            if matches!(view, View::Constant(..)) {
+                return None;
+            }
+            let tex = is_texture_view(&view);
+            let (map, base) = if tex {
+                (&mut views.made, 0u32)
             } else {
-                let view = super::view_at(words[1], words[2])?;
-                // (A constant buffer's bytes are copied for each draw.)
-                if matches!(view, View::Constant(..)) {
+                (&mut views.buf_made, ListViews::HALF)
+            };
+            if 2 * map.len() as u32 >= ListViews::HALF {
+                if persist_list_views() {
+                    copy_batch::flush();
+                    map.clear();
+                } else {
                     return None;
                 }
-                let tex = is_texture_view(&view);
-                let (map, base) = if tex {
-                    (&mut views.made, 0u32)
-                } else {
-                    (&mut views.buf_made, ListViews::HALF)
-                };
-                if 2 * map.len() as u32 >= ListViews::HALF {
-                    if persist_list_views() {
-                        copy_batch::flush();
-                        map.clear();
-                    } else {
-                        return None;
-                    }
-                }
-                let at = base + 2 * map.len() as u32;
-                let twin = twinned(&view);
-                let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
-                let stride_word = view_stride_word(&view);
-                let listed = Listed {
-                    kind: crate::draw::view_kind(&view),
-                    texture: tex,
-                    ready: (0, 0, false),
-                    tabled: None,
-                };
-                if persist_list_views() && kept.is_none() {
-                    // Never pin a null/unbacked placeholder descriptor across lists.
-                    // Flush before returning because `map` is not grown, so
-                    // the next entry in this table will reuse `views.slot(at)`.
-                    mark.next(crate::draw::phase::L_LOOKUP);
-                    self.copy_from(index, views.slot(at));
-                    if twin && twins {
-                        self.copy_from(self.raw + index, views.slot(at + 1));
-                        self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
-                    } else {
-                        self.clear_twin(index);
-                    }
-                    copy_batch::flush();
-                    self.write_stride(index, stride_word);
-                    mark.next(crate::draw::phase::L_COPY);
-                    self.keep(index, kept);
-                    mark.next(crate::draw::phase::L_KEEP);
-                    return Some(listed);
-                }
-                let target = if tex { &mut views.made } else { &mut views.buf_made };
-                target.insert(
-                    words,
-                    ListView { view, at, twin, stride_word, kept, listed, listed_recording: recording },
-                );
-                tex
-            };
-            let made = if is_tex_slot {
-                views.made.get_mut(&words)?
-            } else {
-                views.buf_made.get_mut(&words)?
-            };
-            if made.listed_recording != recording {
-                made.listed.ready = (0, 0, false);
-                made.listed.tabled = None;
-                made.listed_recording = recording;
             }
-            let (at, twin, stride_word, kept, listed) =
-                (made.at, made.twin, made.stride_word, made.kept.clone(), made.listed);
+            let at = base + 2 * map.len() as u32;
+            let twin = twinned(&view);
+            let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
+            let stride_word = view_stride_word(&view);
+            let listed = Listed {
+                kind: crate::draw::view_kind(&view),
+                texture: tex,
+                ready: (0, 0, false),
+                tabled: None,
+            };
+            if persist_list_views() && kept.is_none() {
+                // Never pin a null/unbacked placeholder descriptor across lists.
+                // Flush before returning because `map` is not grown, so
+                // the next entry in this table will reuse `views.slot(at)`.
+                mark.next(crate::draw::phase::L_LOOKUP);
+                self.copy_from(index, views.slot(at));
+                if twin && twins {
+                    self.copy_from(self.raw + index, views.slot(at + 1));
+                    self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.clear_twin(index);
+                }
+                copy_batch::flush();
+                self.write_stride(index, stride_word);
+                mark.next(crate::draw::phase::L_COPY);
+                self.keep_ref(index, None);
+                mark.next(crate::draw::phase::L_KEEP);
+                return Some(listed);
+            }
+            let target = if tex { &mut views.made } else { &mut views.buf_made };
+            let entry = target
+                .entry(words)
+                .insert_entry(ListView { view, at, twin, stride_word, kept, listed, listed_recording: recording });
+            let kept_ref = entry.get().kept.as_ref();
+            let slot_at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.start + at as usize * views.step };
+            let slot_at1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.start + (at + 1) as usize * views.step };
             mark.next(crate::draw::phase::L_LOOKUP);
-            self.copy_from(index, views.slot(at));
+            self.copy_from(index, slot_at);
             if twin && twins {
-                self.copy_from(self.raw + index, views.slot(at + 1));
+                self.copy_from(self.raw + index, slot_at1);
                 self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
             } else {
                 self.clear_twin(index);
             }
             self.write_stride(index, stride_word);
             mark.next(crate::draw::phase::L_COPY);
-            self.keep(index, kept);
+            self.keep_ref(index, kept_ref);
             mark.next(crate::draw::phase::L_KEEP);
             Some(listed)
         })
@@ -3640,6 +3747,34 @@ impl HostHeap {
     }
 
     /// Slot `index` now views `resource` (or nothing of the host's).
+    /// Like [`Self::keep`], taking a borrowed `Option<&ID3D12Resource>` so a
+    /// hit where the slot already holds the exact same COM pointer avoids an
+    /// `AddRef` + `Release` virtual call pair.
+    fn keep_ref(&self, index: u32, resource: Option<&ID3D12Resource>) {
+        let Some(slot) = self.kept.get(index as usize) else {
+            return;
+        };
+        let old = {
+            use windows::core::Interface;
+            let mut slot = slot.lock().unwrap_or_else(|e| e.into_inner());
+            if slot.as_ref().map(Interface::as_raw) == resource.map(Interface::as_raw) {
+                crate::draw::phase::count(crate::draw::phase::C_KEEP_SAME, 1);
+                return;
+            }
+            std::mem::replace(&mut *slot, resource.cloned())
+        };
+        if let Some(old) = old {
+            if index >= self.count && crate::toggled!("VICTORY_FAST_DYNAMIC_KEEP") {
+                drop(old);
+            } else {
+                crate::draw::phase::count(crate::draw::phase::C_RETIRED, 1);
+                if let Some(old) = copy_batch::retire(old) {
+                    crate::host::retire_resource(old);
+                }
+            }
+        }
+    }
+
     fn keep(&self, index: u32, resource: Option<ID3D12Resource>) {
         let Some(slot) = self.kept.get(index as usize) else {
             return;

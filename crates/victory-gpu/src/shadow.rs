@@ -4310,20 +4310,30 @@ impl Shadow {
             }
             *runs_left = left.into_inner().max(0) as usize;
             let mut taken = Vec::new();
+            let mut all_runs: Vec<(usize, usize)> = Vec::new();
+            let mut run_count = 0u64;
+            let mut run_bytes = 0u64;
             for (i, runs) in done.into_iter().enumerate() {
                 let Some(runs) = runs.into_inner().unwrap_or_else(|e| e.into_inner()) else {
                     continue;
                 };
                 let (lo, hi) = ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e));
-                MERGED[1].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                MERGED[2].fetch_add(runs.iter().map(|r| r.1 as u64).sum(), Ordering::Relaxed);
-                self.card_changed_runs(runs.into_iter().map(|(r, m)| (lo - start + r, lo - start + r + m)));
+                run_count += runs.len() as u64;
+                for (r, m) in runs {
+                    run_bytes += m as u64;
+                    all_runs.push((lo - start + r, lo - start + r + m));
+                }
                 // Taken, if the range holds all of the page that is in the
                 // copy; else the rest of it is the refresh's, which notes
                 // only whole pages, and the page is looked at again.
                 if lo < hi && (stale[i] * PAGE).max(start) >= a && ((stale[i] + 1) * PAGE).min(end) <= e {
                     taken.push(stale[i]);
                 }
+            }
+            if run_count > 0 {
+                MERGED[1].fetch_add(run_count, Ordering::Relaxed);
+                MERGED[2].fetch_add(run_bytes, Ordering::Relaxed);
+                self.card_changed_runs(all_runs.into_iter());
             }
             drop(before);
             drop(merging);
