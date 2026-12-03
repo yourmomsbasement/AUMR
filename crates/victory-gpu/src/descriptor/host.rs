@@ -3479,40 +3479,59 @@ impl HostHeap {
                     views.epoch = epoch;
                     views.made.clear();
                 }
+                let buf_epoch = BUFFER_VIEWS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+                if views.buf_epoch != buf_epoch {
+                    copy_batch::flush();
+                    views.buf_epoch = buf_epoch;
+                    views.buf_made.clear();
+                }
                 views.recording = recording;
             } else if views.recording != recording {
                 copy_batch::flush();
                 views.recording = recording;
                 views.made.clear();
+                views.buf_made.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
-            if !views.made.contains_key(&words) {
+            let in_tex = views.made.contains_key(&words);
+            let in_buf = !in_tex && views.buf_made.contains_key(&words);
+            let is_tex_slot = if in_tex {
+                true
+            } else if in_buf {
+                false
+            } else {
                 let view = super::view_at(words[1], words[2])?;
                 // (A constant buffer's bytes are copied for each draw.)
                 if matches!(view, View::Constant(..)) {
                     return None;
                 }
-                if 2 * views.made.len() as u32 >= ListViews::SLOTS {
+                let tex = is_texture_view(&view);
+                let (map, base) = if tex {
+                    (&mut views.made, 0u32)
+                } else {
+                    (&mut views.buf_made, ListViews::HALF)
+                };
+                if 2 * map.len() as u32 >= ListViews::HALF {
                     if persist_list_views() {
                         copy_batch::flush();
-                        views.made.clear();
+                        map.clear();
                     } else {
                         return None;
                     }
                 }
-                let at = 2 * views.made.len() as u32;
+                let at = base + 2 * map.len() as u32;
                 let twin = twinned(&view);
                 let kept = make_twinned(&view, views.slot(at), Some(views.slot(at + 1)))?;
                 let stride_word = view_stride_word(&view);
                 let listed = Listed {
                     kind: crate::draw::view_kind(&view),
-                    texture: is_texture_view(&view),
+                    texture: tex,
                     ready: (0, 0, false),
                     tabled: None,
                 };
                 if persist_list_views() && kept.is_none() {
                     // Never pin a null/unbacked placeholder descriptor across lists.
-                    // Flush before returning because `views.made` is not grown, so
+                    // Flush before returning because `map` is not grown, so
                     // the next entry in this table will reuse `views.slot(at)`.
                     mark.next(crate::draw::phase::L_LOOKUP);
                     self.copy_from(index, views.slot(at));
@@ -3529,12 +3548,18 @@ impl HostHeap {
                     mark.next(crate::draw::phase::L_KEEP);
                     return Some(listed);
                 }
-                views.made.insert(
+                let target = if tex { &mut views.made } else { &mut views.buf_made };
+                target.insert(
                     words,
                     ListView { view, at, twin, stride_word, kept, listed, listed_recording: recording },
                 );
-            }
-            let made = views.made.get_mut(&words)?;
+                tex
+            };
+            let made = if is_tex_slot {
+                views.made.get_mut(&words)?
+            } else {
+                views.buf_made.get_mut(&words)?
+            };
             if made.listed_recording != recording {
                 made.listed.ready = (0, 0, false);
                 made.listed.tabled = None;
@@ -7033,13 +7058,23 @@ struct ListView {
     listed_recording: u64,
 }
 
-/// Global invalidation epoch for persistent [`ListViews`] caches across worker threads.
-/// Bumped whenever a host texture or backing shadow buffer is created/replaced/dropped.
+/// Global invalidation epoch for persistent texture [`ListViews`] caches across worker threads.
+/// Bumped whenever a host texture or its `first_shown` mip changes.
 static LIST_VIEWS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-/// Invalidates all thread-local [`ListViews`] descriptor caches.
+/// Global invalidation epoch for persistent buffer [`ListViews`] caches across worker threads.
+/// Bumped whenever a backing shadow buffer is created or dropped, without evicting textures.
+static BUFFER_VIEWS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Invalidates all thread-local texture [`ListViews`] descriptor caches.
 pub(crate) fn invalidate_list_views() {
     LIST_VIEWS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
+}
+
+/// Invalidates all thread-local buffer [`ListViews`] descriptor caches without
+/// disturbing cached texture descriptors.
+pub(crate) fn invalidate_buffer_list_views() {
+    BUFFER_VIEWS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
 /// Whether thread-local [`ListViews`] persist across command-list recordings
@@ -7061,14 +7096,17 @@ pub(crate) fn persist_list_views() -> bool {
 struct ListViews {
     recording: u64,
     epoch: u64,
+    buf_epoch: u64,
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
     made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    buf_made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
 }
 
 impl ListViews {
     const SLOTS: u32 = 16384;
+    const HALF: u32 = Self::SLOTS / 2;
 
     fn new() -> Option<ListViews> {
         let host = host()?;
@@ -7087,10 +7125,12 @@ impl ListViews {
             Some(ListViews {
                 recording: 0,
                 epoch: LIST_VIEWS_EPOCH.load(std::sync::atomic::Ordering::Acquire),
+                buf_epoch: BUFFER_VIEWS_EPOCH.load(std::sync::atomic::Ordering::Acquire),
                 heap,
                 step,
                 start,
                 made: Default::default(),
+                buf_made: Default::default(),
             })
         }
     }
@@ -7110,7 +7150,11 @@ pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
     LIST_VIEWS.with(|views| {
         let views = views.borrow();
         let views = views.as_ref().filter(|v| v.recording == recording)?;
-        views.made.get(&words).map(|m| m.view.clone())
+        views
+            .made
+            .get(&words)
+            .or_else(|| views.buf_made.get(&words))
+            .map(|m| m.view.clone())
     })
 }
 
@@ -7118,7 +7162,7 @@ pub(crate) fn listed_view(recording: u64, words: [u32; 3]) -> Option<View> {
 pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
     LIST_VIEWS.with(|views| {
         if let Some(views) = views.borrow_mut().as_mut().filter(|v| v.recording == recording)
-            && let Some(made) = views.made.get_mut(&words)
+            && let Some(made) = views.made.get_mut(&words).or_else(|| views.buf_made.get_mut(&words))
         {
             made.listed = listed;
         }
