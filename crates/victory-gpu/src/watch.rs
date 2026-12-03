@@ -2874,20 +2874,16 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
     let mut run: Option<(usize, usize)> = None;
-    let mut runs_since_yield = 0u32;
     for &block in &written {
         if let Some((from, to)) = run
             && to != block
         {
             protect(&mut g, from, to);
             run = None;
-            runs_since_yield += 1;
-            // Yield the lock when a fault is waiting to settle or every 16 runs.
-            if TO_SETTLE.load(std::sync::atomic::Ordering::Relaxed) != 0 || runs_since_yield >= 16 {
-                runs_since_yield = 0;
-                drop(g);
-                g = guards_timed();
-            }
+            // Faults of the title's wait for the lock: each block is done on
+            // its own, and looked at anew below.
+            drop(g);
+            g = guards_timed();
         }
         // Opened by a fault that took no lock, or another view of such a
         // block's page, and not settled yet: told as written, and left as it
