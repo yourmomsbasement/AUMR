@@ -10312,41 +10312,80 @@ impl Batch {
                 let due_ref = &due;
                 if parallel_fast {
                     const MAX_PARTS: usize = 8;
-                    let parts_want = (active_ref.len() / 64).clamp(1, MAX_PARTS);
-                    let chunk = active_ref.len().div_ceil(parts_want).max(1);
-                    let n_parts = active_ref.len().div_ceil(chunk);
                     FLUSHES[3].fetch_add(active_ref.len() as u64, Ordering::Relaxed);
                     let next_due = std::sync::atomic::AtomicUsize::new(0);
-                    let total_work = n_parts.max(due_ref.len().min(MAX_PARTS));
-                    crate::land::each_under(total_work, &|i| {
-                        loop {
-                            let idx = next_due.fetch_add(1, Ordering::Relaxed);
-                            if idx >= due_ref.len() {
-                                break;
+                    if crate::toggled!("VICTORY_STEAL_FAST_REFRESH") {
+                        const STEAL_CHUNK: usize = 32;
+                        let n_chunks = active_ref.len().div_ceil(STEAL_CHUNK);
+                        let n_workers = n_chunks.min(MAX_PARTS).max(due_ref.len().min(MAX_PARTS));
+                        let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+                        crate::land::each_under(n_workers, &|_i| {
+                            loop {
+                                let idx = next_due.fetch_add(1, Ordering::Relaxed);
+                                if idx >= due_ref.len() {
+                                    break;
+                                }
+                                due_ref[idx].refresh();
                             }
-                            due_ref[idx].refresh();
-                        }
-                        if i >= n_parts {
-                            return;
-                        }
-                        let base = i * chunk;
-                        let end = (base + chunk).min(active_ref.len());
-                        let mut j = Some(crate::watch::journal_read());
-                        let mut skipped = 0u64;
-                        for &(idx, from, to) in &active_ref[base..end] {
-                            let shadow = &spans_ref[idx].0;
-                            let jr = j.get_or_insert_with(crate::watch::journal_read);
-                            if shadow.nothing_new_in(jr, from, to - from) {
-                                skipped += 1;
-                                continue;
+                            let mut j = Some(crate::watch::journal_read());
+                            let mut skipped = 0u64;
+                            loop {
+                                let c = next_chunk.fetch_add(1, Ordering::Relaxed);
+                                if c >= n_chunks {
+                                    break;
+                                }
+                                let base = c * STEAL_CHUNK;
+                                let end = (base + STEAL_CHUNK).min(active_ref.len());
+                                for &(idx, from, to) in &active_ref[base..end] {
+                                    let shadow = &spans_ref[idx].0;
+                                    let jr = j.get_or_insert_with(crate::watch::journal_read);
+                                    if shadow.nothing_new_in(jr, from, to - from) {
+                                        skipped += 1;
+                                        continue;
+                                    }
+                                    j = None;
+                                    Self::update(shadow, from, to);
+                                }
                             }
-                            j = None;
-                            Self::update(shadow, from, to);
-                        }
-                        if skipped > 0 {
-                            FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
-                        }
-                    });
+                            if skipped > 0 {
+                                FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+                            }
+                        });
+                    } else {
+                        let parts_want = (active_ref.len() / 64).clamp(1, MAX_PARTS);
+                        let chunk = active_ref.len().div_ceil(parts_want).max(1);
+                        let n_parts = active_ref.len().div_ceil(chunk);
+                        let total_work = n_parts.max(due_ref.len().min(MAX_PARTS));
+                        crate::land::each_under(total_work, &|i| {
+                            loop {
+                                let idx = next_due.fetch_add(1, Ordering::Relaxed);
+                                if idx >= due_ref.len() {
+                                    break;
+                                }
+                                due_ref[idx].refresh();
+                            }
+                            if i >= n_parts {
+                                return;
+                            }
+                            let base = i * chunk;
+                            let end = (base + chunk).min(active_ref.len());
+                            let mut j = Some(crate::watch::journal_read());
+                            let mut skipped = 0u64;
+                            for &(idx, from, to) in &active_ref[base..end] {
+                                let shadow = &spans_ref[idx].0;
+                                let jr = j.get_or_insert_with(crate::watch::journal_read);
+                                if shadow.nothing_new_in(jr, from, to - from) {
+                                    skipped += 1;
+                                    continue;
+                                }
+                                j = None;
+                                Self::update(shadow, from, to);
+                            }
+                            if skipped > 0 {
+                                FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+                            }
+                        });
+                    }
                 } else if fast && total < 4 {
                     for staging in due_ref {
                         staging.refresh();
