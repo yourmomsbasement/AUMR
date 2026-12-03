@@ -3896,8 +3896,12 @@ impl HostHeap {
         if self.sampler {
             self.null_sampler(index);
         } else {
-            null_view(self.at(index));
-            self.put(index);
+            if let Some(nulls) = cached_nulls() {
+                self.copy_from(index, nulls.tex_2d);
+            } else {
+                null_view(self.at(index));
+                self.put(index);
+            }
             self.write_stride(index, 0);
         }
         self.clear_twin(index);
@@ -3926,8 +3930,12 @@ impl HostHeap {
         if let Some(made) = self.twins.get(index as usize)
             && made.swap(false, std::sync::atomic::Ordering::Relaxed)
         {
-            null_buffer_view(self.at(self.raw + index));
-            self.put(self.raw + index);
+            if let Some(nulls) = cached_nulls() {
+                self.copy_from(self.raw + index, nulls.raw_buf);
+            } else {
+                null_buffer_view(self.at(self.raw + index));
+                self.put(self.raw + index);
+            }
         }
     }
 
@@ -6035,6 +6043,52 @@ fn null_like(words: &[u32; 10], at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 /// shortcut: slots with no view at all (kind unknown) get this null 2D
 /// view; null buffer views there did not stop the world's low-address
 /// page faults (2026-11-24, run w10), so they are not the cause.
+/// Pre-built immutable null SRV handles (2D texture + raw buffer) in a tiny
+/// 2-slot CPU-only heap so `make_null` / `clear_twin` copy from a constant
+/// handle (and batch via `copy_batch`) instead of calling
+/// `CreateShaderResourceView(None, ...)` ~7,000 times per frame.
+struct CachedNulls {
+    _heap: ID3D12DescriptorHeap,
+    tex_2d: D3D12_CPU_DESCRIPTOR_HANDLE,
+    raw_buf: D3D12_CPU_DESCRIPTOR_HANDLE,
+}
+
+// SAFETY: non-shader-visible heap whose two descriptors are initialized once
+// and read-only thereafter; D3D12 CPU descriptor copies are free-threaded.
+unsafe impl Send for CachedNulls {}
+unsafe impl Sync for CachedNulls {}
+
+fn cached_nulls() -> Option<&'static CachedNulls> {
+    if !crate::toggled!("VICTORY_CACHED_NULL_VIEWS") {
+        return None;
+    }
+    static NULLS: std::sync::OnceLock<Option<CachedNulls>> = std::sync::OnceLock::new();
+    NULLS
+        .get_or_init(|| {
+            let host = host()?;
+            // SAFETY: creates a 2-slot CPU-only CBV/SRV/UAV heap and populates
+            // slot 0 (`null_view`) and slot 1 (`null_buffer_view`) once.
+            unsafe {
+                let heap: ID3D12DescriptorHeap = host
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 2,
+                        ..Default::default()
+                    })
+                    .ok()?;
+                let step = host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+                let base = heap.GetCPUDescriptorHandleForHeapStart().ptr;
+                let tex_2d = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base };
+                let raw_buf = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: base + step };
+                null_view(tex_2d);
+                null_buffer_view(raw_buf);
+                Some(CachedNulls { _heap: heap, tex_2d, raw_buf })
+            }
+        })
+        .as_ref()
+}
+
 fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
     let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {

@@ -457,16 +457,31 @@ pub(crate) fn sync_heaps() {
         // The records of some frames ago that no draw read through a table
         // since: a shader may pick them by index.
         let before = host.copied_before(frame);
+        let batch_sync = crate::toggled!("VICTORY_BATCH_HEAP_SYNC");
         let of_tables = std::sync::atomic::AtomicU64::new(0);
-        crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
-            for &index in before.chunks(records_a_job).nth(n).unwrap_or_default() {
-                if host.copied_tabled(index, frame) {
-                    of_tables.fetch_add(1, Relaxed);
+        if !before.is_empty() {
+            crate::land::each_view(true, before.len().div_ceil(records_a_job), &|n| {
+                let chunk = before.chunks(records_a_job).nth(n).unwrap_or_default();
+                let run = || {
+                    for &index in chunk {
+                        if host.copied_tabled(index, frame) {
+                            of_tables.fetch_add(1, Relaxed);
+                        } else {
+                            host.mirror(index, start + u64::from(index) * step, false);
+                        }
+                    }
+                };
+                if batch_sync {
+                    host::copy_batch::retiring_together(|| {
+                        host::copy_batch::begin();
+                        run();
+                        host::copy_batch::end();
+                    });
                 } else {
-                    host.mirror(index, start + u64::from(index) * step, false);
+                    run();
                 }
-            }
-        });
+            });
+        }
         let of_tables = of_tables.into_inner();
         tabled += of_tables;
         mirrored += before.len() as u64 - of_tables;
@@ -611,11 +626,25 @@ pub(crate) fn sync_heaps() {
         }
         spent[1] += since(began);
         let began = std::time::Instant::now();
-        crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
-            for &index in make.chunks(records_a_job).nth(n).unwrap_or_default() {
-                host.mirror(index, start + u64::from(index) * step, false);
-            }
-        });
+        if !make.is_empty() {
+            crate::land::each_view(true, make.len().div_ceil(records_a_job), &|n| {
+                let chunk = make.chunks(records_a_job).nth(n).unwrap_or_default();
+                let run = || {
+                    for &index in chunk {
+                        host.mirror(index, start + u64::from(index) * step, false);
+                    }
+                };
+                if batch_sync {
+                    host::copy_batch::retiring_together(|| {
+                        host::copy_batch::begin();
+                        run();
+                        host::copy_batch::end();
+                    });
+                } else {
+                    run();
+                }
+            });
+        }
         spent[2] += since(began);
         if !wait.is_empty() {
             host.copied_wait(frame, std::mem::take(&mut wait));
