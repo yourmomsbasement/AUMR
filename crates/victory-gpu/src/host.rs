@@ -9858,7 +9858,7 @@ impl Batch {
                 // Parallel chunked filtering: each worker grabs 32 spans, holds
                 // ONE `JOURNAL.read()` lock across the chunk, uses the lock-free
                 // `nothing_new_fast` path, and flushes `FLUSHES[2]` once per chunk.
-                const CHUNK: usize = 32;
+                const CHUNK: usize = 16;
                 let span_chunks = spans.len().div_ceil(CHUNK);
                 FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
                 crate::shadow::wide_each(due.len() + span_chunks, move |i| {
@@ -10065,7 +10065,7 @@ impl Batch {
                 // A number to a free thread, not a job to each copy.
                 let refreshes = std::mem::take(&mut self.refreshes);
                 if !fast && refreshes.len() > FEW {
-                    const CHUNK: usize = 32;
+                    const CHUNK: usize = 16;
                     let chunks = refreshes.len().div_ceil(CHUNK);
                     crate::shadow::wide_each(chunks, move |chunk| {
                         let base = chunk * CHUNK;

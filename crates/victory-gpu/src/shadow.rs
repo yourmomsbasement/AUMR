@@ -1600,9 +1600,15 @@ fn spin(there: impl Fn() -> bool) {
     }
 }
 
-/// How many threads are kept for [`wide`].
+/// How many threads are kept for [`wide`] (`VICTORY_WIDE_THREADS`, default `n/2` clamped to `2..=8`).
 fn wide_threads() -> usize {
-    std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6)
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        if let Some(v) = std::env::var("VICTORY_WIDE_THREADS").ok().and_then(|s| s.trim().parse::<usize>().ok()) {
+            return v.clamp(1, 16);
+        }
+        std::thread::available_parallelism().map_or(4, |n| n.get() / 2).clamp(2, 8)
+    })
 }
 
 fn workers() -> &'static Workers {
