@@ -948,6 +948,106 @@ fn ask_guarded_once_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_GUARDED_ONCE").is_none_or(|v| v != "0"))
 }
 
+/// Whether `ask_once_with_guarded` runs `GetWriteWatch` (`ranges`) and view
+/// `guard()` (`guarded_ranges`) concurrently on two threads under one
+/// `Asking::hold_all()` (`VICTORY_PARALLEL_ASK_GUARD=0` off-switch).
+fn parallel_ask_guard_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PARALLEL_ASK_GUARD").is_none_or(|v| v != "0"))
+}
+
+/// Runs `ask_ahead`'s clustered `GetWriteWatch` queries plus `ask_rest`'s
+/// remaining single-range `GetWriteWatch` queries without touching `JOURNAL`
+/// or `GUARDS`. Caller holds `Asking::hold_all()`.
+fn query_kernel_ranges(ranges: &[(usize, usize)]) -> (Vec<(usize, usize)>, Vec<(usize, u16)>) {
+    let mut pieces: Vec<(usize, usize)> = ranges
+        .iter()
+        .filter(|r| r.0 < r.1 && !published(r.0, r.1))
+        .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
+        .collect();
+    let (mut ahead, mut written) = (Vec::new(), Vec::new());
+    if pieces.len() >= 2 {
+        pieces.sort_unstable();
+        let mut clusters: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i < pieces.len() {
+            let first = pieces[i].0;
+            let mut last = pieces[i].1;
+            let mut k = i + 1;
+            while k < pieces.len()
+                && pieces[k].0 <= last + AHEAD_GAP
+                && last.max(pieces[k].1) - first <= AHEAD_MAX
+            {
+                last = last.max(pieces[k].1);
+                k += 1;
+            }
+            clusters.push((i, k));
+            i = k;
+        }
+        for &(a, b) in &clusters {
+            ask_run(&pieces[a..b], &mut ahead, &mut written);
+        }
+        normalize_ahead(&mut ahead);
+    }
+    let mut todo: Vec<(usize, usize)> = Vec::new();
+    for &(first, last) in &pieces {
+        if !ahead_contains(&ahead, first, last) {
+            todo.push((first, last));
+        }
+    }
+    if todo.len() > 1 {
+        todo.sort_unstable();
+        todo.dedup();
+    }
+    for (first, last) in todo {
+        if let Some(pages) = kernel_written(first, last) {
+            written.extend(pages);
+            ahead.push((first, last));
+        }
+    }
+    (ahead, written)
+}
+
+/// Coalesces non-published `guarded_ranges` and runs `guard()` on each
+/// contiguous dirty interval without touching `JOURNAL` or `GetWriteWatch`.
+/// Caller holds `Asking::hold_all()`.
+fn query_guarded_ranges(guarded_ranges: &[(usize, usize)]) -> (Vec<(usize, usize)>, Vec<usize>) {
+    let mut guard_todo: Vec<(usize, usize)> = Vec::new();
+    for &(start, end) in guarded_ranges {
+        if start >= end || published(start, end) {
+            continue;
+        }
+        guard_todo.push((start / PAGE, end.div_ceil(PAGE)));
+    }
+    if guard_todo.len() > 1 {
+        guard_todo.sort_unstable();
+        let mut merged: Vec<(usize, usize)> = Vec::with_capacity(guard_todo.len());
+        for (a, b) in guard_todo {
+            if let Some(last) = merged.last_mut()
+                && a <= last.1
+            {
+                last.1 = last.1.max(b);
+            } else {
+                merged.push((a, b));
+            }
+        }
+        guard_todo = merged;
+    }
+    let need_materialize = soft().is_none();
+    let mut guard_ahead: Vec<(usize, usize)> = Vec::with_capacity(guard_todo.len());
+    let mut guard_pages: Vec<usize> = Vec::new();
+    for (first, last) in guard_todo {
+        if need_materialize {
+            materialize(first * PAGE, (last - first) * PAGE);
+        }
+        if let Some(pages) = guard(first * PAGE, last * PAGE) {
+            guard_pages.extend(pages);
+            guard_ahead.push((first, last));
+        }
+    }
+    (guard_ahead, guard_pages)
+}
+
 /// With [`once`]: asks about `ranges` (everything a submission's lists
 /// refresh) as [`ask_ahead`] does, and lets that asking stand until
 /// [`ask_once_end`].
@@ -957,19 +1057,61 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
 }
 
 /// [`ask_once`] with separate view-memory (`GUARDED`) ranges so `ask_ahead`
-/// never merges them with `MEM_WRITE_WATCH` ranges while `ask_rest` still
-/// coalesces and guards them once per submission under a single journal lock.
+/// never merges them with `MEM_WRITE_WATCH` ranges while both halves run
+/// under a single `Asking::hold_all()` and a single `journal_mut()`.
 pub(crate) fn ask_once_with_guarded(ranges: &[(usize, usize)], guarded_ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
     ask_once_end();
-    ask_ahead(ranges);
-    ask_rest(ranges, guarded_ranges);
+    let do_guarded = ask_guarded_once_on() && !guarded_ranges.is_empty();
+    let _all = Asking::hold_all();
+    let ((mut ahead, mut written), (guard_ahead, guard_pages)) =
+        if do_guarded && !ranges.is_empty() && parallel_ask_guard_on() {
+            let kernel_out: Mutex<(Vec<(usize, usize)>, Vec<(usize, u16)>)> = Mutex::new((Vec::new(), Vec::new()));
+            let guard_out: Mutex<(Vec<(usize, usize)>, Vec<usize>)> = Mutex::new((Vec::new(), Vec::new()));
+            crate::land::each_under(2, &|idx| {
+                if idx == 0 {
+                    *kernel_out.lock().unwrap_or_else(|e| e.into_inner()) = query_kernel_ranges(ranges);
+                } else {
+                    *guard_out.lock().unwrap_or_else(|e| e.into_inner()) = query_guarded_ranges(guarded_ranges);
+                }
+            });
+            (
+                kernel_out.into_inner().unwrap_or_else(|e| e.into_inner()),
+                guard_out.into_inner().unwrap_or_else(|e| e.into_inner()),
+            )
+        } else {
+            let k = if !ranges.is_empty() { query_kernel_ranges(ranges) } else { (Vec::new(), Vec::new()) };
+            let g = if do_guarded { query_guarded_ranges(guarded_ranges) } else { (Vec::new(), Vec::new()) };
+            (k, g)
+        };
+    note_hot(&written);
+    for &p in &guard_pages {
+        written.push((p, WHOLE));
+    }
+    ahead.extend(guard_ahead);
+    normalize_ahead(&mut ahead);
+    {
+        let mut j = journal_mut();
+        let now = next_asking();
+        j.ahead_asked = now;
+        for (page, parts) in written {
+            j.note(page, parts, now);
+        }
+        let kept = !ahead.is_empty();
+        j.kept = kept;
+        j.ahead = ahead;
+        KEPT.store(kept, std::sync::atomic::Ordering::Release);
+    }
+    if !guard_pages.is_empty() && light() {
+        publish(&guard_pages);
+    }
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
-/// asking stands.
+/// asking stands (kept for unit tests).
+#[cfg(test)]
 fn ask_rest(ranges: &[(usize, usize)], guarded_ranges: &[(usize, usize)]) {
     let _all = Asking::hold_all();
     let mut ahead = {
