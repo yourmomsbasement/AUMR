@@ -4859,7 +4859,7 @@ impl State {
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
                 {
                     if one_lookup {
-                        let handled = host.make_listed_with(list, recording, words, index, |listed, view| {
+                        let handled = host.make_listed_with(list, recording, words, index, |listed, view, cached_buf_copy| {
                             mark.next(phase::E_LISTED);
                             phase::count(phase::C_LISTED, 1);
                             let kind = group
@@ -4878,7 +4878,11 @@ impl State {
                                 } else {
                                     let _ = crate::residency::take_staging_deferred();
                                     TESTED_DEPTH.set((tested.0, false));
-                                    readable(list, kind, view);
+                                    if crate::toggled!("VICTORY_CACHE_LIST_BUF_COPY") {
+                                        readable_listed(list, kind, view, listed.texture, cached_buf_copy);
+                                    } else {
+                                        readable(list, kind, view);
+                                    }
                                     let depth = TESTED_DEPTH.get().1;
                                     TESTED_DEPTH.set((tested.0, tested.1 || depth));
                                     if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
@@ -6009,6 +6013,90 @@ impl RecordHash {
         let words = u64::from(a) << 32 | u64::from(b);
         let first = fold(self.0 ^ words ^ 0x2d35_8dcc_aa6c_78a5, 0x8bb8_4b93_962e_acc9 ^ u64::from(c));
         self.0 = fold(first ^ 0x4b33_a62e_d433_d4a3, 0x4d5a_2da5_1de1_aa47 ^ self.0.rotate_left(23)) ^ first;
+    }
+}
+
+fn readable_listed(
+    list: &HostList,
+    kind: ResourceType,
+    view: &View,
+    is_texture: bool,
+    cached_buf_copy: &mut Option<Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>,
+) {
+    if !is_texture {
+        let entry = cached_buf_copy.get_or_insert_with(|| crate::descriptor::host::buffer_copy(view));
+        if let Some((shadow, address, len)) = entry.as_ref() {
+            shadow.refresh(list, *address, *len);
+            if kind == ResourceType::Uav {
+                if STORES.get() || !write_skip() {
+                    #[cfg(feature = "diagnostics")]
+                    crate::host::wide_write(*address, *len, 0);
+                    shadow.gpu_writes(list, *address, *len);
+                } else {
+                    #[cfg(feature = "diagnostics")]
+                    {
+                        crate::copystat::add(crate::copystat::C::GpuWritesLeftOut, 1);
+                        crate::copystat::add(crate::copystat::C::GpuWritesLeftOutBytes, *len);
+                    }
+                }
+            }
+        }
+        return;
+    }
+    readable_texture(list, kind, view);
+}
+
+fn readable_texture(list: &HostList, kind: ResourceType, view: &View) {
+    const UNORDERED_ACCESS: u32 = 0x8;
+    let placed = crate::descriptor::host::placed_texture(view);
+    let view = placed.as_ref().unwrap_or(view);
+    match (view, kind) {
+        (View::Shader(resource, _), ResourceType::Srv) => {
+            let aliased = crate::resource::alias_of(*resource as This)
+                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+            if !aliased
+                && let Some(t) = crate::resource::host_copy(*resource as This)
+                && t.flags() & 0x7 == 0
+            {
+                let first = match (&placed, view) {
+                    (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
+                    _ => 0,
+                };
+                crate::texture::upload_from(list, *resource as This, first);
+            }
+            list.twin_use(*resource as This, false, false);
+            let (tested, _) = TESTED_DEPTH.get();
+            let state = if tested != 0 && tested == *resource {
+                TESTED_DEPTH.set((tested, true));
+                DEPTH_READ | SHADER_RESOURCE
+            } else {
+                SHADER_RESOURCE
+            };
+            crate::list::ensure_state(list, *resource as This, state);
+            #[cfg(feature = "diagnostics")]
+            if tracing::enabled!(tracing::Level::DEBUG)
+                && let Some(t) = crate::resource::host_resource(*resource as This)
+            {
+                // SAFETY: a live resource.
+                let d = unsafe { t.GetDesc() };
+                if d.Flags.0 & 7 == 0 {
+                    tracing::debug!(
+                        resource = format_args!("{resource:#x}"),
+                        ?d,
+                        "a shader reads a texture the title fills"
+                    );
+                }
+            }
+        }
+        (View::Unordered(resource, _, _), ResourceType::Uav) => {
+            #[cfg(feature = "diagnostics")]
+            crate::capture::note_target(*resource as This);
+            list.texture_written(*resource as This);
+            if !list.twin_use(*resource as This, true, true) {
+                crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
+            }
+        }
+        _ => {}
     }
 }
 

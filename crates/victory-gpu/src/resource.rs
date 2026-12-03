@@ -582,6 +582,7 @@ fn twin_texture(
         None
     };
     TWINS[0].fetch_add(1, Relaxed);
+    crate::descriptor::host::invalidate_list_views();
     Some(std::sync::Arc::new(Twin {
         colour: std::sync::Arc::new(HostTexture::new(texture, UNORDERED_ACCESS)),
         behind: std::sync::atomic::AtomicU32::new(0),
@@ -1759,6 +1760,9 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             KINDS[5].fetch_add(host.bytes, Relaxed);
         }
         KINDS[6].fetch_add(1, Relaxed);
+        if made.is_some() {
+            crate::descriptor::host::invalidate_list_views();
+        }
         *made = Some((std::sync::Arc::new(host), twin));
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
@@ -2586,7 +2590,9 @@ impl HostTexture {
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
-        crate::descriptor::host::invalidate_list_views();
+        if !crate::toggled!("VICTORY_LIST_VIEWS_LAZY_INVAL") {
+            crate::descriptor::host::invalidate_list_views();
+        }
         HostTexture {
             texture,
             state: std::sync::atomic::AtomicU32::new(state),
@@ -2610,7 +2616,9 @@ impl HostTexture {
         tiled: crate::tiles::Tiled,
     ) -> HostTexture {
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        crate::descriptor::host::invalidate_list_views();
+        if !crate::toggled!("VICTORY_LIST_VIEWS_LAZY_INVAL") {
+            crate::descriptor::host::invalidate_list_views();
+        }
         // SAFETY: a live texture.
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
         HostTexture {

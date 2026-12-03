@@ -3568,7 +3568,7 @@ impl HostHeap {
         recording: u64,
         words: [u32; 3],
         index: u32,
-        f: impl FnOnce(&mut Listed, &View),
+        f: impl FnOnce(&mut Listed, &View, &mut Option<Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>),
     ) -> bool {
         if self.sampler {
             return false;
@@ -3644,7 +3644,7 @@ impl HostHeap {
                     self.keep_ref(index, made.kept.as_ref());
                 }
                 mark.next(crate::draw::phase::L_KEEP);
-                f(&mut made.listed, &made.view);
+                f(&mut made.listed, &made.view, &mut made.buf_copy);
                 return true;
             }
             let Some(view) = super::view_at(words[1], words[2]) else {
@@ -3695,12 +3695,14 @@ impl HostHeap {
                     self.keep_ref(index, None);
                 }
                 mark.next(crate::draw::phase::L_KEEP);
-                f(&mut listed, &view);
+                let mut buf_copy = None;
+                f(&mut listed, &view, &mut buf_copy);
                 return true;
             }
             let target = if tex { &mut views.made } else { &mut views.buf_made };
             let mut entry = target.entry(words).insert_entry(ListView {
                 view,
+                buf_copy: None,
                 at,
                 twin,
                 stride_word,
@@ -3734,7 +3736,7 @@ impl HostHeap {
                 self.keep_ref(index, made.kept.as_ref());
             }
             mark.next(crate::draw::phase::L_KEEP);
-            f(&mut made.listed, &made.view);
+            f(&mut made.listed, &made.view, &mut made.buf_copy);
             true
         })
     }
@@ -3853,7 +3855,7 @@ impl HostHeap {
             let target = if tex { &mut views.made } else { &mut views.buf_made };
             let entry = target
                 .entry(words)
-                .insert_entry(ListView { view, at, twin, stride_word, kept, listed, listed_recording: recording, kept_recording: 0 });
+                .insert_entry(ListView { view, buf_copy: None, at, twin, stride_word, kept, listed, listed_recording: recording, kept_recording: 0 });
             let kept_ref = entry.get().kept.as_ref();
             let slot_at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.start + at as usize * views.step };
             let slot_at1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.start + (at + 1) as usize * views.step };
@@ -7385,6 +7387,8 @@ pub(crate) struct Listed {
 
 struct ListView {
     view: View,
+    /// Lazily cached `buffer_copy(&view)` for buffer views (valid until `BUFFER_VIEWS_EPOCH` bumps).
+    buf_copy: Option<Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>,
     /// Its descriptor's slot in [`ListViews`]; its raw twin's is the next.
     at: u32,
     twin: bool,
