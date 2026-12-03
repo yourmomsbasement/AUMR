@@ -1763,6 +1763,26 @@ pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
     wide(jobs);
 }
 
+thread_local! {
+    /// Set on worker threads inside `Batch::refresh_front` so `Shadow::take_all`
+    /// avoids nested `wide_each` thread-pool oversubscription on medium copies.
+    static IN_PARALLEL_REFRESH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// RAII guard marking the current thread as running inside a parallel refresh wave.
+pub(crate) struct ParallelRefreshGuard(bool);
+
+impl Drop for ParallelRefreshGuard {
+    fn drop(&mut self) {
+        IN_PARALLEL_REFRESH.set(self.0);
+    }
+}
+
+pub(crate) fn enter_parallel_refresh() -> ParallelRefreshGuard {
+    let prev = IN_PARALLEL_REFRESH.replace(true);
+    ParallelRefreshGuard(prev)
+}
+
 /// Calls `work` with every number under `n`, on the kept threads and on
 /// this one, the next number to whichever is free: for thousands of small
 /// pieces of work, where a job each ([`wide`]) is mostly the jobs' queue.
@@ -4834,9 +4854,18 @@ impl Shadow {
     /// 14 refreshes a frame, on one thread while the others had nothing.
     fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
         const LONG: usize = 1 << 20;
+        // When already running inside `refresh_front`'s parallel worker pool,
+        // avoid nested `wide_each` thread-pool oversubscription on medium
+        // copies (1-4 MiB); only fan out truly huge single buffers (>= 4 MiB).
+        const NESTED_LONG: usize = 4 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
-        if bytes < LONG || !crate::watch::light() {
+        let threshold = if IN_PARALLEL_REFRESH.get() && crate::toggled!("VICTORY_FLAT_REFRESH") {
+            NESTED_LONG
+        } else {
+            LONG
+        };
+        if bytes < threshold || !crate::watch::light() {
             for (from, to, known) in runs {
                 self.take(from, to, known);
             }

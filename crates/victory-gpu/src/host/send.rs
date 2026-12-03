@@ -191,6 +191,22 @@ pub(super) struct Own {
 const RUNS_AT_A_TIME: usize = 1024;
 /// Chunk size for splitting large memcpy moves across worker threads.
 const MOVE_CHUNK: usize = 256 << 10;
+/// Stack-buffer pairs before flushing to write-combining upload memory so
+/// writes issue contiguous SIMD bursts instead of 8-byte WC partials.
+const WC_PAIR_BUF: usize = 256;
+
+#[inline]
+unsafe fn flush_wc_pairs(dst: *mut [u32; 2], buf: &[[u32; 2]], count: usize) -> *mut [u32; 2] {
+    if count > 0 {
+        // SAFETY: caller guarantees `dst` has room for `count` pairs and does not overlap `buf`.
+        unsafe {
+            std::ptr::copy_nonoverlapping(buf.as_ptr(), dst, count);
+            dst.add(count)
+        }
+    } else {
+        dst
+    }
+}
 
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
@@ -199,26 +215,124 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     // Runs of whole words of the copy: only those are pairs. (A byte beside
     // them in a word may be the card's.)
     let short = |&(a, b): &(usize, usize)| short(a, b - a);
+    let fast_send = crate::toggled!("VICTORY_FAST_SEND");
     let mut at = 0u64;
     let mut copies = Vec::with_capacity(dirty.len());
-    for (_, ranges) in dirty {
-        let mut runs = Vec::new();
-        let mut words = 0usize;
-        for &(a, b) in ranges {
-            if short(&(a, b)) {
-                words += (b - a) / 4;
-            } else {
-                runs.push((a, at, b - a));
-                at += ((b - a) as u64).next_multiple_of(16);
+    // When `fast_send` is on, record move descriptors and pair-chunk slices in
+    // the same pass so we don't re-scan 20-33k ranges a second time.
+    let mut fast_chunks: Vec<(usize, usize, usize)> = Vec::new();
+    let mut fast_work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
+    let mut move_bytes = 0u64;
+    let mut move_count = 0u64;
+    let mut total_words = 0u64;
+    if fast_send {
+        for (shadow, ranges) in dirty {
+            let from = shadow.card_data() as usize;
+            let mut runs = Vec::new();
+            let mut words = 0usize;
+            for &(a, b) in ranges {
+                let len = b - a;
+                if short(&(a, b)) {
+                    words += len / 4;
+                } else {
+                    runs.push((a, at, len));
+                    move_bytes += len as u64;
+                    move_count += 1;
+                    let mut off = 0usize;
+                    while off < len {
+                        let n = (len - off).min(MOVE_CHUNK);
+                        fast_chunks.push((from + a + off, at as usize + off, n));
+                        off += n;
+                    }
+                    at += (len as u64).next_multiple_of(16);
+                }
             }
+            let pairs_at = at;
+            if words > 0 {
+                let mut pair_off = pairs_at as usize;
+                for chunk in ranges.chunks(RUNS_AT_A_TIME) {
+                    let cw: usize = chunk.iter().filter(|r| short(r)).map(|r| (r.1 - r.0) / 4).sum();
+                    if cw > 0 {
+                        fast_work.push((from, chunk, pair_off));
+                        pair_off += cw * 8;
+                    }
+                }
+            }
+            total_words += words as u64;
+            copies.push(Copy { runs, pairs: (pairs_at, words as u32) });
+            at += (words as u64 * 8).next_multiple_of(16);
         }
-        copies.push(Copy { runs, pairs: (at, words as u32) });
-        at += (words as u64 * 8).next_multiple_of(16);
+    } else {
+        for (_, ranges) in dirty {
+            let mut runs = Vec::new();
+            let mut words = 0usize;
+            for &(a, b) in ranges {
+                if short(&(a, b)) {
+                    words += (b - a) / 4;
+                } else {
+                    runs.push((a, at, b - a));
+                    at += ((b - a) as u64).next_multiple_of(16);
+                }
+            }
+            total_words += words as u64;
+            copies.push(Copy { runs, pairs: (at, words as u32) });
+            at += (words as u64 * 8).next_multiple_of(16);
+        }
     }
     if at == 0 {
         return None;
     }
     let memory = memory(host, at)?;
+    if fast_send {
+        let base = memory.data;
+        let n_chunks = fast_chunks.len();
+        let total = n_chunks + fast_work.len();
+        if total > 0 {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let chunks_ref = &fast_chunks;
+            let work_ref = &fast_work;
+            let n_workers = total.min(6);
+            crate::land::each_under(n_workers, &|_w| {
+                let mut buf = [[0u32; 2]; WC_PAIR_BUF];
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= total {
+                        break;
+                    }
+                    if i < n_chunks {
+                        let (src, dst_off, len) = chunks_ref[i];
+                        // SAFETY: disjoint ranges of CPU-side shadow and upload memory.
+                        unsafe { std::ptr::copy_nonoverlapping(src as *const u8, (base + dst_off) as *mut u8, len) };
+                    } else {
+                        let (from, ranges, dst_off) = work_ref[i - n_chunks];
+                        let mut to = (base + dst_off) as *mut [u32; 2];
+                        let mut buffered = 0usize;
+                        for &(a, b) in ranges.iter().filter(|r| short(r)) {
+                            for offset in (a..b).step_by(4) {
+                                // SAFETY: inside the copy's mapping; buffered in L1 then flushed
+                                // as contiguous SIMD bursts into WC upload memory.
+                                let word = unsafe { ((from + offset) as *const u32).read_unaligned() };
+                                buf[buffered] = [offset as u32, word];
+                                buffered += 1;
+                                if buffered == WC_PAIR_BUF {
+                                    to = unsafe { flush_wc_pairs(to, &buf, buffered) };
+                                    buffered = 0;
+                                }
+                            }
+                        }
+                        if buffered > 0 {
+                            let _ = unsafe { flush_wc_pairs(to, &buf, buffered) };
+                        }
+                    }
+                }
+            });
+        }
+        STATS[0].fetch_add(move_bytes, Ordering::Relaxed);
+        STATS[1].fetch_add(move_count, Ordering::Relaxed);
+        STATS[2].fetch_add(total_words, Ordering::Relaxed);
+        STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
+        return Some(Own { memory, copies });
+    }
     let mut moves: Vec<(usize, usize, usize)> = Vec::new();
     let mut work: Vec<(usize, &[(usize, usize)], usize)> = Vec::new();
     for ((shadow, ranges), copy) in dirty.iter().zip(&copies) {
@@ -295,7 +409,7 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
     }
     STATS[0].fetch_add(move_bytes, Ordering::Relaxed);
     STATS[1].fetch_add(move_count, Ordering::Relaxed);
-    STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
+    STATS[2].fetch_add(total_words, Ordering::Relaxed);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies })
 }

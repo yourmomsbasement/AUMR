@@ -10315,11 +10315,12 @@ impl Batch {
                     FLUSHES[3].fetch_add(active_ref.len() as u64, Ordering::Relaxed);
                     let next_due = std::sync::atomic::AtomicUsize::new(0);
                     if crate::toggled!("VICTORY_STEAL_FAST_REFRESH") {
-                        const STEAL_CHUNK: usize = 32;
-                        let n_chunks = active_ref.len().div_ceil(STEAL_CHUNK);
+                        let steal_chunk = if crate::toggled!("VICTORY_FLAT_REFRESH") { 8 } else { 32 };
+                        let n_chunks = active_ref.len().div_ceil(steal_chunk);
                         let n_workers = n_chunks.min(MAX_PARTS).max(due_ref.len().min(MAX_PARTS));
                         let next_chunk = std::sync::atomic::AtomicUsize::new(0);
                         crate::land::each_under(n_workers, &|_i| {
+                            let _in_refresh = crate::shadow::enter_parallel_refresh();
                             loop {
                                 let idx = next_due.fetch_add(1, Ordering::Relaxed);
                                 if idx >= due_ref.len() {
@@ -10334,8 +10335,8 @@ impl Batch {
                                 if c >= n_chunks {
                                     break;
                                 }
-                                let base = c * STEAL_CHUNK;
-                                let end = (base + STEAL_CHUNK).min(active_ref.len());
+                                let base = c * steal_chunk;
+                                let end = (base + steal_chunk).min(active_ref.len());
                                 for &(idx, from, to) in &active_ref[base..end] {
                                     let shadow = &spans_ref[idx].0;
                                     let jr = j.get_or_insert_with(crate::watch::journal_read);

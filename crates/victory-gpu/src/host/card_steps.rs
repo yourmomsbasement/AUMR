@@ -439,12 +439,13 @@ fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
 /// one shaders would be given.
 #[cfg(test)]
 fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
-    holder_indexed(writers, &[], from, to)
+    holder_indexed(writers, &[], &[], from, to)
 }
 
 fn holder_indexed(
     writers: &[Writer],
     prefix_max_to: &[usize],
+    extra: &[Writer],
     from: usize,
     to: usize,
 ) -> Result<Arc<Shadow>, &'static str> {
@@ -471,6 +472,13 @@ fn holder_indexed(
                 (Some(s), Some(f)) if !Arc::ptr_eq(s, f) => return Err("flights write it through two host copies"),
                 (Some(s), _) => found = Some(s),
             }
+        }
+    }
+    for w in extra.iter().filter(|w| meet((w.from, w.to), (from, to))) {
+        match (&w.shadow, found) {
+            (None, _) => return Err("a read-back or a value behind a flight is written there"),
+            (Some(s), Some(f)) if !Arc::ptr_eq(s, f) => return Err("flights write it through two host copies"),
+            (Some(s), _) => found = Some(s),
         }
     }
     let shadow = match found {
@@ -1046,6 +1054,11 @@ impl Host {
         let mut held: HashMap<(usize, usize), Arc<Shadow>> =
             HashMap::with_capacity_and_hasher(chosen.len().min(1024), Default::default());
         let mut room: HashMap<usize, ()> = HashMap::default();
+        let fast_card_steps = crate::toggled!("VICTORY_FAST_CARD_STEPS");
+        let mut extra_writers: Vec<Writer> = Vec::new();
+        // Lazily built compact list of `Does::Refresh` ranges so `elsewhere`
+        // doesn't linearly scan all 16k+ steps in `does` for every `Does::Copy`.
+        let mut refresh_ranges: Option<Vec<(usize, usize, usize)>> = None;
         let mut end = 0u64;
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {
@@ -1060,7 +1073,7 @@ impl Host {
             let from = match held.get(&(src, len)) {
                 Some(from) => from.clone(),
                 None => {
-                    let from = holder_indexed(&writers, &prefix_max_to, src, src + len)?;
+                    let from = holder_indexed(&writers, &prefix_max_to, &extra_writers, src, src + len)?;
                     held.insert((src, len), from.clone());
                     from
                 }
@@ -1083,8 +1096,22 @@ impl Host {
             };
             let to = match does[i] {
                 Does::Copy { .. } => {
-                    let to = holder_indexed(&writers, &prefix_max_to, dst, dst + len)?;
-                    if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
+                    let to = holder_indexed(&writers, &prefix_max_to, &extra_writers, dst, dst + len)?;
+                    let to_ptr = Arc::as_ptr(&to) as usize;
+                    let conflict = if fast_card_steps {
+                        let list = refresh_ranges.get_or_insert_with(|| {
+                            does.iter()
+                                .filter_map(|d| match *d {
+                                    Does::Refresh { shadow, from, to } => Some((shadow, from, to)),
+                                    _ => None,
+                                })
+                                .collect()
+                        });
+                        list.iter().any(|&(s, a, b)| s != to_ptr && meet((a, b), (dst, dst + len)))
+                    } else {
+                        elsewhere(&does, to_ptr, dst, dst + len)
+                    };
+                    if conflict {
                         return Err("another host copy of what it writes is read");
                     }
                     if !mapped(dst, dst + len, &mut room) {
@@ -1092,14 +1119,20 @@ impl Host {
                     }
                     // What the steps behind it read of it is in that host
                     // copy, or nowhere.
-                    writers.push(Writer {
+                    let w = Writer {
                         shadow: Some(to.clone()),
                         from: dst,
                         to: dst + len,
                         copy: true,
-                    });
-                    prefix_max_to.clear();
-                    held.clear();
+                    };
+                    if fast_card_steps {
+                        extra_writers.push(w);
+                        held.retain(|&(s, l), _| s + l <= dst || s >= dst + len);
+                    } else {
+                        writers.push(w);
+                        prefix_max_to.clear();
+                        held.clear();
+                    }
                     To::Copy(to, dst)
                 }
                 _ => match fills[i].clone() {
