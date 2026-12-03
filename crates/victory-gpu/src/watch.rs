@@ -938,21 +938,39 @@ pub(crate) fn once() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_ONCE").is_none_or(|v| v != "0"))
 }
 
+/// Whether `ask_once` also coalesces and guards view-memory ranges once per
+/// submission (`VICTORY_ASK_GUARDED_ONCE=0` off-switch). Without this, 9
+/// worker threads inside `refresh_front` stampede into `guard()` ->
+/// `GUARDS.lock()` + `VirtualProtect` + `journal_mut()` (~300 calls / 23-27 ms
+/// summed across threads per frame).
+fn ask_guarded_once_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_GUARDED_ONCE").is_none_or(|v| v != "0"))
+}
+
 /// With [`once`]: asks about `ranges` (everything a submission's lists
 /// refresh) as [`ask_ahead`] does, and lets that asking stand until
 /// [`ask_once_end`].
+#[cfg(test)]
 pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
+    ask_once_with_guarded(ranges, &[]);
+}
+
+/// [`ask_once`] with separate view-memory (`GUARDED`) ranges so `ask_ahead`
+/// never merges them with `MEM_WRITE_WATCH` ranges while `ask_rest` still
+/// coalesces and guards them once per submission under a single journal lock.
+pub(crate) fn ask_once_with_guarded(ranges: &[(usize, usize)], guarded_ranges: &[(usize, usize)]) {
     if !once() {
         return;
     }
     ask_once_end();
     ask_ahead(ranges);
-    ask_rest(ranges);
+    ask_rest(ranges, guarded_ranges);
 }
 
 /// [`ask_once`] after its [`ask_ahead`]: what that left to `writes`, and the
 /// asking stands.
-fn ask_rest(ranges: &[(usize, usize)]) {
+fn ask_rest(ranges: &[(usize, usize)], guarded_ranges: &[(usize, usize)]) {
     let _all = Asking::hold_all();
     let mut ahead = {
         let mut j = journal_mut();
@@ -1004,21 +1022,66 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         }
     }
     note_hot(&written);
-    normalize_ahead(&mut ahead);
-    let mut j = journal_mut();
-    // A number of its own, and the one this asking stands under: between
-    // the two parts another thread may have asked about a range of the
-    // second, copied it, and the title written it since. Under the first
-    // part's number that write was older than the copy, and never copied.
-    let now = next_asking();
-    j.ahead_asked = now;
-    for (page, parts) in written {
-        j.note(page, parts, now);
+    let mut guard_pages: Vec<usize> = Vec::new();
+    if ask_guarded_once_on() && !guarded_ranges.is_empty() {
+        let mut guard_todo: Vec<(usize, usize)> = Vec::new();
+        for &(start, end) in guarded_ranges {
+            if start >= end || published(start, end) {
+                continue;
+            }
+            let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+            if !ahead_contains(&ahead, first, last) {
+                guard_todo.push((first, last));
+            }
+        }
+        if guard_todo.len() > 1 {
+            guard_todo.sort_unstable();
+            let mut merged: Vec<(usize, usize)> = Vec::with_capacity(guard_todo.len());
+            for (a, b) in guard_todo {
+                if let Some(last) = merged.last_mut()
+                    && a <= last.1
+                {
+                    last.1 = last.1.max(b);
+                } else {
+                    merged.push((a, b));
+                }
+            }
+            guard_todo = merged;
+        }
+        let need_materialize = soft().is_none();
+        for (first, last) in guard_todo {
+            if need_materialize {
+                materialize(first * PAGE, (last - first) * PAGE);
+            }
+            if let Some(pages) = guard(first * PAGE, last * PAGE) {
+                for &p in &pages {
+                    written.push((p, WHOLE));
+                }
+                guard_pages.extend(pages);
+                ahead.push((first, last));
+            }
+        }
     }
-    let kept = !ahead.is_empty();
-    j.kept = kept;
-    j.ahead = ahead;
-    KEPT.store(kept, std::sync::atomic::Ordering::Release);
+    normalize_ahead(&mut ahead);
+    {
+        let mut j = journal_mut();
+        // A number of its own, and the one this asking stands under: between
+        // the two parts another thread may have asked about a range of the
+        // second, copied it, and the title written it since. Under the first
+        // part's number that write was older than the copy, and never copied.
+        let now = next_asking();
+        j.ahead_asked = now;
+        for (page, parts) in written {
+            j.note(page, parts, now);
+        }
+        let kept = !ahead.is_empty();
+        j.kept = kept;
+        j.ahead = ahead;
+        KEPT.store(kept, std::sync::atomic::Ordering::Release);
+    }
+    if !guard_pages.is_empty() && light() {
+        publish(&guard_pages);
+    }
 }
 
 /// The submission's one asking stands no longer: its refreshes are done,
@@ -2054,6 +2117,17 @@ impl Blocks {
         self.word(block / 64) >> (block % 64) & 1 != 0
     }
 
+    /// Whether every block in `first..last` is set (word-at-a-time).
+    fn all_in(&self, first: usize, last: usize) -> bool {
+        if first >= last {
+            return true;
+        }
+        (first / 64..last.div_ceil(64)).all(|w| {
+            let mask = in_word(w * 64, first, last);
+            self.word(w) & mask == mask
+        })
+    }
+
     /// Whether it was not there.
     fn insert(&mut self, block: usize) -> bool {
         let piece = self.0.entry(block / Blocks::IN_PIECE).or_insert_with(|| Box::new([0; Blocks::WORDS]));
@@ -2547,33 +2621,34 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // runtime's. Windows is asked with the lock not held (the range is, no
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
-    let unsure: Vec<usize> = {
-        let g = guards_timed();
-        if g.clean.range(first..last).count() == last - first && !BESIDE.any(first, last) && !unsettled(first, last) {
-            // Nothing written, mapped or new since the range was last taken.
-            #[cfg(feature = "diagnostics")]
-            tally(3, 1);
-            return Some(Vec::new());
-        }
-        g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect()
-    };
-    let mut came: Vec<(usize, bool)> = Vec::new();
-    let mut uncommitted_until = first;
-    for block in unsure {
-        // One question for the blocks of a region.
-        if block >= uncommitted_until {
-            uncommitted_until = uncommitted_end(block);
-            #[cfg(feature = "diagnostics")]
-            tally(9, 1);
-        }
-        if block >= uncommitted_until {
-            // The hole may have been given up, and its address be the
-            // title's heap's, or code's, now: not ours to guard.
-            came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
-        }
-    }
     let rest = rest();
     let mut g = guards_timed();
+    if g.clean.all_in(first, last) && !BESIDE.any(first, last) && !unsettled(first, last) {
+        // Nothing written, mapped or new since the range was last taken.
+        #[cfg(feature = "diagnostics")]
+        tally(3, 1);
+        return Some(Vec::new());
+    }
+    let unsure: Vec<usize> = g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect();
+    let mut came: Vec<(usize, bool)> = Vec::new();
+    if !unsure.is_empty() {
+        drop(g);
+        let mut uncommitted_until = first;
+        for block in unsure {
+            // One question for the blocks of a region.
+            if block >= uncommitted_until {
+                uncommitted_until = uncommitted_end(block);
+                #[cfg(feature = "diagnostics")]
+                tally(9, 1);
+            }
+            if block >= uncommitted_until {
+                // The hole may have been given up, and its address be the
+                // title's heap's, or code's, now: not ours to guard.
+                came.push((block, is_view(block * BLOCK, (block + 1) * BLOCK)));
+            }
+        }
+        g = guards_timed();
+    }
     #[cfg(feature = "diagnostics")]
     tally(4, 1);
     for &(block, view) in &came {
@@ -4226,7 +4301,7 @@ mod tests {
         let (copied, _) = writes(p, p + 4 * PAGE, false).expect("watched");
         // SAFETY: committed pages of ours.
         unsafe { ((p + PAGE) as *mut u8).write_volatile(1) };
-        ask_rest(&ranges);
+        ask_rest(&ranges, &[]);
         let last = journal().written_at(p / PAGE + 1);
         ask_once_end();
         assert!(last.is_some_and(|last| last > copied), "{last:?} is not after {copied}");

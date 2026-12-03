@@ -3470,6 +3470,16 @@ impl Shadow {
         watched != NOT_WATCHED && (watched != GUARDED || !crate::watch::light())
     }
 
+    /// Whether this copy lies in guarded view memory (`GUARDED`) and can be
+    /// coalesced into the submission's upfront view-memory guard pass
+    /// (`VICTORY_ASK_GUARDED_ONCE`).
+    pub(crate) fn is_guarded_ahead(&self) -> bool {
+        if xmem_hints() && self.memory_props() & memory_props::CPU_NOACCESS != 0 {
+            return false;
+        }
+        self.watched.load(Ordering::Relaxed) == GUARDED && crate::watch::light()
+    }
+
     /// The copy's own number (see the field).
     pub(crate) fn id(&self) -> u64 {
         self.id

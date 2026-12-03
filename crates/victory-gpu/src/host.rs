@@ -6703,13 +6703,14 @@ impl Host {
         runs: &[&HostList],
         mut stale: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)>,
         ranges: &[(usize, usize)],
+        guarded_ranges: &[(usize, usize)],
     ) {
         if relay_exact() && card_steps::stage() > 0 {
             for _ in 0..3 {
                 #[cfg(feature = "diagnostics")]
                 blame_stale(&stale);
                 relay_wait(WHY_STALE, |_| stale.iter().all(|(shadow, from, to)| !shadow.writes_pending_in(*from, *to)));
-                crate::watch::ask_once(ranges);
+                crate::watch::ask_once_with_guarded(ranges, guarded_ranges);
                 stale = stale_under_flights(runs);
                 if stale.is_empty() {
                     return;
@@ -6719,7 +6720,7 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         blame_stale(&stale);
         self.settle(submitted, WHY_STALE);
-        crate::watch::ask_once(ranges);
+        crate::watch::ask_once_with_guarded(ranges, guarded_ranges);
     }
 
     /// [`Host::execute`], or with `late` the first half of
@@ -6887,12 +6888,19 @@ impl Host {
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
             batch.copy_spans(runs);
-            let Batch { spans, ranges, .. } = &mut batch;
+            let Batch { spans, ranges, guarded_ranges, .. } = &mut batch;
             ranges.clear();
-            ranges.extend(spans.iter().filter(|s| s.0.asked_ahead()).map(|s| (s.1, s.2)));
+            guarded_ranges.clear();
+            for s in spans.iter() {
+                if s.0.asked_ahead() {
+                    ranges.push((s.1, s.2));
+                } else if s.0.is_guarded_ahead() {
+                    guarded_ranges.push((s.1, s.2));
+                }
+            }
             SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
             stage.next("submit: asking the write watch");
-            crate::watch::ask_once(&batch.ranges);
+            crate::watch::ask_once_with_guarded(&batch.ranges, &batch.guarded_ranges);
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
@@ -6908,7 +6916,7 @@ impl Host {
             let stale = if behind { batch.stale_under_flights() } else { Vec::new() };
             if !stale.is_empty() {
                 let settling = std::time::Instant::now();
-                self.settle_stale(&mut submitted, runs, stale, &batch.ranges);
+                self.settle_stale(&mut submitted, runs, stale, &batch.ranges, &batch.guarded_ranges);
                 settled += settling.elapsed();
             }
         } else if behind && !stale_under_flights(runs).is_empty() {
@@ -9412,6 +9420,7 @@ struct Batch {
     /// Room for the submission's one asking's ranges, and for
     /// [`Batch::refresh_front`]'s walk over the steps.
     ranges: Vec<(usize, usize)>,
+    guarded_ranges: Vec<(usize, usize)>,
     touches: Vec<Touch>,
 }
 
@@ -9660,6 +9669,7 @@ impl Batch {
         self.spans.clear();
         self.spans_at.clear();
         self.ranges.clear();
+        self.guarded_ranges.clear();
         self.touches.clear();
         SPARE_BATCH.set(Some(self));
     }
@@ -9861,13 +9871,22 @@ impl Batch {
                 const CHUNK: usize = 16;
                 let span_chunks = spans.len().div_ceil(CHUNK);
                 FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-                crate::shadow::wide_each(due.len() + span_chunks, move |i| {
-                    // The textures first: they are the longer pieces.
-                    let Some(chunk) = i.checked_sub(due.len()) else {
-                        due[i].refresh();
+                // Claim textures 1-at-a-time via an atomic counter so `wide_each`'s
+                // stride never bunches multiple slow textures onto one thread.
+                let next_due = std::sync::atomic::AtomicUsize::new(0);
+                let total_work = span_chunks.max(due.len());
+                crate::shadow::wide_each(total_work, move |i| {
+                    loop {
+                        let idx = next_due.fetch_add(1, Ordering::Relaxed);
+                        if idx >= due.len() {
+                            break;
+                        }
+                        due[idx].refresh();
+                    }
+                    if i >= span_chunks {
                         return;
-                    };
-                    let base = chunk * CHUNK;
+                    }
+                    let base = i * CHUNK;
                     let end = (base + CHUNK).min(spans.len());
                     let mut j = Some(crate::watch::journal_read());
                     let mut skipped = 0u64;
