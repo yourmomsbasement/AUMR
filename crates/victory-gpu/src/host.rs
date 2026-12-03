@@ -6773,7 +6773,9 @@ impl Host {
         // what they write.
         // Or the reads are done on the card, behind the flights.
         let mut batch = Batch::reused();
-        let overlap_ask = late && crate::watch::once() && crate::toggled!("VICTORY_OVERLAP_CARD_ASK");
+        let overlap_ask = late
+            && crate::watch::once()
+            && std::env::var_os("VICTORY_OVERLAP_CARD_ASK").is_some_and(|v| v == "1");
         let own = if overlap_ask {
             let gathered = std::time::Instant::now();
             batch.copy_spans(runs);
