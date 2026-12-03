@@ -6948,19 +6948,29 @@ impl Host {
         if crate::watch::once() {
             if overlap_ask && !waited_for_flights && !swept_settled {
                 if let Some(own) = &own {
-                    batch.extend_copy_spans(&[own.list()]);
-                    let Batch { spans, ranges, guarded_ranges, .. } = &mut batch;
-                    ranges.clear();
-                    guarded_ranges.clear();
-                    for s in spans.iter() {
-                        if s.0.asked_ahead() {
-                            ranges.push((s.1, s.2));
-                        } else if s.0.is_guarded_ahead() {
-                            guarded_ranges.push((s.1, s.2));
+                    if crate::toggled!("VICTORY_DELTA_ASK_EXTEND") {
+                        let (delta_k, delta_g) = batch.extend_copy_spans_delta(&[own.list()]);
+                        if !delta_k.is_empty() || !delta_g.is_empty() {
+                            batch.ranges.extend_from_slice(&delta_k);
+                            batch.guarded_ranges.extend_from_slice(&delta_g);
+                            stage.next("submit: asking the write watch");
+                            crate::watch::ask_once_extend(&delta_k, &delta_g);
                         }
+                    } else {
+                        batch.extend_copy_spans(&[own.list()]);
+                        let Batch { spans, ranges, guarded_ranges, .. } = &mut batch;
+                        ranges.clear();
+                        guarded_ranges.clear();
+                        for s in spans.iter() {
+                            if s.0.asked_ahead() {
+                                ranges.push((s.1, s.2));
+                            } else if s.0.is_guarded_ahead() {
+                                guarded_ranges.push((s.1, s.2));
+                            }
+                        }
+                        stage.next("submit: asking the write watch");
+                        crate::watch::ask_once_extend(&batch.ranges, &batch.guarded_ranges);
                     }
-                    stage.next("submit: asking the write watch");
-                    crate::watch::ask_once_extend(&batch.ranges, &batch.guarded_ranges);
                 }
             } else {
                 batch.copy_spans(runs);
@@ -9708,6 +9718,15 @@ struct Batch {
     ranges: Vec<(usize, usize)>,
     guarded_ranges: Vec<(usize, usize)>,
     touches: Vec<Touch>,
+    /// Per-`spans` index front-refresh ranges (`(from, to)`, with `from >= to`
+    /// meaning none) and last-write part numbers, reused across submissions to
+    /// avoid allocating `front_spans`'s `ByCopy`, cloning `Arc<Shadow>`s, and
+    /// populating `ahead` (`VICTORY_BORROW_FRONT_SPANS=0` off-switch).
+    front_ranges: Vec<(usize, usize)>,
+    front_given: Vec<u32>,
+    front_active: Vec<(usize, usize, usize)>,
+    /// 1-entry cache for consecutive `Batch::add` hits against `ahead`/`front_ranges`.
+    last_ahead: (usize, usize, usize),
 }
 
 thread_local! {
@@ -9957,6 +9976,10 @@ impl Batch {
         self.ranges.clear();
         self.guarded_ranges.clear();
         self.touches.clear();
+        self.front_ranges.clear();
+        self.front_given.clear();
+        self.front_active.clear();
+        self.last_ahead = (0, 0, 0);
         SPARE_BATCH.set(Some(self));
     }
 
@@ -10002,6 +10025,60 @@ impl Batch {
         }
     }
 
+    /// Like [`Batch::extend_copy_spans`], but returns only the newly added or
+    /// widened `(kernel_ranges, guarded_ranges)` so `ask_once_extend` skips
+    /// re-checking the thousands of ranges already covered by `ask_once`.
+    fn extend_copy_spans_delta(&mut self, runs: &[&HostList]) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
+        let mut last = (0, 0);
+        let mut touched: Vec<usize> = Vec::new();
+        for list in runs {
+            for step in &list.deferred().copies {
+                let Step::Refresh(shadow, address, len) = step else {
+                    continue;
+                };
+                let (from, to) = (*address, *address + *len);
+                let key = std::sync::Arc::as_ptr(shadow) as usize;
+                let (at, added) = if last.0 == key && key != 0 {
+                    (last.1, false)
+                } else {
+                    match self.spans_at.entry(key) {
+                        std::collections::hash_map::Entry::Occupied(at) => (*at.get(), false),
+                        std::collections::hash_map::Entry::Vacant(place) => {
+                            let idx = self.spans.len();
+                            place.insert(idx);
+                            self.spans.push((shadow.clone(), from, to));
+                            (idx, true)
+                        }
+                    }
+                };
+                last = (key, at);
+                let span = &mut self.spans[at];
+                let widened = from < span.1 || to > span.2;
+                if widened {
+                    (span.1, span.2) = (span.1.min(from), span.2.max(to));
+                }
+                if added || widened {
+                    touched.push(at);
+                }
+            }
+        }
+        if touched.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        touched.sort_unstable();
+        touched.dedup();
+        let (mut k, mut g) = (Vec::new(), Vec::new());
+        for idx in touched {
+            let s = &self.spans[idx];
+            if s.0.asked_ahead() {
+                k.push((s.1, s.2));
+            } else if s.0.is_guarded_ahead() {
+                g.push((s.1, s.2));
+            }
+        }
+        (k, g)
+    }
+
     /// [`stale_under_flights`] of the submission's refreshes, from
     /// [`Batch::copy_spans`]: the copies shaders may be writing now, in the
     /// order they first come, with the span of all their refreshes.
@@ -10013,8 +10090,24 @@ impl Batch {
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
-        if self.ahead.get(&key).is_some_and(|&(from, to)| from <= address && end <= to) {
+        if self.last_ahead.0 == key && self.last_ahead.1 <= address && end <= self.last_ahead.2 {
             return;
+        }
+        if self.front && !self.front_ranges.is_empty() {
+            if let Some(&idx) = self.spans_at.get(&key) {
+                let (from, to) = self.front_ranges[idx];
+                if from < to {
+                    self.last_ahead = (key, from, to);
+                    if from <= address && end <= to {
+                        return;
+                    }
+                }
+            }
+        } else if let Some(&(from, to)) = self.ahead.get(&key) {
+            self.last_ahead = (key, from, to);
+            if from <= address && end <= to {
+                return;
+            }
         }
         match self.index.get(&key) {
             Some(&at) => {
@@ -10033,10 +10126,14 @@ impl Batch {
     fn flush_one(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
         // From here on it is refreshed around what the shaders write. (What
         // is in front of all the steps was, up to here.)
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
         if !self.front {
-            self.ahead.remove(&(std::sync::Arc::as_ptr(shadow) as usize));
+            self.ahead.remove(&key);
+            if self.last_ahead.0 == key {
+                self.last_ahead = (0, 0, 0);
+            }
         }
-        let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
+        let Some(at) = self.index.remove(&key) else {
             return;
         };
         let (shadow, from, to) = self.refreshes.swap_remove(at);
@@ -10077,6 +10174,8 @@ impl Batch {
     fn title_written(&mut self) {
         self.flush();
         self.ahead.clear();
+        self.front_ranges.clear();
+        self.last_ahead = (0, 0, 0);
         self.textures.clear();
     }
 
@@ -10090,6 +10189,196 @@ impl Batch {
             self.copy_spans(runs);
         }
         let mut due = Vec::new();
+        if crate::toggled!("VICTORY_BORROW_FRONT_SPANS") {
+            let n_spans = self.spans.len();
+            self.front_ranges.clear();
+            self.front_ranges.resize(n_spans, (usize::MAX, 0));
+            self.front_given.clear();
+            self.front_given.resize(n_spans, 0);
+            let mut part = 1u32;
+            let mut last = (0usize, usize::MAX);
+            for (n, list) in runs.iter().enumerate() {
+                if parts.contains(&n) {
+                    part += 1;
+                }
+                for step in &list.deferred().copies {
+                    match step {
+                        Step::Refresh(shadow, at, len) => {
+                            let key = std::sync::Arc::as_ptr(shadow) as usize;
+                            let idx = if last.0 == key && last.1 != usize::MAX {
+                                last.1
+                            } else if let Some(&i) = self.spans_at.get(&key) {
+                                last = (key, i);
+                                i
+                            } else {
+                                continue;
+                            };
+                            if self.front_given[idx] != part {
+                                let r = &mut self.front_ranges[idx];
+                                (r.0, r.1) = (r.0.min(*at), r.1.max(*at + *len));
+                            }
+                        }
+                        Step::GpuWrite(shadow, ..) => {
+                            let key = std::sync::Arc::as_ptr(shadow) as usize;
+                            if let Some(&idx) = self.spans_at.get(&key) {
+                                self.front_given[idx] = part;
+                            }
+                        }
+                        Step::Texture(staging) if wide_textures() => {
+                            if self.texture_due(staging) {
+                                due.push(staging.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            self.front_active.clear();
+            for (idx, &(from, to)) in self.front_ranges.iter().enumerate() {
+                if from < to {
+                    self.front_active.push((idx, from, to));
+                }
+            }
+            self.front = true;
+            self.ahead.clear();
+            self.last_ahead = (0, 0, 0);
+            FLUSHES[0].fetch_add(1, Ordering::Relaxed);
+            FLUSHES[1].fetch_add(self.front_active.len() as u64, Ordering::Relaxed);
+            let _flush = crate::timeline::span("refreshes of copies");
+            let started = std::time::Instant::now();
+            let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
+            const FEW: usize = 256;
+            let fast = crate::watch::fast_refresh();
+            let parallel_fast = fast
+                && self.front_active.len() >= 64
+                && crate::watch::is_kept()
+                && crate::toggled!("VICTORY_PARALLEL_FAST_REFRESH");
+            let many = !fast && self.front_active.len() > FEW;
+            if (fast && !parallel_fast) || !many && !parallel_fast {
+                let all = self.front_active.len();
+                let j = crate::watch::journal_read();
+                let spans_ref = &self.spans;
+                self.front_active.retain(|&(idx, from, to)| !spans_ref[idx].0.nothing_new_in(&j, from, to - from));
+                drop(j);
+                FLUSHES[2].fetch_add((all - self.front_active.len()) as u64, Ordering::Relaxed);
+            }
+            let ahead = self.front_active.len() > 1 && !crate::watch::is_kept();
+            if ahead {
+                let ranges: Vec<(usize, usize)> = self
+                    .front_active
+                    .iter()
+                    .filter(|&&(idx, _, _)| self.spans[idx].0.asked_ahead())
+                    .map(|&(_, from, to)| (from, to))
+                    .collect();
+                crate::watch::ask_ahead(&ranges);
+            }
+            let total = self.front_active.len() + due.len();
+            if total > 0 {
+                let spans_ref = &self.spans;
+                let active_ref = &self.front_active;
+                let due_ref = &due;
+                if parallel_fast {
+                    const MAX_PARTS: usize = 8;
+                    let parts_want = (active_ref.len() / 64).clamp(1, MAX_PARTS);
+                    let chunk = active_ref.len().div_ceil(parts_want).max(1);
+                    let n_parts = active_ref.len().div_ceil(chunk);
+                    FLUSHES[3].fetch_add(active_ref.len() as u64, Ordering::Relaxed);
+                    let next_due = std::sync::atomic::AtomicUsize::new(0);
+                    let total_work = n_parts.max(due_ref.len().min(MAX_PARTS));
+                    crate::land::each_under(total_work, &|i| {
+                        loop {
+                            let idx = next_due.fetch_add(1, Ordering::Relaxed);
+                            if idx >= due_ref.len() {
+                                break;
+                            }
+                            due_ref[idx].refresh();
+                        }
+                        if i >= n_parts {
+                            return;
+                        }
+                        let base = i * chunk;
+                        let end = (base + chunk).min(active_ref.len());
+                        let mut j = Some(crate::watch::journal_read());
+                        let mut skipped = 0u64;
+                        for &(idx, from, to) in &active_ref[base..end] {
+                            let shadow = &spans_ref[idx].0;
+                            let jr = j.get_or_insert_with(crate::watch::journal_read);
+                            if shadow.nothing_new_in(jr, from, to - from) {
+                                skipped += 1;
+                                continue;
+                            }
+                            j = None;
+                            Self::update(shadow, from, to);
+                        }
+                        if skipped > 0 {
+                            FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+                        }
+                    });
+                } else if fast && total < 4 {
+                    for staging in due_ref {
+                        staging.refresh();
+                    }
+                    for &(idx, from, to) in active_ref {
+                        Self::update(&spans_ref[idx].0, from, to);
+                    }
+                } else if many {
+                    const CHUNK: usize = 16;
+                    let span_chunks = active_ref.len().div_ceil(CHUNK);
+                    FLUSHES[3].fetch_add(active_ref.len() as u64, Ordering::Relaxed);
+                    let next_due = std::sync::atomic::AtomicUsize::new(0);
+                    let total_work = span_chunks.max(due_ref.len());
+                    crate::land::each_under(total_work, &|i| {
+                        loop {
+                            let idx = next_due.fetch_add(1, Ordering::Relaxed);
+                            if idx >= due_ref.len() {
+                                break;
+                            }
+                            due_ref[idx].refresh();
+                        }
+                        if i >= span_chunks {
+                            return;
+                        }
+                        let base = i * CHUNK;
+                        let end = (base + CHUNK).min(active_ref.len());
+                        let mut j = Some(crate::watch::journal_read());
+                        let mut skipped = 0u64;
+                        for &(idx, from, to) in &active_ref[base..end] {
+                            let shadow = &spans_ref[idx].0;
+                            let jr = j.get_or_insert_with(crate::watch::journal_read);
+                            if shadow.nothing_new_in(jr, from, to - from) {
+                                skipped += 1;
+                                continue;
+                            }
+                            j = None;
+                            Self::update(shadow, from, to);
+                        }
+                        if skipped > 0 {
+                            FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+                        }
+                    });
+                } else {
+                    FLUSHES[3].fetch_add(active_ref.len() as u64, Ordering::Relaxed);
+                    crate::land::each_under(total, &|i| {
+                        let Some(i) = i.checked_sub(due_ref.len()) else {
+                            due_ref[i].refresh();
+                            return;
+                        };
+                        let (idx, from, to) = active_ref[i];
+                        Self::update(&spans_ref[idx].0, from, to);
+                    });
+                }
+            }
+            if ahead {
+                crate::watch::ask_ahead_done();
+            }
+            let took = started.elapsed().as_micros() as u64;
+            let summed = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed)).iter().zip(before).map(|(now, was)| now.saturating_sub(was)).collect::<Vec<_>>();
+            PREPARING[2].fetch_sub(summed[1], Ordering::Relaxed);
+            PREPARING[0].fetch_sub(summed[0], Ordering::Relaxed);
+            PREPARING[0].fetch_add(took, Ordering::Relaxed);
+            SPLIT[6].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            return;
+        }
         self.touches.clear();
         for (n, list) in runs.iter().enumerate() {
             if parts.contains(&n) {
