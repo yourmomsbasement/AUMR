@@ -188,7 +188,9 @@ pub(super) struct Own {
 }
 
 /// Runs whose pairs are one piece of work.
-const RUNS_AT_A_TIME: usize = 4096;
+const RUNS_AT_A_TIME: usize = 1024;
+/// Chunk size for splitting large memcpy moves across worker threads.
+const MOVE_CHUNK: usize = 256 << 10;
 
 /// Takes what `dirty` sends up out of the CPU sides.
 pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, usize)>)]) -> Option<Own> {
@@ -228,28 +230,68 @@ pub(super) fn take(host: &Host, dirty: &[(std::sync::Arc<Shadow>, Vec<(usize, us
             }
         }
     }
-    let one = |i: usize| {
-        let (from, ranges, to) = work[i];
-        let mut to = to as *mut [u32; 2];
-        for &(a, b) in ranges.iter().filter(|r| short(r)) {
-            for offset in (a..b).step_by(4) {
-                // SAFETY: inside the copy's mapping (its CPU side, which
-                // the thread that asked, and waits, alone writes in these
-                // ranges) and inside the memory, which has room for every
-                // pair, a piece of work's behind the last one's.
-                unsafe {
-                    let word = ((from + offset) as *const u32).read_unaligned();
-                    to.write([offset as u32, word]);
-                    to = to.add(1);
-                }
+    let move_bytes: u64 = moves.iter().map(|m| m.2 as u64).sum();
+    let move_count = moves.len() as u64;
+    if crate::toggled!("VICTORY_WIDE_SEND") {
+        let mut chunks: Vec<(usize, usize, usize)> = Vec::with_capacity(moves.len());
+        for (src, dst, len) in moves {
+            let mut off = 0usize;
+            while off < len {
+                let n = (len - off).min(MOVE_CHUNK);
+                chunks.push((src + off, dst + off, n));
+                off += n;
             }
         }
-    };
-    crate::land::each_under(work.len(), &one);
-    STATS[0].fetch_add(moves.iter().map(|m| m.2 as u64).sum(), Ordering::Relaxed);
-    STATS[1].fetch_add(moves.len() as u64, Ordering::Relaxed);
+        let n_work = work.len();
+        let total = n_work + chunks.len();
+        let unified = |i: usize| {
+            if i < n_work {
+                let (from, ranges, to) = work[i];
+                let mut to = to as *mut [u32; 2];
+                for &(a, b) in ranges.iter().filter(|r| short(r)) {
+                    for offset in (a..b).step_by(4) {
+                        // SAFETY: inside the copy's mapping (its CPU side, which
+                        // the thread that asked, and waits, alone writes in these
+                        // ranges) and inside the memory, which has room for every
+                        // pair, a piece of work's behind the last one's.
+                        unsafe {
+                            let word = ((from + offset) as *const u32).read_unaligned();
+                            to.write([offset as u32, word]);
+                            to = to.add(1);
+                        }
+                    }
+                }
+            } else {
+                let (src, dst, len) = chunks[i - n_work];
+                // SAFETY: disjoint ranges of CPU-side shadow and upload memory.
+                unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
+            }
+        };
+        crate::land::each_under(total, &unified);
+    } else {
+        let one = |i: usize| {
+            let (from, ranges, to) = work[i];
+            let mut to = to as *mut [u32; 2];
+            for &(a, b) in ranges.iter().filter(|r| short(r)) {
+                for offset in (a..b).step_by(4) {
+                    // SAFETY: inside the copy's mapping (its CPU side, which
+                    // the thread that asked, and waits, alone writes in these
+                    // ranges) and inside the memory, which has room for every
+                    // pair, a piece of work's behind the last one's.
+                    unsafe {
+                        let word = ((from + offset) as *const u32).read_unaligned();
+                        to.write([offset as u32, word]);
+                        to = to.add(1);
+                    }
+                }
+            }
+        };
+        crate::land::each_under(work.len(), &one);
+        crate::shadow::copy_all(moves);
+    }
+    STATS[0].fetch_add(move_bytes, Ordering::Relaxed);
+    STATS[1].fetch_add(move_count, Ordering::Relaxed);
     STATS[2].fetch_add(copies.iter().map(|c| u64::from(c.pairs.1)).sum(), Ordering::Relaxed);
-    crate::shadow::copy_all(moves);
     STATS[3].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
     Some(Own { memory, copies })
 }

@@ -716,7 +716,7 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         return;
     }
     let _all = Asking::hold_all();
-    let (mut asked, mut written) = (Vec::new(), Vec::new());
+    let mut clusters: Vec<(usize, usize)> = Vec::new();
     let mut i = 0;
     while i < pieces.len() {
         let first = pieces[i].0;
@@ -729,8 +729,31 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
             last = last.max(pieces[k].1);
             k += 1;
         }
-        ask_run(&pieces[i..k], &mut asked, &mut written);
+        clusters.push((i, k));
         i = k;
+    }
+    let (mut asked, mut written) = (Vec::new(), Vec::new());
+    if clusters.len() >= 2 && crate::toggled!("VICTORY_WIDE_WATCH") {
+        let results: Vec<Mutex<(Vec<(usize, usize)>, Vec<(usize, u16)>)>> =
+            (0..clusters.len()).map(|_| Mutex::new((Vec::new(), Vec::new()))).collect();
+        let pieces_ref = &pieces;
+        let clusters_ref = &clusters;
+        let results_ref = &results;
+        crate::land::each_under(clusters.len(), &|idx| {
+            let (a, b) = clusters_ref[idx];
+            let (mut local_asked, mut local_written) = (Vec::new(), Vec::new());
+            ask_run(&pieces_ref[a..b], &mut local_asked, &mut local_written);
+            *results_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) = (local_asked, local_written);
+        });
+        for r in results {
+            let (a, w) = r.into_inner().unwrap_or_else(|e| e.into_inner());
+            asked.extend(a);
+            written.extend(w);
+        }
+    } else {
+        for &(a, b) in &clusters {
+            ask_run(&pieces[a..b], &mut asked, &mut written);
+        }
     }
     note_hot(&written);
     normalize_ahead(&mut asked);
@@ -939,17 +962,43 @@ fn ask_rest(ranges: &[(usize, usize)]) {
     // such range asked again at each of its 70 flushes (run 76: 2,300
     // askings a frame with the switch on, as without it). They are asked
     // here, once; what is not write-watched stays with `writes`.
-    let mut written = Vec::new();
+    let mut todo: Vec<(usize, usize)> = Vec::new();
     for &(start, end) in ranges {
         if start >= end || published(start, end) {
             continue;
         }
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
-        if !ahead.iter().any(|&(a, b)| a <= first && last <= b)
-            && let Some(pages) = kernel_written(first, last)
-        {
-            written.extend(pages);
-            ahead.push((first, last));
+        if !ahead_contains(&ahead, first, last) {
+            todo.push((first, last));
+        }
+    }
+    if todo.len() > 1 {
+        todo.sort_unstable();
+        todo.dedup();
+    }
+    let mut written = Vec::new();
+    if todo.len() >= 2 && crate::toggled!("VICTORY_WIDE_WATCH") {
+        let results: Vec<Mutex<Option<Vec<(usize, u16)>>>> = (0..todo.len()).map(|_| Mutex::new(None)).collect();
+        let todo_ref = &todo;
+        let results_ref = &results;
+        crate::land::each_under(todo.len(), &|idx| {
+            let (first, last) = todo_ref[idx];
+            if let Some(pages) = kernel_written(first, last) {
+                *results_ref[idx].lock().unwrap_or_else(|e| e.into_inner()) = Some(pages);
+            }
+        });
+        for ((first, last), r) in todo.into_iter().zip(results) {
+            if let Some(pages) = r.into_inner().unwrap_or_else(|e| e.into_inner()) {
+                written.extend(pages);
+                ahead.push((first, last));
+            }
+        }
+    } else {
+        for (first, last) in todo {
+            if let Some(pages) = kernel_written(first, last) {
+                written.extend(pages);
+                ahead.push((first, last));
+            }
         }
     }
     note_hot(&written);
