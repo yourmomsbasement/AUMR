@@ -48,7 +48,7 @@ pub(crate) fn on() -> bool {
 }
 
 /// How many threads land, the relay's own counted (`VICTORY_LAND_THREADS`).
-fn threads() -> usize {
+pub(crate) fn threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
         let asked = std::env::var("VICTORY_LAND_THREADS").ok().and_then(|v| v.trim().parse().ok());

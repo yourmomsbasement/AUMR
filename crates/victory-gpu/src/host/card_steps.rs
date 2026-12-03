@@ -265,37 +265,55 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         _ => Ok(()),
     };
     let mut taken = vec![false; does.len()];
+    let mut taken_count = 0usize;
     let (mut read, mut written) = (Vec::new(), Vec::new());
     let mut more = Vec::new();
+    let mut has_copy = false;
+    let mut has_placed = false;
     for (i, d) in does.iter().enumerate() {
         match *d {
             Does::Run => return Err("a step of ours runs"),
             Does::Read { asked: true, .. } => return Err("a texture reads it"),
-            Does::Copy { asked: true, .. } | Does::Fill { asked: true, .. } => more.push(i),
+            Does::Copy { asked, .. } => {
+                has_copy = true;
+                if asked {
+                    more.push(i);
+                }
+            }
+            Does::Fill { asked: true, .. } => more.push(i),
+            Does::Placed { .. } => has_placed = true,
             _ => {}
         }
     }
     while !more.is_empty() {
         // (Joined once for the round: one by one the 2,800 fills of a frame
         // sorted the ranges each time, 16 ms of the submitting thread.)
-        let (mut reads, mut writes) = (Vec::new(), Vec::new());
+        let (mut reads, mut writes) = (Vec::with_capacity(more.len()), Vec::new());
         for i in std::mem::take(&mut more) {
             takes(&does[i])?;
-            taken[i] = true;
+            if !taken[i] {
+                taken[i] = true;
+                taken_count += 1;
+            }
             if let Some((r, w)) = reads_writes(&does[i]) {
-                if w.0 < w.1 && meet(r, w) {
-                    return Err("a copy onto itself");
+                if w.0 < w.1 {
+                    if meet(r, w) {
+                        return Err("a copy onto itself");
+                    }
+                    writes.push(w);
                 }
                 reads.push(r);
-                writes.push(w);
             }
         }
         join_ranges(&mut read, reads);
-        if writes.iter().any(|w| w.0 < w.1) {
+        if !writes.is_empty() {
             join_ranges(&mut written, writes);
         }
-        if taken.iter().filter(|t| **t).count() > MOST {
+        if taken_count > MOST {
             return Err("too many steps depend on it");
+        }
+        if written.is_empty() && !has_copy {
+            break;
         }
         for (i, d) in does.iter().enumerate() {
             // A fill that cannot be taken is looked at below.
@@ -322,18 +340,20 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
     // A copy at its place in a list comes after what is done in front of all
     // of them: as it should after the steps ahead of it, but not after those
     // behind it that read or write its bytes.
-    for (p, d) in does.iter().enumerate() {
-        if let Does::Placed { dst, src, len } = *d
-            && (touched(&read, (dst, dst + len)) || touched(&written, (dst, dst + len)) || touched(&written, (src, src + len)))
-        {
-            let (to, from) = ((dst, dst + len), (src, src + len));
-            let in_the_way = |i: usize| {
-                reads_writes(&does[i]).is_some_and(|(r, w)| meet(r, to) || w.0 < w.1 && (meet(w, to) || meet(w, from)))
-            };
-            let found = (p + 1..does.len()).find(|&i| taken[i] && in_the_way(i));
-            *behind = found.map(|i| (p, i));
-            if !by_order || found.is_some() {
-                return Err(BEHIND_PLACED);
+    if has_placed {
+        for (p, d) in does.iter().enumerate() {
+            if let Does::Placed { dst, src, len } = *d
+                && (touched(&read, (dst, dst + len)) || touched(&written, (dst, dst + len)) || touched(&written, (src, src + len)))
+            {
+                let (to, from) = ((dst, dst + len), (src, src + len));
+                let in_the_way = |i: usize| {
+                    reads_writes(&does[i]).is_some_and(|(r, w)| meet(r, to) || w.0 < w.1 && (meet(w, to) || meet(w, from)))
+                };
+                let found = (p + 1..does.len()).find(|&i| taken[i] && in_the_way(i));
+                *behind = found.map(|i| (p, i));
+                if !by_order || found.is_some() {
+                    return Err(BEHIND_PLACED);
+                }
             }
         }
     }
@@ -589,6 +609,8 @@ struct Op {
     /// Its place in the buffer between.
     at: u64,
     level: u32,
+    /// Whether this op is the first reader of `(from, len, level)` and must emit the gather/copy read.
+    first_read: bool,
     to: To,
 }
 
@@ -789,13 +811,6 @@ unsafe fn gather(
     let Some((table, data)) = own.scratch(reads.len() as u64 * 12) else {
         return false;
     };
-    let mut words: Vec<u32> = Vec::with_capacity(reads.len() * 3);
-    for (_, base, of) in &groups {
-        for &i in of {
-            let (_, offset, at, len) = reads[i];
-            words.extend([(offset - base) as u32, at as u32, len as u32]);
-        }
-    }
     let common = D3D12_RESOURCE_STATE_COMMON;
     let (read, write) = (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     let constants = D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
@@ -804,10 +819,17 @@ unsafe fn gather(
     before.extend(sources.iter().map(|b| transition(b, common, read)));
     let mut after = vec![transition(between, write, constants)];
     after.extend(sources.iter().map(|b| transition(b, read, if both(b) { D3D12_RESOURCE_STATE_COPY_DEST } else { common })));
-    // SAFETY: upload memory of the list's, of the table's bytes; the
-    // caller's list and buffers.
+    // SAFETY: upload memory of the list's, of the table's bytes (`reads.len() * 12`);
+    // the caller's list and buffers.
     unsafe {
-        std::ptr::copy_nonoverlapping(words.as_ptr().cast::<u8>(), data, words.len() * 4);
+        let mut dst = data.cast::<[u32; 3]>();
+        for (_, base, of) in &groups {
+            for &i in of {
+                let (_, offset, at, len) = reads[i];
+                dst.write_unaligned([(offset - base) as u32, at as u32, len as u32]);
+                dst = dst.add(1);
+            }
+        }
         list.ResourceBarrier(&before);
         list.SetComputeRootSignature(&pass.root);
         list.SetPipelineState(&pass.pso);
@@ -1044,8 +1066,8 @@ impl Host {
                 }
             };
             let place = (Arc::as_ptr(&from) as usize, src, len, level);
-            let at = match places.get(&place) {
-                Some(&at) => at,
+            let (at, first_read) = match places.get(&place) {
+                Some(&at) => (at, false),
                 None => {
                     if end + len as u64 > BETWEEN {
                         return Err("too much at once");
@@ -1056,7 +1078,7 @@ impl Host {
                     let at = end;
                     end = (end + len as u64).next_multiple_of(256);
                     places.insert(place, at);
-                    at
+                    (at, true)
                 }
             };
             let to = match does[i] {
@@ -1091,6 +1113,7 @@ impl Host {
                 len,
                 at,
                 level,
+                first_read,
                 to,
             });
         }
@@ -1130,15 +1153,18 @@ impl Host {
         own.list.note_op(|| format!("{} copies of title memory done on the card, {end} bytes (VICTORY_CARD_STEPS)", ops.len()));
         let levels = ops.iter().map(|op| op.level).max().unwrap_or(0);
         let timing = gpu_samples::begin(3, &own.list.list);
+        let mut reads = Vec::with_capacity(places.len());
+        let mut writes = Vec::new();
         for level in 0..=levels {
-            let mut reads = Vec::new();
-            let mut writes = Vec::new();
-            for op in ops.iter().filter(|op| op.level == level) {
+            reads.clear();
+            writes.clear();
+            for op in &ops {
+                if levels != 0 && op.level != level {
+                    continue;
+                }
                 let len = op.len as u64;
-                let read = (&op.from.0.buffer, op.from.0.offset(op.from.1 as u64), op.at, len);
-                // (Each place once.)
-                if places.remove(&(Arc::as_ptr(&op.from.0) as usize, op.from.1, op.len, level)).is_some() {
-                    reads.push(read);
+                if op.first_read {
+                    reads.push((&op.from.0.buffer, op.from.0.offset(op.from.1 as u64), op.at, len));
                 }
                 match &op.to {
                     To::Copy(to, dst) => writes.push((&to.buffer, to.offset(*dst as u64), op.at, len)),
@@ -1157,33 +1183,49 @@ impl Host {
         // (11,000 slots a frame in a street, two descriptors each: on
         // several threads, a slot always on the same one, in the steps'
         // order.)
-        let parts = if ops.len() < 64 { 1 } else { 8 };
-        crate::land::each_under(parts, &|part| {
+        let parts = if ops.len() < 64 { 1 } else { crate::land::threads().clamp(1, 8) };
+        if parts == 1 {
             crate::descriptor::host::copy_batch::retiring_together(|| {
-                // (A heap that is gone: nothing can read the slot.)
                 crate::descriptor::constant_slots(
                     &own.between,
                     ops.iter().filter_map(|op| match op.to {
-                        To::Slot(heap, index) if index as usize / 4 % parts == part => {
-                            Some((heap, index, gpu + op.at, op.len as u32))
-                        }
+                        To::Slot(heap, index) => Some((heap, index, gpu + op.at, op.len as u32)),
                         _ => None,
                     }),
                 );
             });
-        });
+        } else {
+            let mut buckets: Vec<Vec<(usize, u32, u64, u32)>> =
+                (0..parts).map(|_| Vec::with_capacity(ops.len() / parts + 16)).collect();
+            for op in &ops {
+                if let To::Slot(heap, index) = op.to {
+                    buckets[index as usize / 4 % parts].push((heap, index, gpu + op.at, op.len as u32));
+                }
+            }
+            crate::land::each_under(parts, &|part| {
+                if buckets[part].is_empty() {
+                    return;
+                }
+                crate::descriptor::host::copy_batch::retiring_together(|| {
+                    // (A heap that is gone: nothing can read the slot.)
+                    crate::descriptor::constant_slots(&own.between, buckets[part].iter().copied());
+                });
+            });
+        }
         mark.next(crate::draw::phase::CARD_SLOTS);
-        let copies = ops.iter().filter(|op| matches!(op.to, To::Copy(..))).count();
+        let copies = copied.len();
         DONE[0].fetch_add((ops.len() - copies) as u64, Ordering::Relaxed);
         DONE[1].fetch_add(copies as u64, Ordering::Relaxed);
         DONE[2].fetch_add(ops.iter().map(|op| op.len as u64).sum(), Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         noted(&ops);
         spent.end();
+        let mut step_set = std::collections::HashSet::with_capacity_and_hasher(chosen.len(), Default::default());
+        step_set.extend(chosen.iter().map(|&(i, _)| steps[i]));
         Ok(Some(Taken {
             _timing: timing,
             own,
-            steps: chosen.iter().map(|&(i, _)| steps[i]).collect(),
+            steps: step_set,
             copied,
         }))
     }

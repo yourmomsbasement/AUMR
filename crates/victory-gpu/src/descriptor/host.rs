@@ -3556,6 +3556,179 @@ impl HostHeap {
         self.keep(index, kept.flatten());
     }
 
+    /// Single-lookup variant of [`HostHeap::make_listed`]: invokes `f` with
+    /// mutable access to the cached [`Listed`] state and a borrowed `&View`
+    /// while still inside the `LIST_VIEWS` TLS borrow, eliminating separate
+    /// `listed_view` (TLS lookup + `View::clone`) and `note_listed` (TLS
+    /// lookup) calls. Also retains dynamic-slot resources once per recording
+    /// on `list` (`VICTORY_LIST_KEEP_ONCE=0` falls back to per-slot `keep_ref`).
+    pub(crate) fn make_listed_with(
+        &self,
+        list: &crate::host::HostList,
+        recording: u64,
+        words: [u32; 3],
+        index: u32,
+        f: impl FnOnce(&mut Listed, &View),
+    ) -> bool {
+        if self.sampler {
+            return false;
+        }
+        let keep_once = index >= self.count && list_keep_once();
+        let mut mark = crate::draw::phase::Mark::sampled();
+        LIST_VIEWS.with(|views| {
+            let mut views = views.borrow_mut();
+            if views.is_none() {
+                *views = Some(match ListViews::new() {
+                    Some(v) => v,
+                    None => return false,
+                });
+            }
+            let Some(views) = views.as_mut() else {
+                return false;
+            };
+            if persist_list_views() {
+                let epoch = LIST_VIEWS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+                if views.epoch != epoch {
+                    copy_batch::flush();
+                    views.epoch = epoch;
+                    views.made.clear();
+                }
+                let buf_epoch = BUFFER_VIEWS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+                if views.buf_epoch != buf_epoch {
+                    copy_batch::flush();
+                    views.buf_epoch = buf_epoch;
+                    views.buf_made.clear();
+                }
+                views.recording = recording;
+            } else if views.recording != recording {
+                copy_batch::flush();
+                views.recording = recording;
+                views.made.clear();
+                views.buf_made.clear();
+            }
+            let twins = self.twins.get(index as usize).is_some();
+            if let Some(made) = views.made.get_mut(&words).or_else(|| views.buf_made.get_mut(&words)) {
+                if made.listed_recording != recording {
+                    made.listed.ready = (0, 0, false);
+                    made.listed.tabled = None;
+                    made.listed_recording = recording;
+                }
+                let (at, twin, stride_word) = (made.at, made.twin, made.stride_word);
+                let slot_at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.start + at as usize * views.step };
+                let slot_at1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.start + (at + 1) as usize * views.step };
+                mark.next(crate::draw::phase::L_LOOKUP);
+                self.copy_from(index, slot_at);
+                if twin && twins {
+                    self.copy_from(self.raw + index, slot_at1);
+                    self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.clear_twin(index);
+                }
+                self.write_stride(index, stride_word);
+                mark.next(crate::draw::phase::L_COPY);
+                if keep_once {
+                    if made.kept_recording != recording {
+                        if let Some(res) = made.kept.as_ref() {
+                            list.keep(res);
+                        }
+                        made.kept_recording = recording;
+                    }
+                } else {
+                    self.keep_ref(index, made.kept.as_ref());
+                }
+                mark.next(crate::draw::phase::L_KEEP);
+                f(&mut made.listed, &made.view);
+                return true;
+            }
+            let Some(view) = super::view_at(words[1], words[2]) else {
+                return false;
+            };
+            if matches!(view, View::Constant(..)) {
+                return false;
+            }
+            let tex = is_texture_view(&view);
+            let (map, base) = if tex {
+                (&mut views.made, 0u32)
+            } else {
+                (&mut views.buf_made, ListViews::HALF)
+            };
+            if 2 * map.len() as u32 >= ListViews::HALF {
+                if persist_list_views() {
+                    copy_batch::flush();
+                    map.clear();
+                } else {
+                    return false;
+                }
+            }
+            let at = base + 2 * map.len() as u32;
+            let twin = twinned(&view);
+            let Some(kept) = make_twinned(&view, views.slot(at), Some(views.slot(at + 1))) else {
+                return false;
+            };
+            let stride_word = view_stride_word(&view);
+            let mut listed = Listed {
+                kind: crate::draw::view_kind(&view),
+                texture: tex,
+                ready: (0, 0, false),
+                tabled: None,
+            };
+            if persist_list_views() && kept.is_none() {
+                mark.next(crate::draw::phase::L_LOOKUP);
+                self.copy_from(index, views.slot(at));
+                if twin && twins {
+                    self.copy_from(self.raw + index, views.slot(at + 1));
+                    self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+                } else {
+                    self.clear_twin(index);
+                }
+                copy_batch::flush();
+                self.write_stride(index, stride_word);
+                mark.next(crate::draw::phase::L_COPY);
+                if !keep_once {
+                    self.keep_ref(index, None);
+                }
+                mark.next(crate::draw::phase::L_KEEP);
+                f(&mut listed, &view);
+                return true;
+            }
+            let target = if tex { &mut views.made } else { &mut views.buf_made };
+            let mut entry = target.entry(words).insert_entry(ListView {
+                view,
+                at,
+                twin,
+                stride_word,
+                kept,
+                listed,
+                listed_recording: recording,
+                kept_recording: 0,
+            });
+            let made = entry.get_mut();
+            let slot_at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.start + at as usize * views.step };
+            let slot_at1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.start + (at + 1) as usize * views.step };
+            mark.next(crate::draw::phase::L_LOOKUP);
+            self.copy_from(index, slot_at);
+            if twin && twins {
+                self.copy_from(self.raw + index, slot_at1);
+                self.twins[index as usize].store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                self.clear_twin(index);
+            }
+            self.write_stride(index, stride_word);
+            mark.next(crate::draw::phase::L_COPY);
+            if keep_once {
+                if let Some(res) = made.kept.as_ref() {
+                    list.keep(res);
+                }
+                made.kept_recording = recording;
+            } else {
+                self.keep_ref(index, made.kept.as_ref());
+            }
+            mark.next(crate::draw::phase::L_KEEP);
+            f(&mut made.listed, &made.view);
+            true
+        })
+    }
+
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
     /// from this thread's descriptor of it if the recording `recording` has
     /// made one, else as [`HostHeap::make_at`] does, and keeps that
@@ -3670,7 +3843,7 @@ impl HostHeap {
             let target = if tex { &mut views.made } else { &mut views.buf_made };
             let entry = target
                 .entry(words)
-                .insert_entry(ListView { view, at, twin, stride_word, kept, listed, listed_recording: recording });
+                .insert_entry(ListView { view, at, twin, stride_word, kept, listed, listed_recording: recording, kept_recording: 0 });
             let kept_ref = entry.get().kept.as_ref();
             let slot_at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.start + at as usize * views.step };
             let slot_at1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.start + (at + 1) as usize * views.step };
@@ -7196,6 +7369,8 @@ struct ListView {
     listed: Listed,
     /// The recording for which `listed.ready` and `listed.tabled` were computed.
     listed_recording: u64,
+    /// The recording for which `kept` was already retained on the command list.
+    kept_recording: u64,
 }
 
 /// Global invalidation epoch for persistent texture [`ListViews`] caches across worker threads.
@@ -7313,6 +7488,13 @@ pub(crate) fn note_listed(recording: u64, words: [u32; 3], listed: Listed) {
 /// for every table).
 pub(crate) fn list_views() -> bool {
     crate::toggled!("VICTORY_LIST_VIEWS")
+}
+
+/// Whether `make_listed_with` retains dynamic-slot resources once per recording
+/// on the `HostList` instead of locking `HostHeap::kept[index]` per slot
+/// (`VICTORY_LIST_KEEP_ONCE=0`: per-slot `keep_ref`).
+pub(crate) fn list_keep_once() -> bool {
+    crate::toggled!("VICTORY_LIST_KEEP_ONCE")
 }
 
 #[cfg(test)]
