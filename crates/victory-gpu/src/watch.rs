@@ -732,8 +732,9 @@ pub(crate) fn ask_ahead(ranges: &[(usize, usize)]) {
         clusters.push((i, k));
         i = k;
     }
+    let wide_watch = std::env::var_os("VICTORY_WIDE_WATCH").is_some_and(|v| v == "1");
     let (mut asked, mut written) = (Vec::new(), Vec::new());
-    if clusters.len() >= 2 && crate::toggled!("VICTORY_WIDE_WATCH") {
+    if clusters.len() >= 2 && wide_watch {
         let results: Vec<Mutex<(Vec<(usize, usize)>, Vec<(usize, u16)>)>> =
             (0..clusters.len()).map(|_| Mutex::new((Vec::new(), Vec::new()))).collect();
         let pieces_ref = &pieces;
@@ -976,8 +977,9 @@ fn ask_rest(ranges: &[(usize, usize)]) {
         todo.sort_unstable();
         todo.dedup();
     }
+    let wide_watch = std::env::var_os("VICTORY_WIDE_WATCH").is_some_and(|v| v == "1");
     let mut written = Vec::new();
-    if todo.len() >= 2 && crate::toggled!("VICTORY_WIDE_WATCH") {
+    if todo.len() >= 2 && wide_watch {
         let results: Vec<Mutex<Option<Vec<(usize, u16)>>>> = (0..todo.len()).map(|_| Mutex::new(None)).collect();
         let todo_ref = &todo;
         let results_ref = &results;
