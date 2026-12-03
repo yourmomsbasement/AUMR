@@ -1476,6 +1476,25 @@ thread_local! {
     /// Whether first halves of interpolations are evaluated as the pair
     /// they start ([`with_first_half_pairs`]).
     static FIRST_HALF_PAIRS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Phase 3 guarded runtime specialization: `(root_slot, dword, value)` overrides
+    /// for `RootType::Constants` user-data reads. Empty during normal translation.
+    static CONST_OVERRIDES: std::cell::RefCell<Vec<(u8, u32, u32)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Runs `translate` with `RootType::Constants` `(slot, dword)` reads replaced
+/// by compile-time `u32` constants so `bitcode::opt` folds branches and dead code.
+pub(super) fn with_const_overrides<R>(overrides: &[(u8, u32, u32)], translate: impl FnOnce() -> R) -> R {
+    let prev = CONST_OVERRIDES.with(|c| c.replace(overrides.to_vec()));
+    let result = translate();
+    CONST_OVERRIDES.with(|c| c.replace(prev));
+    result
+}
+
+fn const_override(slot: u8, dword: u32) -> Option<u32> {
+    CONST_OVERRIDES.with(|c| {
+        let v = c.borrow();
+        v.iter().find(|&&(s, d, _)| s == slot && d == dword).map(|&(_, _, val)| val)
+    })
 }
 
 /// Runs `translate` with first halves of interpolations evaluated as the
@@ -3716,7 +3735,12 @@ impl<'a> Lower<'a> {
         let rp = self.x.native.layout[param];
         match rp.root {
             RootType::ResourceHeap | RootType::SamplerHeap => return Val::I32(self.s.m.i32(0)),
-            RootType::Constants | RootType::Table => {}
+            RootType::Constants => {
+                if let Some(val) = const_override(rp.slot, dword) {
+                    return Val::I32(self.s.m.i32(val));
+                }
+            }
+            RootType::Table => {}
             _ => return Val::Missing("a root descriptor"),
         }
         let index = u32::from(rp.user_data) + dword - self.user_first();

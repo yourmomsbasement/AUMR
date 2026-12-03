@@ -62,6 +62,8 @@ mod land;
 mod shr_trace;
 #[cfg(windows)]
 mod launch;
+#[cfg(windows)]
+mod specialize;
 pub mod list;
 pub mod object;
 pub mod pipeline;

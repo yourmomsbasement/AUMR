@@ -487,6 +487,19 @@ pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     }
 }
 
+/// Phase 3 guarded runtime specialization: translates `container` with known
+/// compile-time values for specific `(root_slot, dword)` `RootType::Constants`
+/// entries so `bitcode::opt` folds constant branches and eliminates dead code.
+pub fn translate_specialized(
+    container: &[u8],
+    const_overrides: &[(u8, u32, u32)],
+) -> Result<HostShader, ShaderError> {
+    if const_overrides.is_empty() {
+        return translate(container);
+    }
+    lower::with_const_overrides(const_overrides, || translate(container))
+}
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
     let c = Container::parse(container)?;
     let dxil = c

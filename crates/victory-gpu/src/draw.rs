@@ -3858,6 +3858,23 @@ impl State {
             // SAFETY: an open list; the root signature has the word.
             unsafe { list.list.SetComputeRoot32BitConstant(param, packed, word) };
         }
+        if crate::specialize::on() {
+            let mut hp = self.host_pipeline;
+            {
+                let roots = self.roots_ref(true);
+                crate::specialize::maybe_bind(
+                    self.pipeline as usize,
+                    list,
+                    p,
+                    &mut hp,
+                    |slot, dword| match roots.get(usize::from(slot)) {
+                        Some(Root::Constants(c)) => c.get(dword as usize).copied(),
+                        _ => None,
+                    },
+                );
+            }
+            self.host_pipeline = hp;
+        }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };
         self.buffers_written();
