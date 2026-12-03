@@ -3153,6 +3153,9 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// Host resources retained directly for dynamic descriptor tables without
+    /// COM `QueryInterface` to `IUnknown`.
+    kept_resources: Vec<ID3D12Resource>,
     /// In-place shadows (`Shadow::in_place`) kept alive until the list resets,
     /// deduplicated by pointer so they never enter `Step::Refresh` or `Refreshes`.
     kept_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>>,
@@ -3229,6 +3232,7 @@ impl Deferred {
         self.uploads.clear();
         self.prelude_uploads.clear();
         self.kept.clear();
+        self.kept_resources.clear();
         self.kept_shadows.clear();
         self.kept_shadow_ptrs.clear();
         self.bound.clear();
@@ -8846,6 +8850,12 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    /// Keeps an `ID3D12Resource` alive until the list is reset without COM
+    /// `QueryInterface` overhead (caller deduplicates per recording).
+    pub(crate) fn keep_resource(&self, resource: &ID3D12Resource) {
+        self.deferred().kept_resources.push(resource.clone());
     }
 
     /// Whether this is the first time since the reset that the list asks

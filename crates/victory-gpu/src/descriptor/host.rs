@@ -3606,6 +3606,10 @@ impl HostHeap {
                 views.made.clear();
                 views.buf_made.clear();
             }
+            if views.kept_ptrs_recording != recording {
+                views.kept_ptrs.clear();
+                views.kept_ptrs_recording = recording;
+            }
             let twins = self.twins.get(index as usize).is_some();
             if let Some(made) = views.made.get_mut(&words).or_else(|| views.buf_made.get_mut(&words)) {
                 if made.listed_recording != recording {
@@ -3629,7 +3633,10 @@ impl HostHeap {
                 if keep_once {
                     if made.kept_recording != recording {
                         if let Some(res) = made.kept.as_ref() {
-                            list.keep(res);
+                            use windows::core::Interface;
+                            if views.kept_ptrs.insert(res.as_raw() as usize) {
+                                list.keep_resource(res);
+                            }
                         }
                         made.kept_recording = recording;
                     }
@@ -3717,7 +3724,10 @@ impl HostHeap {
             mark.next(crate::draw::phase::L_COPY);
             if keep_once {
                 if let Some(res) = made.kept.as_ref() {
-                    list.keep(res);
+                    use windows::core::Interface;
+                    if views.kept_ptrs.insert(res.as_raw() as usize) {
+                        list.keep_resource(res);
+                    }
                 }
                 made.kept_recording = recording;
             } else {
@@ -7417,6 +7427,9 @@ struct ListViews {
     start: usize,
     made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     buf_made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Raw `ID3D12Resource` pointers already retained on the current recording's `HostList`.
+    kept_ptrs: std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    kept_ptrs_recording: u64,
 }
 
 impl ListViews {
@@ -7446,6 +7459,8 @@ impl ListViews {
                 start,
                 made: Default::default(),
                 buf_made: Default::default(),
+                kept_ptrs: Default::default(),
+                kept_ptrs_recording: 0,
             })
         }
     }

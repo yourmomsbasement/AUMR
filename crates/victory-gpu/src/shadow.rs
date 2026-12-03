@@ -4302,9 +4302,19 @@ impl Shadow {
             // changed; none for a page that is not there (left as it is, and
             // looked at again next time) or that had too many.
             type Done = Option<Vec<(usize, usize)>>;
+            struct SyncDone(Vec<std::cell::UnsafeCell<Done>>);
+            // SAFETY: each index `i` is written exclusively by task `i` in `each_under`,
+            // and read only after `each_under` joins.
+            unsafe impl Sync for SyncDone {}
+            impl SyncDone {
+                unsafe fn set(&self, i: usize, val: Done) {
+                    // SAFETY: caller guarantees exclusive access to index `i`.
+                    unsafe { *self.0[i].get() = val };
+                }
+            }
             let left = std::sync::atomic::AtomicI64::new(*runs_left as i64);
             let over = std::sync::atomic::AtomicBool::new(false);
-            let done: Vec<Mutex<Done>> = stale.iter().map(|_| Mutex::new(None)).collect();
+            let done = SyncDone(stale.iter().map(|_| std::cell::UnsafeCell::new(None)).collect());
             let page_of = |i: usize| -> (usize, usize) { ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e)) };
             let one = |i: usize| {
                 let (lo, hi) = page_of(i);
@@ -4315,7 +4325,10 @@ impl Shadow {
                     // no two pages are the same.
                     let runs = unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) };
                     match runs {
-                        Ok(runs) => *done[i].lock().unwrap_or_else(|e| e.into_inner()) = runs,
+                        Ok(runs) => {
+                            // SAFETY: index `i` is exclusively owned by this task.
+                            unsafe { done.set(i, runs) };
+                        }
                         Err(()) => over.store(true, Ordering::Relaxed),
                     }
                 }
@@ -4327,13 +4340,15 @@ impl Shadow {
             } else {
                 (0..stale.len()).for_each(one);
             }
+            drop(before);
+            drop(merging);
             *runs_left = left.into_inner().max(0) as usize;
             let mut taken = Vec::new();
             let mut all_runs: Vec<(usize, usize)> = Vec::new();
             let mut run_count = 0u64;
             let mut run_bytes = 0u64;
-            for (i, runs) in done.into_iter().enumerate() {
-                let Some(runs) = runs.into_inner().unwrap_or_else(|e| e.into_inner()) else {
+            for (i, runs) in done.0.into_iter().enumerate() {
+                let Some(runs) = runs.into_inner() else {
                     continue;
                 };
                 let (lo, hi) = ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e));
@@ -4354,8 +4369,6 @@ impl Shadow {
                 MERGED[2].fetch_add(run_bytes, Ordering::Relaxed);
                 self.card_changed_runs(all_runs.into_iter());
             }
-            drop(before);
-            drop(merging);
             {
                 let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                 let mut filled = 0usize;

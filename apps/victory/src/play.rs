@@ -38,6 +38,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_JOIN_COPIES", "1"),
     ("VICTORY_CARD_STEPS", "2"),
     ("VICTORY_CARD_AWAKE", "1"),
+    ("VICTORY_CARD_POOL", "1"),
+    ("VICTORY_POOL_CARD_HASHES", "1"),
     ("VICTORY_CARD_BUFFERS_MIN_KB", "64"),
     ("VICTORY_INDIRECT_WINDOW", "1"),
     ("VICTORY_INDIRECT_BATCH", "2"),

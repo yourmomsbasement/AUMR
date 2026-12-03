@@ -549,6 +549,9 @@ pub(crate) struct State {
     /// The dynamic slots the list holds: title heap, host heap id, first,
     /// count; given back when the list has run, is reset or released.
     dynamic: Vec<(usize, u64, u32, u32)>,
+    /// Pre-allocated slab of dynamic slots `(heap_ptr, host_id, next_slot, remaining)`
+    /// already tracked in `self.dynamic`, avoiding per-table `HostHeap::dynamic` locks.
+    dynamic_slab: (usize, u64, u32, u32),
     /// Root SRVs bound as one-view tables in this list: (title heap, title
     /// address; 0 for none) → dynamic slot, host copy, and last refreshed list epoch.
     root_srv_slots: std::collections::HashMap<(usize, u64), (u32, Option<std::sync::Arc<crate::shadow::Shadow>>, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
@@ -593,6 +596,7 @@ impl State {
         for (heap, id, first, n) in self.dynamic.drain(..) {
             crate::descriptor::release_dynamic(heap, id, first, n);
         }
+        self.dynamic_slab = (0, 0, 0, 0);
         self.fresh_tables.clear();
         self.direct_ready.clear();
         self.recording = 0;
@@ -4754,18 +4758,47 @@ impl State {
                 continue;
             }
             phase::count(phase::C_MISS_ENTRIES, u64::from(n));
-            let Some(first) = host.dynamic(n).or_else(|| {
-                crate::host::settle_for_fence();
-                host.dynamic(n)
-            }) else {
-                // No room: the draw must not run with the title's own
-                // offsets (slots never made for it); `bind` drops it.
-                made.push((slot, u32::MAX));
-                continue;
+            let heap_ptr = std::ptr::from_ref(heap) as usize;
+            let host_id = host.id();
+            let first = if n <= 64 && crate::toggled!("VICTORY_DYNAMIC_SLAB") {
+                const SLAB: u32 = 128;
+                if self.dynamic_slab.0 == heap_ptr
+                    && self.dynamic_slab.1 == host_id
+                    && self.dynamic_slab.3 >= n
+                {
+                    let f = self.dynamic_slab.2;
+                    self.dynamic_slab.2 += n;
+                    self.dynamic_slab.3 -= n;
+                    f
+                } else if let Some(slab_first) = host.dynamic(SLAB) {
+                    self.dynamic.push((heap_ptr, host_id, slab_first, SLAB));
+                    self.dynamic_slab = (heap_ptr, host_id, slab_first + n, SLAB - n);
+                    slab_first
+                } else {
+                    let Some(f) = host.dynamic(n).or_else(|| {
+                        crate::host::settle_for_fence();
+                        host.dynamic(n)
+                    }) else {
+                        made.push((slot, u32::MAX));
+                        continue;
+                    };
+                    self.dynamic.push((heap_ptr, host_id, f, n));
+                    f
+                }
+            } else {
+                let Some(f) = host.dynamic(n).or_else(|| {
+                    crate::host::settle_for_fence();
+                    host.dynamic(n)
+                }) else {
+                    // No room: the draw must not run with the title's own
+                    // offsets (slots never made for it); `bind` drops it.
+                    made.push((slot, u32::MAX));
+                    continue;
+                };
+                self.dynamic.push((heap_ptr, host_id, f, n));
+                f
             };
             self.fresh_tables.insert(key, FreshTable { first, epoch: 0, ready: Vec::new() });
-            self.dynamic
-                .push((std::ptr::from_ref(heap) as usize, host.id(), first, n));
             // The title's own slots of this table: what the draw reads of
             // them it brings up to date here, in the dynamic slots.
             let title_first = heap.index(table).filter(|first| first + n <= host.count());
