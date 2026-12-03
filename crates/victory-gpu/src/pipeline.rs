@@ -100,6 +100,32 @@ pub(crate) fn kept() -> [u64; 7] {
     ]
 }
 
+/// Extracts a readable shader symbol name (if embedded in the container,
+/// e.g. `CS_*`, `PS_*`, `MS_*`, `VS_*`) for a 16-hex-char shader hash.
+/// Used only when `VICTORY_GPU_PASS_PROFILE=1`.
+#[cfg(windows)]
+pub(crate) fn debug_name_for_hash(hash: &str) -> Option<String> {
+    let shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
+    let map = shaders.as_ref()?;
+    let shader = map.values().find(|s| s.hash == hash)?;
+    let bytes = &shader.container;
+    for prefix in [&b"CS_"[..], &b"PS_"[..], &b"MS_"[..], &b"VS_"[..], &b"AS_"[..]] {
+        if let Some(pos) = bytes.windows(prefix.len()).position(|w| w == prefix) {
+            let end = bytes[pos..]
+                .iter()
+                .take(96)
+                .position(|&b| !(b.is_ascii_alphanumeric() || b == b'_' || b == b':' || b == b'.'))
+                .unwrap_or(96.min(bytes.len() - pos));
+            if end >= 4 {
+                if let Ok(s) = std::str::from_utf8(&bytes[pos..pos + end]) {
+                    return Some(s.to_owned());
+                }
+            }
+        }
+    }
+    None
+}
+
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);

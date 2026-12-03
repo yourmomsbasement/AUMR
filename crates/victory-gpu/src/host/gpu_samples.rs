@@ -306,17 +306,40 @@ fn report_passes(frames: f64) {
         .collect();
     rows.sort_by(|a, b| b.0.total_cmp(&a.0));
     let total_ms: f64 = rows.iter().map(|r| r.0).sum();
+    let (mut compute_ms, mut mesh_ms, mut vertex_ms, mut other_ms) = (0.0, 0.0, 0.0, 0.0);
+    for (ms, _, name) in &rows {
+        if name.starts_with("[compute ") {
+            compute_ms += *ms;
+        } else if name.starts_with("[mesh ") {
+            mesh_ms += *ms;
+        } else if name.starts_with("[vertex ") {
+            vertex_ms += *ms;
+        } else {
+            other_ms += *ms;
+        }
+    }
     tracing::info!(
-        "GPU pass profile (VICTORY_GPU_PASS_PROFILE=1, 1/{} lists, {} retired): {:.2} ms/frame across {} pipelines",
+        "GPU pass profile (VICTORY_GPU_PASS_PROFILE=1, 1/{} lists, {} retired): {:.2} ms/frame across {} pipelines (compute {:.2}, mesh {:.2}, vertex {:.2}, other {:.2})",
         1u64 << PASS_STRIDE_SHIFT,
         retired,
         total_ms,
-        rows.len()
+        rows.len(),
+        compute_ms,
+        mesh_ms,
+        vertex_ms,
+        other_ms
     );
-    for (ms, segs, name) in rows.into_iter().take(25) {
+    for (ms, segs, name) in rows.into_iter().take(30) {
         if ms < 0.05 {
             break;
         }
-        tracing::info!("  GPU pass: {ms:6.2} ms/frame ({segs:5.1} segs/frame): {name}");
+        let sym = name
+            .split(|c: char| !c.is_ascii_hexdigit())
+            .find(|tok| tok.len() == 16)
+            .and_then(crate::pipeline::debug_name_for_hash);
+        match sym {
+            Some(s) => tracing::info!("  GPU pass: {ms:6.2} ms/frame ({segs:5.1} segs/frame): {name} [{s}]"),
+            None => tracing::info!("  GPU pass: {ms:6.2} ms/frame ({segs:5.1} segs/frame): {name}"),
+        }
     }
 }
