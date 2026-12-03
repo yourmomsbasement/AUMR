@@ -5467,10 +5467,128 @@ impl Host {
         let own = if send::own() { send::take(self, &dirty) } else { None };
         taking.end();
         timer.next(crate::draw::phase::SEND_TAKE);
-        // Plan compare ranges ahead of recording so `sync` and `check` command
-        // lists can be recorded concurrently (`VICTORY_PARALLEL_CARD_RECORD=0`
-        // falls back to sequential recording).
-        let mut plan_ranges: Vec<CardRange> = Vec::new();
+        let mut sync_cmd: Option<ID3D12CommandList> = None;
+        let batch_exec = crate::toggled!("VICTORY_BATCH_CARD_EXEC");
+        if !dirty.is_empty() {
+            let Some(sync) = work.sync.pop().or_else(|| self.make_prelude()) else {
+                fail(format_args!("no host list to bring host copies in the card's memory up to date"));
+            };
+            let _recording = crate::timeline::span("copies in the card's memory: the list");
+            let (allocator, list) = &sync;
+            // SAFETY: the list's last run finished (it ran ahead of a
+            // submission that was waited for, and came back after that);
+            // live buffers, and the ranges lie in them.
+            let recorded = unsafe {
+                (|| -> windows::core::Result<Option<ID3D12CommandList>> {
+                    allocator.Reset()?;
+                    list.Reset(allocator, None)?;
+                    timings[0] = gpu_samples::begin(0, list);
+                    if upcheck::on() {
+                        looks = upcheck::record(self, list, &dirty);
+                    }
+                    // Every copy first, then one barrier call, then every
+                    // pass: a wait between each copy and its pass had the
+                    // card do them one after the other.
+                    let mut sent = Vec::new();
+                    let mut transitioned = Vec::new();
+                    if let Some(own) = &own {
+                        own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)));
+                    }
+                    timer.next(crate::draw::phase::SEND_OWN_RECORD);
+                    for (shadow, ranges) in &dirty {
+                        let Some((staging, before, _)) = shadow.card_sides() else {
+                            continue;
+                        };
+                        if own.is_none() {
+                            for &(a, b) in ranges {
+                                list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
+                            }
+                        }
+                        let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
+                        crate::shadow::CARD_STATS[0].fetch_add(bytes, Ordering::Relaxed);
+                        crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
+                        #[cfg(feature = "diagnostics")]
+                        traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
+                        if own.is_none() && before.is_some() && !ranges.is_empty() {
+                            let raw = shadow.buffer.as_raw();
+                            if !transitioned.contains(&raw) {
+                                transitioned.push(raw);
+                                sent.push(transition(
+                                    &shadow.buffer,
+                                    D3D12_RESOURCE_STATE_COPY_DEST,
+                                    D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                ));
+                            }
+                        }
+                    }
+                    timer.next(crate::draw::phase::SEND_COPIES);
+                    if let Some(s) = &timings[0] { s.end(list); }
+                    timings[1] = gpu_samples::begin(1, list);
+                    if !sent.is_empty() {
+                        list.ResourceBarrier(&sent);
+                    }
+                    list.SetComputeRootSignature(&work.root);
+                    list.SetPipelineState(&work.pso);
+                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    for (shadow, ranges) in &dirty {
+                        let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
+                            continue;
+                        };
+                        list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
+                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                        let joins = rehash_runs() || own.is_some();
+                        let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
+                            vec![shadow.card_run(0, usize::MAX)]
+                        } else {
+                            let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
+                            for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
+                                match runs.last_mut() {
+                                    Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
+                                    _ => runs.push(run),
+                                }
+                            }
+                            runs
+                        };
+                        let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
+                        CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
+                        CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
+                        for run in runs {
+                            card_pass(list, &run, size as u32, 0, 0);
+                        }
+                    }
+                    timer.next(crate::draw::phase::SEND_PASSES);
+                    if let Some(s) = &timings[1] { s.end(list); }
+                    list.Close()?;
+                    let cmd: ID3D12CommandList = list.cast()?;
+                    let out = if batch_exec {
+                        Some(cmd)
+                    } else {
+                        self.queue.ExecuteCommandLists(&[Some(cmd)]);
+                        None
+                    };
+                    timer.next(crate::draw::phase::SEND_CLOSE_EXECUTE);
+                    Ok(out)
+                })()
+            };
+            match recorded {
+                Ok(cmd) => sync_cmd = cmd,
+                Err(e) => fail(format_args!("host copies in the card's memory could not be brought up to date ({e})")),
+            }
+            used.push((false, sync));
+        }
+        drop(order);
+        timer.next(crate::draw::phase::CARD_RECORD_SEND);
+        let mut plan = CardPlan {
+            _timings: timings,
+            ranges: Vec::new(),
+            sync: sync_cmd,
+            check: None,
+            _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
+            lists: used,
+            sent_as,
+            looks,
+            sends: own.map(send::Own::memory),
+        };
         let mut at = work.taken;
         for (shadow, ranges) in &declared {
             let mut sorted = ranges.clone();
@@ -5488,7 +5606,7 @@ impl Host {
                     continue;
                 };
                 let compared = twin && u64::from(at + span.pieces) * 4 <= work.differs.2;
-                plan_ranges.push(CardRange {
+                plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
                     declared: (from, to),
                     span,
@@ -5507,7 +5625,7 @@ impl Host {
                 && twin
                 && u64::from(at + span.pieces) * 4 <= work.differs.2
             {
-                plan_ranges.push(CardRange {
+                plan.ranges.push(CardRange {
                     shadow: shadow.clone(),
                     declared: (*from, from + len),
                     span,
@@ -5518,31 +5636,14 @@ impl Host {
                 at += span.pieces;
             }
         }
+        timer.next(crate::draw::phase::CARD_PLAN);
         work.taken = at;
-        let has_compare = plan_ranges.iter().any(|r| r.compared);
-        let parallel_record = !dirty.is_empty() && has_compare && crate::toggled!("VICTORY_PARALLEL_CARD_RECORD");
-        let sync_prelude = if !dirty.is_empty() {
-            Some(work.sync.pop().or_else(|| self.make_prelude()).unwrap_or_else(|| {
-                fail(format_args!("no host list to bring host copies in the card's memory up to date"));
-            }))
-        } else {
-            None
-        };
-        let check_prelude = if has_compare {
-            Some(work.check.pop().or_else(|| self.make_prelude()).unwrap_or_else(|| {
+        let _record_compare = crate::draw::phase::span(crate::draw::phase::CARD_RECORD_COMPARE);
+        if plan.ranges.iter().any(|r| r.compared) {
+            let Some(check) = work.check.pop().or_else(|| self.make_prelude()) else {
                 fail(format_args!("no host list for the compare of host copies in the card's memory"));
-            }))
-        } else {
-            None
-        };
-        let root_ref = &work.root;
-        let pso_ref = &work.pso;
-        let differs_va = unsafe { work.differs.0.GetGPUVirtualAddress() };
-        let batch_exec = crate::toggled!("VICTORY_BATCH_CARD_EXEC");
-        let record_check = |check: &Prelude| -> (windows::core::Result<ID3D12CommandList>, Option<gpu_samples::Sample>) {
-            let _record_compare = crate::draw::phase::span(crate::draw::phase::CARD_RECORD_COMPARE);
-            let (allocator, list) = check;
-            let mut sample = None;
+            };
+            let (allocator, list) = &check;
             // SAFETY: the list's last run finished (its submission was
             // waited for, and it came back after that); live buffers; the
             // compare's own root signature.
@@ -5550,7 +5651,7 @@ impl Host {
                 (|| -> windows::core::Result<ID3D12CommandList> {
                     allocator.Reset()?;
                     list.Reset(allocator, None)?;
-                    sample = gpu_samples::begin(2, list);
+                    plan._timings[2] = gpu_samples::begin(2, list);
                     // What the submission's shaders wrote, first.
                     list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                         Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
@@ -5561,174 +5662,24 @@ impl Host {
                             }),
                         },
                     }]);
-                    list.SetComputeRootSignature(root_ref);
-                    list.SetPipelineState(pso_ref);
-                    list.SetComputeRootUnorderedAccessView(3, differs_va);
-                    for r in plan_ranges.iter().filter(|r| r.compared) {
+                    list.SetComputeRootSignature(&work.root);
+                    list.SetPipelineState(&work.pso);
+                    list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    for r in plan.ranges.iter().filter(|r| r.compared) {
                         let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
                             continue;
                         };
                         list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
                         list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        // (What is only looked at keeps its hashes: what
-                        // changed there is the next declared range's to land.)
                         card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                         card_top_note_compare(&r.shadow, r.span.pieces);
                     }
-                    if let Some(s) = &sample { s.end(list); }
+                    if let Some(s) = &plan._timings[2] { s.end(list); }
                     list.Close()?;
                     list.cast()
                 })()
             };
-            (recorded, sample)
-        };
-        let mut sync_cmd: Option<ID3D12CommandList> = None;
-        let mut check_result: Option<(windows::core::Result<ID3D12CommandList>, Option<gpu_samples::Sample>)> = None;
-        let record_sync = |sync: &Prelude,
-                           looks: &mut Option<upcheck::Looks>,
-                           timings: &mut [Option<gpu_samples::Sample>; 3],
-                           timer: &mut crate::draw::phase::Mark|
-         -> windows::core::Result<Option<ID3D12CommandList>> {
-            let _recording = crate::timeline::span("copies in the card's memory: the list");
-            let (allocator, list) = sync;
-            // SAFETY: the list's last run finished (it ran ahead of a
-            // submission that was waited for, and came back after that);
-            // live buffers, and the ranges lie in them.
-            unsafe {
-                allocator.Reset()?;
-                list.Reset(allocator, None)?;
-                timings[0] = gpu_samples::begin(0, list);
-                if upcheck::on() {
-                    *looks = upcheck::record(self, list, &dirty);
-                }
-                // Every copy first, then one barrier call, then every
-                // pass: a wait between each copy and its pass had the
-                // card do them one after the other.
-                let mut sent = Vec::new();
-                let mut transitioned = Vec::new();
-                if let Some(own) = &own {
-                    own.record(self, list, &dirty, |shadow| looks.as_ref().is_some_and(|l| l.hold(shadow)));
-                }
-                timer.next(crate::draw::phase::SEND_OWN_RECORD);
-                for (shadow, ranges) in &dirty {
-                    let Some((staging, before, _)) = shadow.card_sides() else {
-                        continue;
-                    };
-                    if own.is_none() {
-                        for &(a, b) in ranges {
-                            list.CopyBufferRegion(&shadow.buffer, a as u64, staging, a as u64, (b - a) as u64);
-                        }
-                    }
-                    let bytes: u64 = ranges.iter().map(|&(a, b)| (b - a) as u64).sum();
-                    crate::shadow::CARD_STATS[0].fetch_add(bytes, Ordering::Relaxed);
-                    crate::shadow::CARD_STATS[1].fetch_add(ranges.len() as u64, Ordering::Relaxed);
-                    #[cfg(feature = "diagnostics")]
-                    traffic::moved(traffic::UP, shadow.span(), ranges.iter().copied());
-                    if own.is_none() && before.is_some() && !ranges.is_empty() {
-                        let raw = shadow.buffer.as_raw();
-                        if !transitioned.contains(&raw) {
-                            transitioned.push(raw);
-                            sent.push(transition(
-                                &shadow.buffer,
-                                D3D12_RESOURCE_STATE_COPY_DEST,
-                                D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-                            ));
-                        }
-                    }
-                }
-                timer.next(crate::draw::phase::SEND_COPIES);
-                if let Some(s) = &timings[0] { s.end(list); }
-                timings[1] = gpu_samples::begin(1, list);
-                if !sent.is_empty() {
-                    list.ResourceBarrier(&sent);
-                }
-                list.SetComputeRootSignature(root_ref);
-                list.SetPipelineState(pso_ref);
-                list.SetComputeRootUnorderedAccessView(3, differs_va);
-                for (shadow, ranges) in &dirty {
-                    let (Some((_, Some(before), _)), size) = (shadow.card_sides(), shadow.card_hash_size()) else {
-                        continue;
-                    };
-                    list.SetComputeRootShaderResourceView(1, shadow.buffer.GetGPUVirtualAddress());
-                    list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                    let joins = rehash_runs() || own.is_some();
-                    let runs: Vec<crate::shadow::CardSpan> = if whole.iter().any(|s| Arc::ptr_eq(s, shadow)) {
-                        vec![shadow.card_run(0, usize::MAX)]
-                    } else {
-                        let mut runs: Vec<crate::shadow::CardSpan> = Vec::new();
-                        for run in ranges.iter().map(|&(a, b)| shadow.card_run(a, b)) {
-                            match runs.last_mut() {
-                                Some(last) if joins && (last.first, last.pieces) == (run.first, run.pieces) => last.to = last.to.max(run.to),
-                                _ => runs.push(run),
-                            }
-                        }
-                        runs
-                    };
-                    let runs = if joins { crate::shadow::joined_piece_runs(runs) } else { runs };
-                    CARD_PASSES[0].fetch_add(runs.len() as u64, Ordering::Relaxed);
-                    CARD_PASSES[1].fetch_add(runs.iter().map(|r| u64::from(r.pieces)).sum::<u64>(), Ordering::Relaxed);
-                    for run in runs {
-                        card_pass(list, &run, size as u32, 0, 0);
-                    }
-                }
-                timer.next(crate::draw::phase::SEND_PASSES);
-                if let Some(s) = &timings[1] { s.end(list); }
-                list.Close()?;
-                let cmd: ID3D12CommandList = list.cast()?;
-                let out = if batch_exec {
-                    Some(cmd)
-                } else {
-                    self.queue.ExecuteCommandLists(&[Some(cmd)]);
-                    None
-                };
-                timer.next(crate::draw::phase::SEND_CLOSE_EXECUTE);
-                Ok(out)
-            }
-        };
-        if parallel_record {
-            let sync = sync_prelude.as_ref().unwrap();
-            let check = check_prelude.as_ref().unwrap();
-            let check_slot = &mut check_result;
-            let recorded = crate::land::run_aside(
-                || {
-                    *check_slot = Some(record_check(check));
-                },
-                || record_sync(sync, &mut looks, &mut timings, &mut timer),
-            );
-            match recorded {
-                Ok(cmd) => sync_cmd = cmd,
-                Err(e) => fail(format_args!("host copies in the card's memory could not be brought up to date ({e})")),
-            }
-            used.push((false, sync_prelude.unwrap()));
-        } else {
-            if let Some(sync) = sync_prelude {
-                match record_sync(&sync, &mut looks, &mut timings, &mut timer) {
-                    Ok(cmd) => sync_cmd = cmd,
-                    Err(e) => fail(format_args!("host copies in the card's memory could not be brought up to date ({e})")),
-                }
-                used.push((false, sync));
-            }
-            if let Some(check) = check_prelude.as_ref() {
-                check_result = Some(record_check(check));
-            }
-        }
-        drop(order);
-        timer.next(crate::draw::phase::CARD_RECORD_SEND);
-        let mut plan = CardPlan {
-            _timings: timings,
-            ranges: plan_ranges,
-            sync: sync_cmd,
-            check: None,
-            _synced: dirty.into_iter().map(|(shadow, _)| shadow).collect(),
-            lists: used,
-            sent_as,
-            looks,
-            sends: own.map(send::Own::memory),
-        };
-        timer.next(crate::draw::phase::CARD_PLAN);
-        if let (Some(check), Some((recorded, sample))) = (check_prelude, check_result) {
-            plan._timings[2] = sample;
             match recorded {
                 Ok(list) => plan.check = Some(list),
                 Err(e) => fail(format_args!("the compare of host copies in the card's memory could not be recorded ({e})")),
