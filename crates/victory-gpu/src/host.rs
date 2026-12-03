@@ -6468,13 +6468,15 @@ impl Host {
         let async_recycle = *ASYNC_RECYCLE
             .get_or_init(|| std::env::var_os("VICTORY_ASYNC_RECYCLE").is_none_or(|v| v != "0"));
         if async_recycle {
+            let lag = bury_lag() as usize;
+            let cap = if crate::toggled!("VICTORY_ASYNC_RECYCLE_LAG") { lag + 64 } else { 64 };
             let need_help = {
                 let mut l = line();
                 let n = l.landed.len();
-                if n > bury_lag() as usize {
+                if n > lag {
                     l.poke = true;
                 }
-                n > 64
+                n > cap
             };
             LINE_MOVED.notify_one();
             if need_help {
