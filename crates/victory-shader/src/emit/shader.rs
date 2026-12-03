@@ -127,6 +127,11 @@ pub const USER_DISPATCH_THREADS_X: u32 = 0x106;
 /// closest-hit loops guard hardware `RayQuery` execution on matching this base
 /// address so Near vs Far TLASes never mismatch.
 pub const USER_TLAS_BASE_256: u32 = 0x107;
+/// `RootType::Other` code of a user-data dword the host sets at a direct 2D
+/// compute dispatch (`Dispatch(x, y, 1)` with `x > 1 && y > 1`): `(y << 16) | x`
+/// (`0` for indirect or non-2D dispatches, which bypasses CTA swizzling).
+/// Asked for by eligible 2D compute shaders when `VICTORY_CTA_SWIZZLE` is set.
+pub const USER_DISPATCH_GROUPS_XY: u32 = 0x108;
 
 /// `ShaderFlags` bits (metadata) and their `SFI0` feature bits.
 pub(crate) mod flags {

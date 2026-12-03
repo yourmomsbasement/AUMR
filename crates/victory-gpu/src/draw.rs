@@ -1667,7 +1667,9 @@ impl State {
             return (crate::dxr::mirror::current_tlas_title_addr() >> 8) as u32;
         }
         // All of every group, unless the dispatch says otherwise.
-        if kind == victory_shader::emit::USER_DISPATCH_THREADS_X {
+        if kind == victory_shader::emit::USER_DISPATCH_THREADS_X
+            || kind == victory_shader::emit::USER_DISPATCH_GROUPS_XY
+        {
             return 0;
         }
         if kind == USER_ROOT_ADDRESS || kind == USER_ROOT_ADDRESS + 1 {
@@ -3846,6 +3848,15 @@ impl State {
                 // SAFETY: an open list; the root signature has the word.
                 unsafe { list.list.SetComputeRoot32BitConstant(param, threads[0], word) };
             }
+        }
+        if let Some((param, word)) = compute_word(p, victory_shader::emit::USER_DISPATCH_GROUPS_XY) {
+            let packed = if x > 1 && y > 1 && z == 1 && x <= 0xFFFF && y <= 0xFFFF {
+                (y << 16) | x
+            } else {
+                0
+            };
+            // SAFETY: an open list; the root signature has the word.
+            unsafe { list.list.SetComputeRoot32BitConstant(param, packed, word) };
         }
         // SAFETY: an open list with everything set.
         unsafe { list.list.Dispatch(x, y, z) };

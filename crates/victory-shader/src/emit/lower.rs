@@ -365,6 +365,10 @@ struct Lower<'a> {
     /// With `fast_exchange_on()`: DXIL blocks that performed a double-buffered `exchange_halves`
     /// without a subsequent group barrier yet, mapped to the next buffer parity (0 or 1).
     exchange_block: HashMap<usize, u32>,
+    /// Phase 2 experimental CTA Group-ID swizzling mode for eligible 2D compute shaders.
+    swizzle_mode: CtaSwizzle,
+    /// Cached swizzled `(group_id.x, group_id.y)` computed in the entry block.
+    swizzled_gid: Option<(V, V)>,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
@@ -1365,11 +1369,80 @@ fn fast_exchange_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE64_FAST_EXCHANGE").is_none_or(|v| v != "0"))
 }
 
+/// Phase 2 experimental Thread-Group ID swizzling mode (`VICTORY_CTA_SWIZZLE`):
+/// bijectively remaps 2D `SV_GroupID.xy` on eligible atomic-free compute shaders
+/// to improve L1/L2 spatial cache locality. Strictly OFF by default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CtaSwizzle {
+    Off,
+    /// Vertical strips of width 8 CTAs (`v8`).
+    V8,
+    /// Vertical strips of width 16 CTAs (`v16`).
+    V16,
+    /// Horizontal strips of height 8 CTAs (`h8`).
+    H8,
+    /// Horizontal strips of height 16 CTAs (`h16`).
+    H16,
+    /// 4x4 Morton / Z-order tiles (`m4`).
+    M4,
+    /// 8x8 Morton / Z-order tiles (`m8`).
+    M8,
+}
+
+impl CtaSwizzle {
+    fn parse(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "v8" => Self::V8,
+            "v16" => Self::V16,
+            "h8" => Self::H8,
+            "h16" => Self::H16,
+            "m4" => Self::M4,
+            "m8" => Self::M8,
+            _ => Self::Off,
+        }
+    }
+
+    fn code(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::V8 => 1,
+            Self::V16 => 2,
+            Self::H8 => 3,
+            Self::H16 => 4,
+            Self::M4 => 5,
+            Self::M8 => 6,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_CTA_SWIZZLE: std::cell::Cell<Option<CtaSwizzle>> = const { std::cell::Cell::new(None) };
+}
+
+fn cta_swizzle() -> CtaSwizzle {
+    #[cfg(test)]
+    if let Some(m) = TEST_CTA_SWIZZLE.get() {
+        return m;
+    }
+    static MODE: std::sync::OnceLock<CtaSwizzle> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        std::env::var("VICTORY_CTA_SWIZZLE")
+            .ok()
+            .map_or(CtaSwizzle::Off, |v| CtaSwizzle::parse(&v))
+    })
+}
+
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware.
+/// what it writes for the console's own hardware (plus any experimental CTA swizzle mode).
 pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::raw_views(),
+        host_rdna() | (cta_swizzle().code() << 16),
+    ]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1913,6 +1986,23 @@ impl<'a> Lower<'a> {
                 }
             }
         }
+        let swizzle_mode = {
+            let mode = cta_swizzle();
+            if mode != CtaSwizzle::Off
+                && matches!(x.native.io, StageIo::Cs(_))
+                && !crate::spill::is_spilled(x.native)
+                && x.io.inputs.iter().any(|&(_, i)| matches!(i, Input::GroupId(0)))
+                && x.io.inputs.iter().any(|&(_, i)| matches!(i, Input::GroupId(1)))
+                && !insts().any(|i| {
+                    matches!(i.fields, Fields::Buffer { .. } | Fields::Flat { .. } | Fields::Image { .. })
+                        && i.name().contains("atomic")
+                })
+            {
+                mode
+            } else {
+                CtaSwizzle::Off
+            }
+        };
         Lower {
             s,
             x,
@@ -2000,6 +2090,8 @@ impl<'a> Lower<'a> {
             clane: None,
             pair: None,
             exchange_block: HashMap::new(),
+            swizzle_mode,
+            swizzled_gid: None,
             halves,
             ticket,
             wave_base: None,
@@ -3238,7 +3330,12 @@ impl<'a> Lower<'a> {
             // host's value can be.
             Input::FrontFace => (13, 0),
             Input::ThreadIdInGroup(c) => return self.thread_id(c),
-            Input::GroupId(c) => return self.compute_id("groupId.i32", 94, c),
+            Input::GroupId(c) => {
+                if c < 2 && self.swizzle_mode != CtaSwizzle::Off {
+                    return Val::I32(self.swizzled_group_id(c));
+                }
+                return self.compute_id("groupId.i32", 94, c);
+            }
             Input::GroupInfo => return Val::Missing("the thread-group info SGPR"),
             Input::MeshGroup => {
                 let Val::I32(g) = self.compute_id("groupId.i32", 94, 0) else {
@@ -3310,6 +3407,137 @@ impl<'a> Lower<'a> {
             self.s
                 .op(entry, name, Attr::ReadNone, self.s.t.i32, opcode, &[c]),
         )
+    }
+
+    /// Phase 2 experimental Thread-Group ID swizzling: bijectively remaps
+    /// `(SV_GroupID.x, SV_GroupID.y)` in the entry block using the host-supplied
+    /// `USER_DISPATCH_GROUPS_XY` (`(num_y << 16) | num_x`, or `0` to bypass).
+    fn swizzled_group_id(&mut self, comp: u8) -> V {
+        if let Some((sx, sy)) = self.swizzled_gid {
+            return if comp == 0 { sx } else { sy };
+        }
+        let Val::I32(gx) = self.compute_id("groupId.i32", 94, 0) else {
+            unreachable!()
+        };
+        let Val::I32(gy) = self.compute_id("groupId.i32", 94, 1) else {
+            unreachable!()
+        };
+        let packed = self.host_word(
+            RootType::Other(super::shader::USER_DISPATCH_GROUPS_XY),
+            0,
+            0,
+        );
+        let e = self.s.entry;
+        let zero = self.s.m.i32(0);
+        let one = self.s.m.i32(1);
+        let k16 = self.s.m.i32(16);
+        let mask16 = self.s.m.i32(0xFFFF);
+        let has_dim = self.s.m.cmp(e, pred::NE, packed, zero);
+        let num_x = self.s.m.bin(e, Bin::And, packed, mask16);
+        let num_y = self.s.m.bin(e, Bin::LShr, packed, k16);
+        let (swz_x, swz_y, active) = match self.swizzle_mode {
+            CtaSwizzle::V8 | CtaSwizzle::V16 => {
+                let shift = if self.swizzle_mode == CtaSwizzle::V8 { 3u32 } else { 4u32 };
+                let t_mask = self.s.m.i32((1u32 << shift) - 1);
+                let align_mask = self.s.m.i32(!((1u32 << shift) - 1));
+                let kshift = self.s.m.i32(shift);
+                let full_x = self.s.m.bin(e, Bin::And, num_x, align_mask);
+                let in_full = self.s.m.cmp(e, pred::IULT, gx, full_x);
+                let active = self.s.m.bin(e, Bin::And, has_dim, in_full);
+                let strip_size = self.s.m.bin(e, Bin::Shl, num_y, kshift);
+                let sz_zero = self.s.m.cmp(e, pred::EQ, strip_size, zero);
+                let safe_sz = self.s.m.select(e, sz_zero, one, strip_size);
+                let row = self.s.m.bin(e, Bin::Mul, gy, full_x);
+                let flat = self.s.m.bin(e, Bin::Add, row, gx);
+                let strip = self.s.m.bin(e, Bin::UDiv, flat, safe_sz);
+                let strip_base = self.s.m.bin(e, Bin::Mul, strip, safe_sz);
+                let rem = self.s.m.bin(e, Bin::Sub, flat, strip_base);
+                let strip_x = self.s.m.bin(e, Bin::Shl, strip, kshift);
+                let lx = self.s.m.bin(e, Bin::And, rem, t_mask);
+                let sx = self.s.m.bin(e, Bin::Or, strip_x, lx);
+                let sy = self.s.m.bin(e, Bin::LShr, rem, kshift);
+                (sx, sy, active)
+            }
+            CtaSwizzle::H8 | CtaSwizzle::H16 => {
+                let shift = if self.swizzle_mode == CtaSwizzle::H8 { 3u32 } else { 4u32 };
+                let t_mask = self.s.m.i32((1u32 << shift) - 1);
+                let align_mask = self.s.m.i32(!((1u32 << shift) - 1));
+                let kshift = self.s.m.i32(shift);
+                let full_y = self.s.m.bin(e, Bin::And, num_y, align_mask);
+                let in_full = self.s.m.cmp(e, pred::IULT, gy, full_y);
+                let active = self.s.m.bin(e, Bin::And, has_dim, in_full);
+                let strip_size = self.s.m.bin(e, Bin::Shl, num_x, kshift);
+                let sz_zero = self.s.m.cmp(e, pred::EQ, strip_size, zero);
+                let safe_sz = self.s.m.select(e, sz_zero, one, strip_size);
+                let col = self.s.m.bin(e, Bin::Mul, gx, full_y);
+                let flat = self.s.m.bin(e, Bin::Add, col, gy);
+                let strip = self.s.m.bin(e, Bin::UDiv, flat, safe_sz);
+                let strip_base = self.s.m.bin(e, Bin::Mul, strip, safe_sz);
+                let rem = self.s.m.bin(e, Bin::Sub, flat, strip_base);
+                let strip_y = self.s.m.bin(e, Bin::Shl, strip, kshift);
+                let ly = self.s.m.bin(e, Bin::And, rem, t_mask);
+                let sy = self.s.m.bin(e, Bin::Or, strip_y, ly);
+                let sx = self.s.m.bin(e, Bin::LShr, rem, kshift);
+                (sx, sy, active)
+            }
+            CtaSwizzle::M4 | CtaSwizzle::M8 => {
+                let shift = if self.swizzle_mode == CtaSwizzle::M4 { 2u32 } else { 3u32 };
+                let align_mask = self.s.m.i32(!((1u32 << shift) - 1));
+                let kshift = self.s.m.i32(shift);
+                let k2shift = self.s.m.i32(2 * shift);
+                let local_mask = self.s.m.i32((1u32 << (2 * shift)) - 1);
+                let full_x = self.s.m.bin(e, Bin::And, num_x, align_mask);
+                let full_y = self.s.m.bin(e, Bin::And, num_y, align_mask);
+                let in_x = self.s.m.cmp(e, pred::IULT, gx, full_x);
+                let in_y = self.s.m.cmp(e, pred::IULT, gy, full_y);
+                let in_xy = self.s.m.bin(e, Bin::And, in_x, in_y);
+                let active = self.s.m.bin(e, Bin::And, has_dim, in_xy);
+                let tiles_x = self.s.m.bin(e, Bin::LShr, full_x, kshift);
+                let tx_zero = self.s.m.cmp(e, pred::EQ, tiles_x, zero);
+                let safe_tx = self.s.m.select(e, tx_zero, one, tiles_x);
+                let row = self.s.m.bin(e, Bin::Mul, gy, full_x);
+                let flat = self.s.m.bin(e, Bin::Add, row, gx);
+                let tile = self.s.m.bin(e, Bin::LShr, flat, k2shift);
+                let local = self.s.m.bin(e, Bin::And, flat, local_mask);
+                let ty = self.s.m.bin(e, Bin::UDiv, tile, safe_tx);
+                let ty_row = self.s.m.bin(e, Bin::Mul, ty, safe_tx);
+                let tx = self.s.m.bin(e, Bin::Sub, tile, ty_row);
+                // Deinterleave Morton bits: even bits -> lx, odd bits -> ly.
+                let k2 = self.s.m.i32(2);
+                let k3 = self.s.m.i32(3);
+                let k4 = self.s.m.i32(4);
+                let k8 = self.s.m.i32(8);
+                let b0 = self.s.m.bin(e, Bin::And, local, one);
+                let m2 = self.s.m.bin(e, Bin::And, local, k4);
+                let b2 = self.s.m.bin(e, Bin::LShr, m2, one);
+                let mut lx = self.s.m.bin(e, Bin::Or, b0, b2);
+                let m1 = self.s.m.bin(e, Bin::And, local, k2);
+                let b1 = self.s.m.bin(e, Bin::LShr, m1, one);
+                let m3 = self.s.m.bin(e, Bin::And, local, k8);
+                let b3 = self.s.m.bin(e, Bin::LShr, m3, k2);
+                let mut ly = self.s.m.bin(e, Bin::Or, b1, b3);
+                if shift == 3 {
+                    let k16b = self.s.m.i32(16);
+                    let k32 = self.s.m.i32(32);
+                    let m4 = self.s.m.bin(e, Bin::And, local, k16b);
+                    let b4 = self.s.m.bin(e, Bin::LShr, m4, k2);
+                    let m5 = self.s.m.bin(e, Bin::And, local, k32);
+                    let b5 = self.s.m.bin(e, Bin::LShr, m5, k3);
+                    lx = self.s.m.bin(e, Bin::Or, lx, b4);
+                    ly = self.s.m.bin(e, Bin::Or, ly, b5);
+                }
+                let tx_s = self.s.m.bin(e, Bin::Shl, tx, kshift);
+                let ty_s = self.s.m.bin(e, Bin::Shl, ty, kshift);
+                let sx = self.s.m.bin(e, Bin::Or, tx_s, lx);
+                let sy = self.s.m.bin(e, Bin::Or, ty_s, ly);
+                (sx, sy, active)
+            }
+            CtaSwizzle::Off => unreachable!(),
+        };
+        let out_x = self.s.m.select(e, active, swz_x, gx);
+        let out_y = self.s.m.select(e, active, swz_y, gy);
+        self.swizzled_gid = Some((out_x, out_y));
+        if comp == 0 { out_x } else { out_y }
     }
 
     fn find_input(&self, row: u8, channel: u8) -> Option<(usize, u8)> {
@@ -14476,5 +14704,99 @@ mod tests {
         assert!(f10(0x3FF).is_nan());
         // A 16-bit float is a half already, sign included.
         assert_eq!(half(0xBC00 << half_shift(16)), -1.0);
+    }
+
+    #[test]
+    fn cta_swizzle_bijection_and_lowering() {
+        use super::{CtaSwizzle, TEST_CTA_SWIZZLE};
+        let eval = |mode: CtaSwizzle, gx: u32, gy: u32, num_x: u32, num_y: u32| -> (u32, u32) {
+            if num_x == 0 || num_y == 0 {
+                return (gx, gy);
+            }
+            match mode {
+                CtaSwizzle::Off => (gx, gy),
+                CtaSwizzle::V8 | CtaSwizzle::V16 => {
+                    let shift = if mode == CtaSwizzle::V8 { 3u32 } else { 4u32 };
+                    let t_mask = (1u32 << shift) - 1;
+                    let full_x = num_x & !t_mask;
+                    if gx >= full_x {
+                        return (gx, gy);
+                    }
+                    let strip_size = (num_y << shift).max(1);
+                    let flat = gy * full_x + gx;
+                    let strip = flat / strip_size;
+                    let rem = flat - strip * strip_size;
+                    ((strip << shift) | (rem & t_mask), rem >> shift)
+                }
+                CtaSwizzle::H8 | CtaSwizzle::H16 => {
+                    let shift = if mode == CtaSwizzle::H8 { 3u32 } else { 4u32 };
+                    let t_mask = (1u32 << shift) - 1;
+                    let full_y = num_y & !t_mask;
+                    if gy >= full_y {
+                        return (gx, gy);
+                    }
+                    let strip_size = (num_x << shift).max(1);
+                    let flat = gx * full_y + gy;
+                    let strip = flat / strip_size;
+                    let rem = flat - strip * strip_size;
+                    (rem >> shift, (strip << shift) | (rem & t_mask))
+                }
+                CtaSwizzle::M4 | CtaSwizzle::M8 => {
+                    let shift = if mode == CtaSwizzle::M4 { 2u32 } else { 3u32 };
+                    let align_mask = !((1u32 << shift) - 1);
+                    let full_x = num_x & align_mask;
+                    let full_y = num_y & align_mask;
+                    if gx >= full_x || gy >= full_y {
+                        return (gx, gy);
+                    }
+                    let tiles_x = (full_x >> shift).max(1);
+                    let flat = gy * full_x + gx;
+                    let tile = flat >> (2 * shift);
+                    let local = flat & ((1u32 << (2 * shift)) - 1);
+                    let ty = tile / tiles_x;
+                    let tx = tile - ty * tiles_x;
+                    let mut lx = (local & 1) | ((local & 4) >> 1);
+                    let mut ly = ((local & 2) >> 1) | ((local & 8) >> 2);
+                    if shift == 3 {
+                        lx |= (local & 16) >> 2;
+                        ly |= (local & 32) >> 3;
+                    }
+                    ((tx << shift) | lx, (ty << shift) | ly)
+                }
+            }
+        };
+        let modes = [
+            CtaSwizzle::V8,
+            CtaSwizzle::V16,
+            CtaSwizzle::H8,
+            CtaSwizzle::H16,
+            CtaSwizzle::M4,
+            CtaSwizzle::M8,
+        ];
+        let dims = [(32u32, 16u32), (19, 13), (7, 5), (1, 10), (10, 1), (320, 180)];
+        for mode in modes {
+            for (nx, ny) in dims {
+                let mut seen = vec![false; (nx * ny) as usize];
+                for gy in 0..ny {
+                    for gx in 0..nx {
+                        let (sx, sy) = eval(mode, gx, gy, nx, ny);
+                        assert!(sx < nx && sy < ny, "{mode:?} ({nx}x{ny}) out of bounds: ({sx},{sy})");
+                        let idx = (sy * nx + sx) as usize;
+                        assert!(!seen[idx], "{mode:?} ({nx}x{ny}) duplicate ({sx},{sy})");
+                        seen[idx] = true;
+                    }
+                }
+                assert!(seen.into_iter().all(|v| v), "{mode:?} ({nx}x{ny}) missed a group");
+            }
+            // Verify lowering succeeds for a 2D compute shader using GroupId(0) and GroupId(1).
+            let words = [
+                0x8002_0100, // s_add_u32 s2, s0, s1
+                S_ENDPGM,
+            ];
+            let prev = TEST_CTA_SWIZZLE.replace(Some(mode));
+            let res = lowers(&words, 3 << 7);
+            TEST_CTA_SWIZZLE.set(prev);
+            res.unwrap_or_else(|e| panic!("CTA swizzle {mode:?} failed to lower: {e}"));
+        }
     }
 }
