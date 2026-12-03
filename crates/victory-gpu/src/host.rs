@@ -584,12 +584,12 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 }
 
 /// Whether the periodic idle sweep runs asynchronously on a dedicated
-/// background thread (`victory-sweep`) instead of stalling the GPU pipeline
-/// and blocking `victory-submit` (`VICTORY_ASYNC_SWEEP=0`: legacy synchronous
-/// `settle` + `sweep`).
+/// background thread (`victory-sweep`). Off by default (`VICTORY_ASYNC_SWEEP=1`
+/// to opt in) because `shadow::let_go_idle` and `resource::let_go_idle` rely on
+/// running only when `!behind` (no GPU submissions in flight).
 fn async_sweep_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_SWEEP").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_SWEEP").is_some_and(|v| v == "1"))
 }
 
 /// Signals the background `victory-sweep` thread to run one `sweep()` pass.
