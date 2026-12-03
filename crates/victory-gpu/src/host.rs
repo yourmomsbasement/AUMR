@@ -3237,7 +3237,13 @@ impl Deferred {
         self.filled.clear();
         self.textures.clear();
         self.writes.clear();
-        self.backs.clear();
+        if crate::toggled!("VICTORY_READBACK_POOL") {
+            for (buf, _, _) in self.backs.drain(..) {
+                return_read_back_buffer(buf);
+            }
+        } else {
+            self.backs.clear();
+        }
         self.back_wanted.clear();
         self.texture_backs.clear();
         self.has_placed = false;
@@ -3250,8 +3256,42 @@ impl Drop for Deferred {
     fn drop(&mut self) {
         give_chunks(std::mem::take(&mut self.plane_uploads));
         give_uploads(std::mem::take(&mut self.pooled_uploads));
+        if crate::toggled!("VICTORY_READBACK_POOL") {
+            for (buf, _, _) in self.backs.drain(..) {
+                return_read_back_buffer(buf);
+            }
+        }
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+    }
+}
+
+/// Pooled D3D12 readback buffers (`VICTORY_READBACK_POOL`, default on).
+/// Returned only when a `HostList`'s `Deferred` is cleared/dropped after its
+/// GPU fence has landed.
+static READBACK_POOL: Mutex<(u64, Vec<(u64, ID3D12Resource)>)> = Mutex::new((0, Vec::new()));
+
+fn take_read_back_buffer(width: u64) -> Option<ID3D12Resource> {
+    let mut pool = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    let pos = pool.1.iter().position(|&(w, _)| w == width)?;
+    let (w, buf) = pool.1.swap_remove(pos);
+    pool.0 = pool.0.saturating_sub(w);
+    Some(buf)
+}
+
+fn return_read_back_buffer(buf: ID3D12Resource) {
+    const MAX_COUNT: usize = 24;
+    const MAX_BYTES: u64 = 64 << 20;
+    const MAX_ONE: u64 = 16 << 20;
+    // SAFETY: live readback buffer.
+    let width = unsafe { buf.GetDesc() }.Width;
+    if width == 0 || width > MAX_ONE {
+        return;
+    }
+    let mut pool = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.1.len() < MAX_COUNT && pool.0 + width <= MAX_BYTES {
+        pool.0 += width;
+        pool.1.push((width, buf));
     }
 }
 
@@ -10450,15 +10490,25 @@ impl Host {
 
     /// A buffer in the upload heap, mapped for writing.
     /// A buffer of `size` bytes the card writes and we read (a read back),
-    /// in the state copies into it need.
+    /// in the state copies into it need. Pooled by power-of-2 bucket when
+    /// `VICTORY_READBACK_POOL` is enabled (default on; `=0` allocates fresh).
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+        let pooled = crate::toggled!("VICTORY_READBACK_POOL");
+        let width = if pooled {
+            size.max(4096).next_power_of_two()
+        } else {
+            size.max(1)
+        };
+        if pooled && let Some(buf) = take_read_back_buffer(width) {
+            return Some(buf);
+        }
         let heap = D3D12_HEAP_PROPERTIES {
             Type: D3D12_HEAP_TYPE_READBACK,
             ..Default::default()
         };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: size.max(1),
+            Width: width,
             Height: 1,
             DepthOrArraySize: 1,
             MipLevels: 1,

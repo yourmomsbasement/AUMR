@@ -302,6 +302,16 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
             if taken[i] || matches!(d, Does::Fill { to: false, .. }) {
                 continue;
             }
+            if written.is_empty() {
+                // Only a copy (which writes) can overlap `read` when nothing is written yet.
+                if let Does::Copy { dst, len, .. } = *d
+                    && len > 0
+                    && touched(&read, (dst, dst + len))
+                {
+                    more.push(i);
+                }
+                continue;
+            }
             if let Some((r, w)) = reads_writes(d)
                 && (touched(&written, r) || touched(&written, w) || touched(&read, w))
             {
@@ -328,6 +338,10 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         }
     }
     let order: Vec<usize> = (0..does.len()).filter(|&i| taken[i]).collect();
+    if written.is_empty() {
+        // No taken copies: `behind` is empty and every taken fill is level 0.
+        return Ok(order.into_iter().map(|i| (i, 0)).collect());
+    }
     // What stays on the CPU and reads what an earlier taken copy writes
     // would read it too early.
     let mut behind: Vec<(usize, usize)> = Vec::new();
@@ -362,15 +376,25 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
         let mut level = 0;
         // Behind what writes what this reads or writes, and, if this
         // writes, behind what reads it.
-        let ahead: Box<dyn Iterator<Item = usize>> =
-            if writes { Box::new(0..out.len()) } else { Box::new(copies.iter().copied()) };
-        for k in ahead {
-            let (j, at): (usize, u32) = out[k];
-            let Some((jr, jw)) = reads_writes(&does[j]) else {
-                continue;
-            };
-            if at >= level && (meet(jw, r) || meet(jw, w) || meet(jr, w)) {
-                level = at + 1;
+        if writes {
+            for k in 0..out.len() {
+                let (j, at): (usize, u32) = out[k];
+                if at >= level
+                    && let Some((jr, jw)) = reads_writes(&does[j])
+                    && (meet(jw, r) || meet(jw, w) || meet(jr, w))
+                {
+                    level = at + 1;
+                }
+            }
+        } else {
+            for &k in &copies {
+                let (j, at): (usize, u32) = out[k];
+                if at >= level
+                    && let Some((jr, jw)) = reads_writes(&does[j])
+                    && (meet(jw, r) || meet(jw, w) || meet(jr, w))
+                {
+                    level = at + 1;
+                }
             }
         }
         if writes {
@@ -393,13 +417,40 @@ fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
 /// The host copy that holds `[from, to)` on the card once what `writers`
 /// write is there: the one they all write it through, or without any the
 /// one shaders would be given.
+#[cfg(test)]
 fn holder(writers: &[Writer], from: usize, to: usize) -> Result<Arc<Shadow>, &'static str> {
+    holder_indexed(writers, &[], from, to)
+}
+
+fn holder_indexed(
+    writers: &[Writer],
+    prefix_max_to: &[usize],
+    from: usize,
+    to: usize,
+) -> Result<Arc<Shadow>, &'static str> {
     let mut found: Option<&Arc<Shadow>> = None;
-    for w in writers.iter().filter(|w| meet((w.from, w.to), (from, to))) {
-        match (&w.shadow, found) {
-            (None, _) => return Err("a read-back or a value behind a flight is written there"),
-            (Some(s), Some(f)) if !Arc::ptr_eq(s, f) => return Err("flights write it through two host copies"),
-            (Some(s), _) => found = Some(s),
+    if prefix_max_to.len() == writers.len() {
+        let end = writers.partition_point(|w| w.from < to);
+        for i in (0..end).rev() {
+            if prefix_max_to[i] <= from {
+                break;
+            }
+            let w = &writers[i];
+            if w.to > from {
+                match (&w.shadow, found) {
+                    (None, _) => return Err("a read-back or a value behind a flight is written there"),
+                    (Some(s), Some(f)) if !Arc::ptr_eq(s, f) => return Err("flights write it through two host copies"),
+                    (Some(s), _) => found = Some(s),
+                }
+            }
+        }
+    } else {
+        for w in writers.iter().filter(|w| meet((w.from, w.to), (from, to))) {
+            match (&w.shadow, found) {
+                (None, _) => return Err("a read-back or a value behind a flight is written there"),
+                (Some(s), Some(f)) if !Arc::ptr_eq(s, f) => return Err("flights write it through two host copies"),
+                (Some(s), _) => found = Some(s),
+            }
         }
     }
     let shadow = match found {
@@ -948,6 +999,13 @@ impl Host {
             }));
             all
         };
+        writers.sort_unstable_by_key(|w| w.from);
+        let mut prefix_max_to = Vec::with_capacity(writers.len());
+        let mut max_to = 0usize;
+        for w in &writers {
+            max_to = max_to.max(w.to);
+            prefix_max_to.push(max_to);
+        }
         mark.next(crate::draw::phase::CARD_WRITERS);
         let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
         // The places read (host copy, address, bytes, level): where in the
@@ -971,7 +1029,7 @@ impl Host {
             let from = match held.get(&(src, len)) {
                 Some(from) => from.clone(),
                 None => {
-                    let from = holder(&writers, src, src + len)?;
+                    let from = holder_indexed(&writers, &prefix_max_to, src, src + len)?;
                     held.insert((src, len), from.clone());
                     from
                 }
@@ -994,7 +1052,7 @@ impl Host {
             };
             let to = match does[i] {
                 Does::Copy { .. } => {
-                    let to = holder(&writers, dst, dst + len)?;
+                    let to = holder_indexed(&writers, &prefix_max_to, dst, dst + len)?;
                     if elsewhere(&does, Arc::as_ptr(&to) as usize, dst, dst + len) {
                         return Err("another host copy of what it writes is read");
                     }
@@ -1009,6 +1067,7 @@ impl Host {
                         to: dst + len,
                         copy: true,
                     });
+                    prefix_max_to.clear();
                     held.clear();
                     To::Copy(to, dst)
                 }
@@ -1089,7 +1148,7 @@ impl Host {
         // (11,000 slots a frame in a street, two descriptors each: on
         // several threads, a slot always on the same one, in the steps'
         // order.)
-        let parts = if ops.len() < 256 { 1 } else { 8 };
+        let parts = if ops.len() < 64 { 1 } else { 8 };
         crate::land::each_under(parts, &|part| {
             crate::descriptor::host::copy_batch::retiring_together(|| {
                 // (A heap that is gone: nothing can read the slot.)
