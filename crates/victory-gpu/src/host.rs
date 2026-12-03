@@ -1545,6 +1545,8 @@ const BATCHES: u32 = 8;
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
     pub(crate) list: ID3D12GraphicsCommandList,
+    /// Cached `ID3D12CommandList` interface pointer to avoid COM `QueryInterface` on every submit.
+    cmd_list: ID3D12CommandList,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -1624,6 +1626,15 @@ pub(crate) struct HostList {
 
 /// A list's prelude: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+
+/// Planned barriers, twin copies, and uploads for a single `HostList::record_prelude`.
+struct PreludePlan {
+    aliasing: Vec<D3D12_RESOURCE_BARRIER>,
+    to_copy: Vec<D3D12_RESOURCE_BARRIER>,
+    syncs: Vec<(std::sync::Arc<crate::resource::HostTexture>, std::sync::Arc<crate::resource::Twin>, bool)>,
+    uploads: Vec<(crate::texture::PreludeUpload, bool)>,
+    barriers: Vec<D3D12_RESOURCE_BARRIER>,
+}
 
 /// Whether the new host list each of the title's lists gets when it is
 /// submitted is left open for the title's next reset ([`HostList::leave_open`];
@@ -5226,9 +5237,11 @@ impl Host {
                     ),
                 );
             }
+            let cmd_list: ID3D12CommandList = list.cast()?;
             Ok(HostList {
                 allocator,
                 list,
+                cmd_list,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
@@ -6998,15 +7011,72 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
-        for list in runs {
+        let parallel_prelude = crate::toggled!("VICTORY_PARALLEL_PRELUDE");
+        let mut pending_preludes: Vec<(usize, usize, PreludePlan)> = Vec::new();
+        let mut prelude_lists_seen: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>> =
+            Default::default();
+        let mut prelude_has_dup = false;
+        for (run_idx, list) in runs.iter().enumerate() {
             list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
-            if let Some(prelude) = list.prelude(&uploads) {
+            if parallel_prelude {
+                if let Some(plan) = list.plan_prelude(uploads) {
+                    if !prelude_lists_seen.insert(std::ptr::from_ref::<HostList>(list) as usize) {
+                        prelude_has_dup = true;
+                    }
+                    let slot_idx = lists.len();
+                    lists.push(None);
+                    pending_preludes.push((run_idx, slot_idx, plan));
+                }
+            } else if let Some(prelude) = list.prelude(&uploads) {
                 lists.push(Some(prelude));
             }
-            lists.push(list.list.cast().ok());
+            lists.push(Some(list.cmd_list.clone()));
+        }
+        if !pending_preludes.is_empty() {
+            if !prelude_has_dup && pending_preludes.len() >= 4 {
+                struct SyncPlans(Vec<(usize, usize, PreludePlan)>);
+                // SAFETY: all `HostList` pointers in `SyncPlans` are distinct (checked by
+                // `!prelude_has_dup`), point to live elements of `runs` for the duration of
+                // `each_under`, each prelude owns its own allocator/list, and every resource
+                // referenced by `PreludePlan` stays alive until after join.
+                unsafe impl Sync for SyncPlans {}
+                struct SyncOut(Vec<std::cell::UnsafeCell<Option<ID3D12CommandList>>>);
+                // SAFETY: each index `i` is written exclusively by task `i` in `each_under`.
+                unsafe impl Sync for SyncOut {}
+                impl SyncOut {
+                    unsafe fn set(&self, i: usize, val: Option<ID3D12CommandList>) {
+                        // SAFETY: caller guarantees exclusive access to index `i`.
+                        unsafe { *self.0[i].get() = val };
+                    }
+                }
+                let n = pending_preludes.len();
+                let plans = SyncPlans(
+                    pending_preludes
+                        .into_iter()
+                        .map(|(run_idx, slot_idx, plan)| (std::ptr::from_ref::<HostList>(runs[run_idx]) as usize, slot_idx, plan))
+                        .collect(),
+                );
+                let out = SyncOut((0..n).map(|_| std::cell::UnsafeCell::new(None)).collect());
+                crate::land::each_under(n, &|i| {
+                    let (list_ptr, _, ref plan) = plans.0[i];
+                    // SAFETY: live, distinct `HostList` from `runs`, only touching `self.prelude`.
+                    let list = unsafe { &*(list_ptr as *const HostList) };
+                    let recorded = list.record_prelude(plan);
+                    // SAFETY: index `i` is exclusively owned by task `i`.
+                    unsafe { out.set(i, recorded) };
+                });
+                let mut out = out.0;
+                for (i, (_, slot_idx, _)) in plans.0.into_iter().enumerate() {
+                    lists[slot_idx] = out[i].get_mut().take();
+                }
+            } else {
+                for (run_idx, slot_idx, plan) in pending_preludes {
+                    lists[slot_idx] = runs[run_idx].record_prelude(&plan);
+                }
+            }
         }
         batch.fill();
         stage.next("submit: the last refreshes");
@@ -8149,6 +8219,144 @@ impl HostList {
     /// from the other, if a list submitted earlier left it behind. Title
     /// textures whose upload is decided at submission (`uploads`,
     /// `crate::texture::prelude_uploads`) are copied into their host copies
+    /// Planned prelude transitions, twin syncs, and uploads for a single `HostList`,
+    /// computed sequentially in submission order so recording can run in parallel.
+    fn plan_prelude(&self, uploads: Vec<(crate::texture::PreludeUpload, bool)>) -> Option<PreludePlan> {
+        const COPY_DEST: u32 = 0x400;
+        const COPY_SOURCE: u32 = 0x800;
+        let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
+        let states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        let mut syncs = Vec::new();
+        let twins = self.twins.lock().unwrap_or_else(|e| e.into_inner());
+        for u in twins.values() {
+            let real = u.twin.behind.load(Ordering::Relaxed);
+            let mut behind = [real & 1 != 0, real & 2 != 0];
+            for side in [0, 1] {
+                if u.needs[side] && behind[side] {
+                    syncs.push((u.depth.clone(), u.twin.clone(), side == 1));
+                    behind = [false; 2];
+                }
+            }
+            let left = [0, 1].map(|side| u.behind[side].unwrap_or(behind[side]));
+            let left = u32::from(left[0]) | (u32::from(left[1]) << 1);
+            u.twin.behind.store(left, Ordering::Relaxed);
+        }
+        drop(twins);
+        let mut to_copy = Vec::new();
+        let mut barriers = Vec::new();
+        let mut copying: std::collections::HashMap<usize, u32, std::hash::BuildHasherDefault<AddressHash>> =
+            Default::default();
+        for (depth, twin, colour) in &syncs {
+            let (from, to) = if *colour {
+                (depth, &twin.colour)
+            } else {
+                (&twin.colour, depth)
+            };
+            for (texture, state) in [(from, COPY_SOURCE), (to, COPY_DEST)] {
+                let key = std::sync::Arc::as_ptr(texture) as usize;
+                let real = texture.state.load(Ordering::Relaxed);
+                copying.insert(key, state);
+                if real != state {
+                    to_copy.push(transition(
+                        &texture.texture,
+                        host_state(real),
+                        host_state(state),
+                    ));
+                    if !states.contains_key(&key) {
+                        barriers.push(transition(
+                            &texture.texture,
+                            host_state(state),
+                            host_state(real),
+                        ));
+                    }
+                }
+            }
+        }
+        let mut aliasing = Vec::new();
+        for (upload, first_upload) in &uploads {
+            let copy = &upload.copy;
+            let key = std::sync::Arc::as_ptr(copy) as usize;
+            if crate::pool::on() && *first_upload {
+                aliasing.push(D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                            pResourceBefore: std::mem::ManuallyDrop::new(None),
+                            // SAFETY: a borrowed pointer the barrier never releases.
+                            pResourceAfter: unsafe { std::mem::transmute_copy(&copy.texture) },
+                        }),
+                    },
+                });
+            }
+            let real = copying.get(&key).copied().unwrap_or_else(|| copy.state.load(Ordering::Relaxed));
+            if real != COPY_DEST {
+                to_copy.push(transition(&copy.texture, host_state(real), host_state(COPY_DEST)));
+                if !states.contains_key(&key) {
+                    barriers.push(transition(&copy.texture, host_state(COPY_DEST), host_state(real)));
+                }
+            }
+            copying.insert(key, COPY_DEST);
+        }
+        barriers.extend(states.iter().filter_map(|(key, (first, last, copy))| {
+            let real = copy.state.swap(*last, Ordering::Relaxed);
+            let real = if copying.is_empty() {
+                real
+            } else {
+                copying.get(key).copied().unwrap_or(real)
+            };
+            (real != *first)
+                .then(|| transition(&copy.texture, host_state(real), host_state(*first)))
+        }));
+        if barriers.is_empty() && syncs.is_empty() && uploads.is_empty() {
+            return None;
+        }
+        Some(PreludePlan {
+            aliasing,
+            to_copy,
+            syncs,
+            uploads,
+            barriers,
+        })
+    }
+
+    /// Records a previously planned prelude into this list's own prelude allocator/list.
+    fn record_prelude(&self, plan: &PreludePlan) -> Option<ID3D12CommandList> {
+        let Some((allocator, list)) = self
+            .prelude
+            .get_or_init(|| host().and_then(|h| h.make_prelude()))
+            .as_ref()
+        else {
+            fail(format_args!("no host list for a state prelude"));
+        };
+        // SAFETY: the prelude is not executing; the textures are live.
+        let recorded = unsafe {
+            allocator.Reset().and_then(|()| {
+                list.Reset(allocator, None)?;
+                if !plan.aliasing.is_empty() {
+                    list.ResourceBarrier(&plan.aliasing);
+                }
+                if !plan.to_copy.is_empty() {
+                    list.ResourceBarrier(&plan.to_copy);
+                }
+                for (depth, twin, colour) in &plan.syncs {
+                    record_twin_copy(list, &depth.texture, twin, *colour);
+                }
+                for (upload, _) in &plan.uploads {
+                    upload.record(list);
+                }
+                if !plan.barriers.is_empty() {
+                    list.ResourceBarrier(&plan.barriers);
+                }
+                list.Close()
+            })
+        };
+        if let Err(e) = recorded {
+            fail(format_args!("a host state prelude did not record ({e})"));
+        }
+        list.cast().ok()
+    }
+
     /// here, right before the list runs (Belobug/VIctory-Belobug-AMD
     /// 5d6bd84).
     fn prelude(&self, uploads: &[(crate::texture::PreludeUpload, bool)]) -> Option<ID3D12CommandList> {
@@ -9925,7 +10133,7 @@ impl Batch {
         let mut spans = spans;
         let fast = crate::watch::fast_refresh();
         let parallel_fast = fast
-            && spans.len() >= 512
+            && spans.len() >= 64
             && crate::watch::is_kept()
             && crate::toggled!("VICTORY_PARALLEL_FAST_REFRESH");
         let many = !fast && spans.len() > FEW;
@@ -9947,12 +10155,13 @@ impl Batch {
                 // Coarse parallel scan + update in a single `wide_each` wave:
                 // 8 coarse chunks avoid both single-threaded 11K-span filtering
                 // and 700-task fine-grained chunk dispatch overhead.
-                const PARTS: usize = 8;
-                let chunk = spans.len().div_ceil(PARTS).max(1);
+                const MAX_PARTS: usize = 8;
+                let parts_want = (spans.len() / 64).clamp(1, MAX_PARTS);
+                let chunk = spans.len().div_ceil(parts_want).max(1);
                 let parts = spans.len().div_ceil(chunk);
                 FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
                 let next_due = std::sync::atomic::AtomicUsize::new(0);
-                let total_work = parts.max(due.len().min(PARTS));
+                let total_work = parts.max(due.len().min(MAX_PARTS));
                 crate::shadow::wide_each(total_work, move |i| {
                     loop {
                         let idx = next_due.fetch_add(1, Ordering::Relaxed);
