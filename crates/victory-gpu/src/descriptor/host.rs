@@ -4132,8 +4132,20 @@ impl HostHeap {
     }
 
     pub(crate) fn constant_at_base(&self, index: u32, buffer: &ID3D12Resource, base_gpu: u64, gpu: u64, size: u32) {
+        self.constant_at_base_keep(index, buffer, base_gpu, gpu, size, true);
+    }
+
+    pub(crate) fn constant_at_base_keep(
+        &self,
+        index: u32,
+        buffer: &ID3D12Resource,
+        base_gpu: u64,
+        gpu: u64,
+        size: u32,
+        keep: bool,
+    ) {
         static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
+        let holds = keep && *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
         let Some(host) = host() else { return };
         let desc = D3D12_CONSTANT_BUFFER_VIEW_DESC {
             BufferLocation: gpu,
@@ -4167,9 +4179,11 @@ impl HostHeap {
         }
         self.twin_made(index, twin.is_some());
         self.write_stride(index, 0);
-        // After the descriptor: what it showed is let go when nothing shows
-        // it any more.
-        self.keep_ref(index, holds.then_some(buffer));
+        if keep {
+            // After the descriptor: what it showed is let go when nothing shows
+            // it any more.
+            self.keep_ref(index, holds.then_some(buffer));
+        }
     }
 
     /// Where a descriptor for slot `index` is made, then [`HostHeap::put`]:

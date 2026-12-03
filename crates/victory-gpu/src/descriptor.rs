@@ -902,7 +902,11 @@ pub(crate) fn constant_slots(
             }
         };
         if let Some(host) = found {
-            host.constant_at_base(index, buffer, base_gpu, gpu, size);
+            // `constant_slots` is called by `card_steps` for dynamic slots whose
+            // backing `own.between` buffer is already kept alive by `Taken` until
+            // the submission lands; skip per-slot `kept[index]` mutex + AddRef/Release.
+            let keep = !crate::toggled!("VICTORY_CARD_SLOTS_NO_KEEP");
+            host.constant_at_base_keep(index, buffer, base_gpu, gpu, size, keep);
         }
     }
 }

@@ -2811,10 +2811,16 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // `VICTORY_GUARD_ASK=1` asks every time, as before.
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
-    let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
+    let ask_always = *ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"));
+    let mut held_g = None;
+    let known = !ask_always
         && (PROTECTED.any(first, first + 1) || {
             let g = guards_timed();
-            g.protected.contains(first) || g.absent.contains(first)
+            let is_known = g.protected.contains(first) || g.absent.contains(first);
+            if is_known {
+                held_g = Some(g);
+            }
+            is_known
         });
     if !known && !is_view(start, end) {
         return None;
@@ -2825,7 +2831,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // other thread asks about it: `ASKING`); what the runtime tells meanwhile
     // takes the block out of the set, and it is looked at as any other.
     let rest = rest();
-    let mut g = guards_timed();
+    let mut g = held_g.unwrap_or_else(guards_timed);
     if g.clean.all_in(first, last) && !BESIDE.any(first, last) && !unsettled(first, last) {
         // Nothing written, mapped or new since the range was last taken.
         #[cfg(feature = "diagnostics")]
@@ -2868,16 +2874,20 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
     let mut run: Option<(usize, usize)> = None;
+    let mut runs_since_yield = 0u32;
     for &block in &written {
         if let Some((from, to)) = run
             && to != block
         {
             protect(&mut g, from, to);
             run = None;
-            // Faults of the title's wait for the lock: each block is done on
-            // its own, and looked at anew below.
-            drop(g);
-            g = guards_timed();
+            runs_since_yield += 1;
+            // Yield the lock when a fault is waiting to settle or every 16 runs.
+            if TO_SETTLE.load(std::sync::atomic::Ordering::Relaxed) != 0 || runs_since_yield >= 16 {
+                runs_since_yield = 0;
+                drop(g);
+                g = guards_timed();
+            }
         }
         // Opened by a fault that took no lock, or another view of such a
         // block's page, and not settled yet: told as written, and left as it
