@@ -3475,11 +3475,13 @@ impl HostHeap {
             if persist_list_views() {
                 let epoch = LIST_VIEWS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
                 if views.epoch != epoch {
+                    copy_batch::flush();
                     views.epoch = epoch;
                     views.made.clear();
                 }
                 views.recording = recording;
             } else if views.recording != recording {
+                copy_batch::flush();
                 views.recording = recording;
                 views.made.clear();
             }
@@ -3492,6 +3494,7 @@ impl HostHeap {
                 }
                 if 2 * views.made.len() as u32 >= ListViews::SLOTS {
                     if persist_list_views() {
+                        copy_batch::flush();
                         views.made.clear();
                     } else {
                         return None;
@@ -3509,6 +3512,8 @@ impl HostHeap {
                 };
                 if persist_list_views() && kept.is_none() {
                     // Never pin a null/unbacked placeholder descriptor across lists.
+                    // Flush before returning because `views.made` is not grown, so
+                    // the next entry in this table will reuse `views.slot(at)`.
                     mark.next(crate::draw::phase::L_LOOKUP);
                     self.copy_from(index, views.slot(at));
                     if twin && twins {
@@ -3517,6 +3522,7 @@ impl HostHeap {
                     } else {
                         self.clear_twin(index);
                     }
+                    copy_batch::flush();
                     self.write_stride(index, stride_word);
                     mark.next(crate::draw::phase::L_COPY);
                     self.keep(index, kept);
@@ -7309,6 +7315,26 @@ pub(crate) mod copy_batch {
             }
             b.0
         })
+    }
+
+    /// Flushes any gathered copies without ending the active batch, so source
+    /// slots in [`ListViews`] can be safely cleared or overwritten mid-table.
+    pub(super) fn flush() {
+        BATCH.with(|b| {
+            let mut b = b.borrow_mut();
+            if b.0 && !b.1.is_empty() {
+                if let Some(host) = crate::host::host() {
+                    if fast_copy_batch_on() {
+                        do_copies_fast(&host.device, &b.1, &b.2);
+                    } else {
+                        let pairs: Vec<(usize, usize)> = b.1.iter().zip(&b.2).map(|(d, s)| (d.ptr, s.ptr)).collect();
+                        do_copies(&host.device, &pairs);
+                    }
+                }
+                b.1.clear();
+                b.2.clear();
+            }
+        });
     }
 
     /// The table is made: its copies are done, and copies go one by one

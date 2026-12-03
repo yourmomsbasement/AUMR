@@ -132,7 +132,8 @@ fn scene_input(shaders: &[Arc<Shader>]) -> bool {
     shaders.iter().any(|s| {
         matches!(
             s.hash.as_str(),
-            "970c4fbb3b017c0e"
+            "61e54e90adccaf6a"
+                | "970c4fbb3b017c0e"
                 | "068c90badc86f1fd"
                 | "e4a7e088c7780ce8"
                 | "ebe4e53f031f5249"
