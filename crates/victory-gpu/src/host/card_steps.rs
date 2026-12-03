@@ -475,12 +475,19 @@ fn does_of(
     fills: Option<&mut Vec<Option<FillTo>>>,
 ) -> (Vec<Does>, Vec<(usize, usize)>) {
     let mut fills = fills;
-    let mut does = Vec::new();
+    let mut does = Vec::with_capacity(runs.len() * 16);
     // Which step each is. One list's lock at a time: a submission may
     // name a list twice.
-    let mut steps = Vec::new();
+    let mut steps = Vec::with_capacity(runs.len() * 16);
     for list in runs {
-        for (i, step) in list.deferred().copies.iter().enumerate() {
+        let deferred = list.deferred();
+        let n = deferred.copies.len();
+        does.reserve(n);
+        steps.reserve(n);
+        if let Some(fills) = fills.as_deref_mut() {
+            fills.reserve(n);
+        }
+        for (i, step) in deferred.copies.iter().enumerate() {
             does.push(match step {
                 &Step::Copy(dst, src, len) => Does::Copy {
                     dst,
@@ -1010,11 +1017,13 @@ impl Host {
         let mut ops: Vec<Op> = Vec::with_capacity(chosen.len());
         // The places read (host copy, address, bytes, level): where in the
         // buffer between their bytes are.
-        let mut places: HashMap<(usize, usize, usize, u32), u64> = HashMap::default();
+        let mut places: HashMap<(usize, usize, usize, u32), u64> =
+            HashMap::with_capacity_and_hasher(chosen.len().min(4096), Default::default());
         // Some 2,800 fills a frame, of a few hundred places: what holds each
         // is looked for once, as long as no copy is added to the writers.
-        let mut held: HashMap<(usize, usize), Arc<Shadow>> = HashMap::default();
-        let mut room = HashMap::default();
+        let mut held: HashMap<(usize, usize), Arc<Shadow>> =
+            HashMap::with_capacity_and_hasher(chosen.len().min(1024), Default::default());
+        let mut room: HashMap<usize, ()> = HashMap::default();
         let mut end = 0u64;
         for &(i, level) in &chosen {
             let Some(((src, _), (dst, _))) = reads_writes(&does[i]) else {

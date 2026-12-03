@@ -882,6 +882,8 @@ pub(crate) fn constant_slots(
     buffer: &windows::Win32::Graphics::Direct3D12::ID3D12Resource,
     slots: impl Iterator<Item = (usize, u32, u64, u32)>,
 ) {
+    // SAFETY: live buffer shared by all slots in this batch.
+    let base_gpu = unsafe { buffer.GetGPUVirtualAddress() };
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
     let mut last: Option<(usize, Option<&host::HostHeap>)> = None;
     for (heap, index, gpu, size) in slots {
@@ -900,7 +902,7 @@ pub(crate) fn constant_slots(
             }
         };
         if let Some(host) = found {
-            host.constant_at(index, buffer, gpu, size);
+            host.constant_at_base(index, buffer, base_gpu, gpu, size);
         }
     }
 }

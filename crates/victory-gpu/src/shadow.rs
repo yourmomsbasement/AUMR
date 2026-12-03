@@ -720,30 +720,49 @@ impl SentRuns {
 /// ([`Shadow::card_merge_relay`]). Notes of sends that every fetch still to
 /// be merged came after are dropped.
 pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)> {
-    let mut out: Vec<(Arc<Shadow>, Vec<(usize, usize)>)> = Vec::new();
     let mut touched = std::mem::take(&mut *TOUCHED.lock().unwrap_or_else(|e| e.into_inner()));
     touched.sort_unstable_by_key(|weak| weak.as_ptr() as usize);
     touched.dedup_by(|a, b| a.ptr_eq(b));
     let fetched = RELAY_FETCHED.load(Ordering::Acquire);
-    for weak in touched {
-        let Some(shadow) = weak.upgrade() else {
-            continue;
-        };
-        let ranges = shadow
+    let use_relay = relay();
+    let take_one = |shadow: &Shadow| -> Vec<(usize, usize)> {
+        shadow
             .card
             .as_ref()
             .filter(|c| c.touched.swap(false, Ordering::AcqRel))
             .map(|c| {
                 let mut dirty = c.dirty.lock().unwrap_or_else(|e| e.into_inner());
                 let ranges = joined(std::mem::take(&mut *dirty));
-                if relay() {
+                if use_relay {
                     let mut sent = c.sent.lock().unwrap_or_else(|e| e.into_inner());
                     sent.forget(fetched);
                     sent.note_joined(sent_as, ranges.clone());
                 }
                 ranges
             })
-            .unwrap_or_default();
+            .unwrap_or_default()
+    };
+    let shadows: Vec<Arc<Shadow>> = touched.into_iter().filter_map(|w| w.upgrade()).collect();
+    if shadows.len() >= 4 && crate::toggled!("VICTORY_WIDE_CARD_DIRTY") {
+        let slots: Vec<Mutex<Vec<(usize, usize)>>> = (0..shadows.len()).map(|_| Mutex::new(Vec::new())).collect();
+        crate::land::each_under(shadows.len(), &|i| {
+            let ranges = take_one(&shadows[i]);
+            if !ranges.is_empty() {
+                *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = ranges;
+            }
+        });
+        let mut out = Vec::with_capacity(shadows.len());
+        for (shadow, slot) in shadows.into_iter().zip(slots) {
+            let ranges = slot.into_inner().unwrap_or_else(|e| e.into_inner());
+            if !ranges.is_empty() {
+                out.push((shadow, ranges));
+            }
+        }
+        return out;
+    }
+    let mut out: Vec<(Arc<Shadow>, Vec<(usize, usize)>)> = Vec::with_capacity(shadows.len());
+    for shadow in shadows {
+        let ranges = take_one(&shadow);
         if !ranges.is_empty() {
             out.push((shadow, ranges));
         }
