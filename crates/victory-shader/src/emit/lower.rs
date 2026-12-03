@@ -362,6 +362,9 @@ struct Lower<'a> {
     clane: Option<V>,
     /// The first exchange dword of this thread's console wave ([`Self::exchange_pair`]).
     pair: Option<V>,
+    /// With `fast_exchange_on()`: DXIL blocks that performed a double-buffered `exchange_halves`
+    /// without a subsequent group barrier yet, mapped to the next buffer parity (0 or 1).
+    exchange_block: HashMap<usize, u32>,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
@@ -1348,6 +1351,20 @@ fn own_bits_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
 }
 
+/// `VICTORY_LDS_ORDER=0`: disable `lds_order` outside `PAIR_MEETINGS` (falls back to a group
+/// barrier before every LDS access in split-wave64 compute shaders).
+fn lds_order_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_ORDER").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_WAVE64_FAST_EXCHANGE=0`: revert to 2-dword single-buffered `exchange_halves`
+/// (2 barriers per exchange, unbatched 2-value exchanges).
+fn fast_exchange_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE64_FAST_EXCHANGE").is_none_or(|v| v != "0"))
+}
+
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
 /// what it writes for the console's own hardware.
@@ -1661,7 +1678,11 @@ impl<'a> Lower<'a> {
         let mut pairs: Option<u32> = None;
         let mut pair_waves = 0;
         // (and only around the LDS accesses whose order counts)
-        let lds_order = if PAIR_MEETINGS.get() { lds_order(p, x.st) } else { LdsOrder::default() };
+        let lds_order = if PAIR_MEETINGS.get() || lds_order_on() {
+            lds_order(p, x.st)
+        } else {
+            LdsOrder::default()
+        };
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
@@ -1744,9 +1765,11 @@ impl<'a> Lower<'a> {
                             split_lds = s.lds_dwords > 0 && group > 32;
                             if crosses {
                                 // lanes 32..63 are the other host wave: masks, lane reads and lane
-                                // numbers go through two exchange dwords past the program's LDS
+                                // numbers go through exchange dwords past the program's LDS
+                                // (4 per console wave when double-buffered, else 2).
                                 exchange = Some((s.lds_dwords, group <= 32, all));
-                                s.lds_dwords += 2 * group.div_ceil(64);
+                                let stride = if fast_exchange_on() { 4 } else { 2 };
+                                s.lds_dwords += stride * group.div_ceil(64);
                             }
                         }
                     }
@@ -1976,6 +1999,7 @@ impl<'a> Lower<'a> {
             exchange,
             clane: None,
             pair: None,
+            exchange_block: HashMap::new(),
             halves,
             ticket,
             wave_base: None,
@@ -2472,8 +2496,7 @@ impl<'a> Lower<'a> {
                 need(self.cur_ir);
                 return Err("a wave reduction where not every lane runs");
             }
-            let (lo0, lo1) = self.exchange_halves(self.cur, r_lo)?;
-            let (hi0, hi1) = self.exchange_halves(self.cur, r_hi)?;
+            let ((lo0, lo1), (hi0, hi1)) = self.exchange_halves_2(self.cur, r_lo, r_hi)?;
             let c = self.cur;
             let d0 = self
                 .s
@@ -2765,6 +2788,14 @@ impl<'a> Lower<'a> {
             self.exit(b)?;
         }
         self.fill_phis()?;
+        if !self.exchange_block.is_empty() {
+            let mut dirty: Vec<usize> = self.exchange_block.keys().copied().collect();
+            dirty.sort_unstable();
+            self.exchange_block.clear();
+            for blk in dirty {
+                self.group_sync(blk);
+            }
+        }
         if total_rq_loops > 0 {
             super::rayquery::note_lowered(total_rq_loops);
         }
@@ -4881,6 +4912,7 @@ impl<'a> Lower<'a> {
     fn meet(&mut self) {
         if self.pairs.is_none() {
             let c = self.cur;
+            self.exchange_block.remove(&c);
             self.group_sync(c);
             return;
         }
@@ -5048,29 +5080,97 @@ impl<'a> Lower<'a> {
             }
             return Ok(self.exchange_pairs(&[mine])[0]);
         }
-        // the pair of dwords of this thread's console wave: its half's, then both
+        // the exchange dwords of this thread's console wave: its half's, then both.
+        // With `fast_exchange_on()`, each console wave has two 2-dword buffers `[0..2]` and
+        // `[2..4]` that alternate within a DXIL block so consecutive exchanges only need 1
+        // `group_sync` each; a single trailing `group_sync` is flushed at block exit (or before
+        // `exchange_halves_2` / `s_barrier` / `meet`).
         let pair = self.exchange_pair(slot);
+        let fast = fast_exchange_on();
+        let buf_base = if fast {
+            let entry = self.exchange_block.entry(at).or_insert(0);
+            let parity = *entry;
+            *entry ^= 1;
+            if parity == 0 {
+                pair
+            } else {
+                let two = self.s.m.i32(2);
+                self.s.m.bin(at, Bin::Add, pair, two)
+            }
+        } else {
+            pair
+        };
         let cl = self.console_lane();
         let five = self.s.m.i32(5);
         let half = self.s.m.bin(at, Bin::LShr, cl, five);
-        let index = self.s.m.bin(at, Bin::Add, pair, half);
+        let index = self.s.m.bin(at, Bin::Add, buf_base, half);
         let lds = self.s.lds();
         let ptr = self.s.m.element(at, lds, index);
         self.s.m.store(at, ptr, mine);
         self.group_sync(at);
         let one = self.s.m.i32(1);
-        let k1 = self.s.m.bin(at, Bin::Add, pair, one);
-        let p0 = self.s.m.element(at, lds, pair);
+        let k1 = self.s.m.bin(at, Bin::Add, buf_base, one);
+        let p0 = self.s.m.element(at, lds, buf_base);
         let p1 = self.s.m.element(at, lds, k1);
         let lo = self.s.m.load(at, p0);
         let hi = self.s.m.load(at, p1);
-        // the slots are written again only after every thread read them
-        self.group_sync(at);
+        if !fast {
+            // the slots are written again only after every thread read them
+            self.group_sync(at);
+        }
         Ok((lo, hi))
     }
 
-    /// The first of the two exchange dwords of this thread's console wave (made in the entry
-    /// block): a group of several console waves has a pair for each.
+    /// Batched two-value exchange between the two halves of a console wave (`a`, `b`):
+    /// with `fast_exchange_on()`, uses all 4 exchange dwords of the console wave in a single
+    /// `group_sync` pair (2 barriers instead of 4).
+    fn exchange_halves_2(&mut self, at: usize, a: V, b: V) -> Result<((V, V), (V, V)), Why> {
+        if !fast_exchange_on() || self.pairs.is_some() || self.local || self.exchange.as_ref().is_none_or(|(_, small, _)| *small) {
+            let r0 = self.exchange_halves(at, a)?;
+            let c = if self.pairs.is_some() { self.cur } else { at };
+            let r1 = self.exchange_halves(c, b)?;
+            return Ok((r0, r1));
+        }
+        let slot = self.exchange.as_ref().expect("exchange").0;
+        // Flush any pending single-value exchange in `at` before reusing all 4 dwords.
+        if self.exchange_block.remove(&at).is_some() {
+            self.group_sync(at);
+        }
+        let pair = self.exchange_pair(slot);
+        let cl = self.console_lane();
+        let (five, one, two, three) = (
+            self.s.m.i32(5),
+            self.s.m.i32(1),
+            self.s.m.i32(2),
+            self.s.m.i32(3),
+        );
+        let half = self.s.m.bin(at, Bin::LShr, cl, five);
+        let idx_a = self.s.m.bin(at, Bin::Add, pair, half);
+        let idx_b = self.s.m.bin(at, Bin::Add, idx_a, two);
+        let lds = self.s.lds();
+        let pa = self.s.m.element(at, lds, idx_a);
+        let pb = self.s.m.element(at, lds, idx_b);
+        self.s.m.store(at, pa, a);
+        self.s.m.store(at, pb, b);
+        self.group_sync(at);
+        let k1 = self.s.m.bin(at, Bin::Add, pair, one);
+        let k2 = self.s.m.bin(at, Bin::Add, pair, two);
+        let k3 = self.s.m.bin(at, Bin::Add, pair, three);
+        let p0 = self.s.m.element(at, lds, pair);
+        let p1 = self.s.m.element(at, lds, k1);
+        let p2 = self.s.m.element(at, lds, k2);
+        let p3 = self.s.m.element(at, lds, k3);
+        let lo_a = self.s.m.load(at, p0);
+        let hi_a = self.s.m.load(at, p1);
+        let lo_b = self.s.m.load(at, p2);
+        let hi_b = self.s.m.load(at, p3);
+        self.group_sync(at);
+        Ok(((lo_a, hi_a), (lo_b, hi_b)))
+    }
+
+    /// The first of the exchange dwords of this thread's console wave (made in the entry
+    /// block): a group of several console waves has 4 dwords (or 2 when `fast_exchange_on()`
+    /// is off) for each.
     fn exchange_pair(&mut self, slot: u32) -> V {
         if let Some(v) = self.pair {
             return v;
@@ -5079,10 +5179,10 @@ impl<'a> Lower<'a> {
         let thread = self.console_thread();
         let six = self.s.m.i32(6);
         let wave = self.s.m.bin(e, Bin::LShr, thread, six);
-        let one = self.s.m.i32(1);
-        let twice = self.s.m.bin(e, Bin::Shl, wave, one);
+        let shift = self.s.m.i32(if fast_exchange_on() { 2 } else { 1 });
+        let off = self.s.m.bin(e, Bin::Shl, wave, shift);
         let base = self.s.m.i32(slot);
-        let v = self.s.m.bin(e, Bin::Add, base, twice);
+        let v = self.s.m.bin(e, Bin::Add, base, off);
         self.pair = Some(v);
         v
     }
@@ -6235,7 +6335,9 @@ impl<'a> Lower<'a> {
                     1 => !self.fence_only.contains(&b),
                     _ => true,
                 };
-                if !waits {
+                if waits {
+                    self.exchange_block.remove(&self.cur);
+                } else {
                     mode &= !1;
                 }
                 let mode = self.s.m.i32(mode);
@@ -9739,9 +9841,7 @@ impl<'a> Lower<'a> {
                             let both = self.exchange_pairs(&[has, mine]);
                             (both[0], both[1])
                         } else {
-                            let has = self.exchange_halves(c, has)?;
-                            let c = self.cur;
-                            (has, self.exchange_halves(c, mine)?)
+                            self.exchange_halves_2(c, has, mine)?
                         };
                         let c = self.cur;
                         let z = self.s.m.i32(0);

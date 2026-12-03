@@ -102,6 +102,19 @@ enum Key {
     Load(V),
 }
 
+/// `VICTORY_PURE_STRIDES=0`: keep `rawBufferLoad` on `SLOT_STRIDES` / `SLOT_TABLE_STRIDES` /
+/// `SLOT_MEMORY` classified as `Effect::Reads` (intra-block only) instead of `Effect::Pure`.
+fn pure_strides_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PURE_STRIDES").is_none_or(|v| v != "0"))
+}
+
+/// `VICTORY_SHADER_LICM=0`: disable safe preheader Loop-Invariant Code Motion.
+fn licm_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_LICM").is_none_or(|v| v != "0"))
+}
+
 /// The blocks reached from the entry, each after the blocks that dominate
 /// it, and each block's children in the dominator tree.
 struct Tree {
@@ -109,6 +122,8 @@ struct Tree {
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
+    /// Immediate dominator per block (`usize::MAX` if unreachable; `0` for entry).
+    idom: Vec<usize>,
 }
 
 /// The comparison that holds exactly when `p` does not (floats 0-15,
@@ -238,6 +253,9 @@ impl Module {
                 if passes & FOLD != 0 {
                     changed |= self.prune();
                 }
+                if passes & REUSE != 0 && licm_on() {
+                    changed |= self.hoist_invariant();
+                }
                 if !changed {
                     break;
                 }
@@ -348,6 +366,7 @@ impl Module {
             order,
             children,
             preds,
+            idom,
         }
     }
 
@@ -694,8 +713,63 @@ impl Module {
         }
     }
 
+    /// Marks handles that refer to Victory's immutable root SRV tables
+    /// (`SLOT_STRIDES`, `SLOT_TABLE_STRIDES`, `SLOT_MEMORY` in `ROOT_CBV_SPACE`).
+    fn immutable_srv_handles(&self) -> Vec<bool> {
+        let mut mark = vec![false; self.insts.len()];
+        if !pure_strides_on() {
+            return mark;
+        }
+        use super::super::shader::{ROOT_CBV_SPACE, SLOT_MEMORY, SLOT_STRIDES, SLOT_TABLE_STRIDES};
+        let is_immutable_slot = |s: i64| {
+            s == i64::from(SLOT_STRIDES)
+                || s == i64::from(SLOT_TABLE_STRIDES)
+                || s == i64::from(SLOT_MEMORY)
+        };
+        for (idx, inst) in self.insts.iter().enumerate() {
+            let Op::Call(f, args) = &inst.op else {
+                continue;
+            };
+            let name = self.funcs[*f as usize].name.as_str();
+            if name == "dx.op.createHandleFromBinding" {
+                let Some(V::Const(bind_c)) = args.get(1) else {
+                    continue;
+                };
+                let Const::Aggregate(fields) = &self.consts[*bind_c as usize].1 else {
+                    continue;
+                };
+                if fields.len() != 4 {
+                    continue;
+                }
+                if let (
+                    Const::Int(lower),
+                    Const::Int(upper),
+                    Const::Int(space),
+                    Const::Int(class),
+                ) = (
+                    &self.consts[fields[0] as usize].1,
+                    &self.consts[fields[1] as usize].1,
+                    &self.consts[fields[2] as usize].1,
+                    &self.consts[fields[3] as usize].1,
+                ) && *lower == *upper
+                    && is_immutable_slot(*lower)
+                    && *space == i64::from(ROOT_CBV_SPACE)
+                    && *class == 0
+                {
+                    mark[idx] = true;
+                }
+            } else if name == "dx.op.annotateHandle"
+                && let Some(&V::Inst(h)) = args.get(1)
+                && mark[h as usize]
+            {
+                mark[idx] = true;
+            }
+        }
+        mark
+    }
+
     /// What kind of instruction `i` is for merging.
-    fn class(&self, effects: &[Effect], i: u32) -> Effect {
+    fn class(&self, effects: &[Effect], pure_handles: &[bool], i: u32) -> Effect {
         match &self.insts[i as usize].op {
             Op::Bin(..)
             | Op::Cast(..)
@@ -719,7 +793,17 @@ impl Module {
             }
             Op::Store(..) | Op::AtomicRmw(..) | Op::CmpXchg(..) => Effect::Writes,
             Op::Phi(_) => Effect::Lanes,
-            Op::Call(f, _) => effects[*f as usize],
+            Op::Call(f, args) => {
+                let eff = effects[*f as usize];
+                if eff == Effect::Reads
+                    && self.funcs[*f as usize].name.starts_with("dx.op.rawBufferLoad")
+                    && let Some(&V::Inst(h)) = args.get(1)
+                    && pure_handles[h as usize]
+                {
+                    return Effect::Pure;
+                }
+                eff
+            }
         }
     }
 
@@ -757,6 +841,7 @@ impl Module {
             return false;
         }
         let effects = self.effects();
+        let pure_handles = self.immutable_srv_handles();
         let tree = self.dominator_tree();
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
@@ -894,7 +979,7 @@ impl Module {
                     changed = true;
                     continue;
                 }
-                let class = self.class(&effects, i);
+                let class = self.class(&effects, &pure_handles, i);
                 if passes & REUSE != 0
                     && class == Effect::Pure
                     && let Some(key) = self.key(i)
@@ -953,6 +1038,135 @@ impl Module {
             }
         }
         true
+    }
+
+    /// Safe preheader Loop-Invariant Code Motion: hoists pure, non-trapping
+    /// instructions (including `cbufferLoadLegacy`, `getDimensions`, uniform
+    /// handles, and immutable `SLOT_STRIDES`/`SLOT_MEMORY` loads) out of natural
+    /// loops whose header has a dedicated unconditional preheader (`idom[h]` with
+    /// `Term::Br(h)`). Only hoists from blocks guaranteed to execute on every
+    /// entry/iteration (header or dominating all loop latches) so no speculative
+    /// work is ever introduced.
+    fn hoist_invariant(&mut self) -> bool {
+        if self.blocks.len() < 2 {
+            return false;
+        }
+        let effects = self.effects();
+        let pure_handles = self.immutable_srv_handles();
+        let tree = self.dominator_tree();
+        let n = self.blocks.len();
+        let dominates = |a: usize, mut b: usize| -> bool {
+            while b != usize::MAX {
+                if b == a {
+                    return true;
+                }
+                let next = tree.idom[b];
+                if next == b {
+                    break;
+                }
+                b = next;
+            }
+            false
+        };
+        // Map each instruction to its defining block.
+        let mut def_block = vec![usize::MAX; self.insts.len()];
+        for &b in &tree.order {
+            for &i in self.blocks[b].phis.iter().chain(&self.blocks[b].body) {
+                def_block[i as usize] = b;
+            }
+        }
+        // Collect natural loops by header: list of back-edge latches `tail -> h`.
+        let mut latches: HashMap<usize, Vec<usize>> = HashMap::new();
+        for &b in &tree.order {
+            for &s in successors(self.blocks[b].term).iter() {
+                if dominates(s, b) {
+                    latches.entry(s).or_default().push(b);
+                }
+            }
+        }
+        if latches.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        // Process headers in reverse RPO (innermost loops first).
+        for &h in tree.order.iter().rev() {
+            let Some(h_latches) = latches.get(&h) else {
+                continue;
+            };
+            let pre = tree.idom[h];
+            if pre == usize::MAX
+                || pre == h
+                || !matches!(self.blocks[pre].term, Some(Term::Br(t)) if t == h)
+            {
+                continue;
+            }
+            // Collect natural loop body blocks.
+            let mut in_loop = vec![false; n];
+            in_loop[h] = true;
+            let mut stack: Vec<usize> = Vec::new();
+            for &tail in h_latches {
+                if !in_loop[tail] {
+                    in_loop[tail] = true;
+                    stack.push(tail);
+                }
+            }
+            while let Some(x) = stack.pop() {
+                for &p in &tree.preds[x] {
+                    if !in_loop[p] {
+                        in_loop[p] = true;
+                        stack.push(p);
+                    }
+                }
+            }
+            // Walk loop blocks in RPO; only hoist from blocks guaranteed to run
+            // on every iteration (header or dominating all latches).
+            for &b in &tree.order {
+                if !in_loop[b] {
+                    continue;
+                }
+                if b != h && !h_latches.iter().all(|&tail| dominates(b, tail)) {
+                    continue;
+                }
+                let body = std::mem::take(&mut self.blocks[b].body);
+                let mut kept = Vec::with_capacity(body.len());
+                for i in body {
+                    let hoistable = self.class(&effects, &pure_handles, i) == Effect::Pure
+                        && match &self.insts[i as usize].op {
+                            // Avoid hoisting potential integer divide-by-zero out of guards.
+                            Op::Bin(Bin::UDiv | Bin::URem, _, d) => {
+                                self.int_k(*d).is_some_and(|(_, k)| k != 0)
+                            }
+                            // Avoid hoisting non-uniform heap handle creation.
+                            Op::Call(f, args)
+                                if self.funcs[*f as usize].name == "dx.op.createHandleFromHeap" =>
+                            {
+                                args.get(3).and_then(|&v| self.int_k(v)).is_some_and(|(_, k)| k == 0)
+                            }
+                            _ => true,
+                        };
+                    if hoistable {
+                        let mut all_outside = true;
+                        for_each_operand(&self.insts[i as usize].op, |v| {
+                            if let V::Inst(op) = v {
+                                let db = def_block[op as usize];
+                                if db == usize::MAX || in_loop[db] {
+                                    all_outside = false;
+                                }
+                            }
+                        });
+                        if all_outside {
+                            self.blocks[pre].body.push(i);
+                            def_block[i as usize] = pre;
+                            changed = true;
+                            continue;
+                        }
+                    }
+                    kept.push(i);
+                }
+                self.blocks[b].body = kept;
+            }
+        }
+        changed
     }
 
     /// [`FOLD`]: a branch on a constant goes one way. The side not taken
