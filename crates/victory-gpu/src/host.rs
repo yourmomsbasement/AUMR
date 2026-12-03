@@ -3148,6 +3148,8 @@ pub(super) static FORWARDED_FILLS: std::sync::atomic::AtomicU64 = std::sync::ato
 #[derive(Default)]
 struct Deferred {
     clamp_timings: Vec<gpu_samples::Sample>,
+    pass_tape: Option<gpu_samples::PassTape>,
+    pass_decided: bool,
     /// Copies at their place that later fills may read through.
     forward: place::forward::Notes,
     /// Destination, source, bytes.
@@ -3241,6 +3243,8 @@ impl Deferred {
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
         self.upload_bytes = 0;
         self.clamp_timings.clear();
+        self.pass_tape = None;
+        self.pass_decided = false;
         self.forward = place::forward::Notes::default();
         self.copies.clear();
         self.uploads.clear();
@@ -7743,6 +7747,11 @@ impl HostList {
         self.batches_common();
         self.card_budget_out();
         self.take_coming();
+        if gpu_samples::pass_profile_on() {
+            if let Some(tape) = self.deferred().pass_tape.as_mut() {
+                tape.close(&self.list);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         if let Some((heap, back)) = self.stamps() {
             let count = (self.notes.lock().unwrap_or_else(|e| e.into_inner()).len() as u32).min(STAMPS - 1);
@@ -8598,6 +8607,15 @@ impl HostList {
     pub(crate) fn bind_pipeline(&self, name: &str, pso: &ID3D12PipelineState, root: &ID3D12RootSignature) {
         {
             let mut deferred = self.deferred();
+            if gpu_samples::pass_profile_on() {
+                if !deferred.pass_decided {
+                    deferred.pass_decided = true;
+                    deferred.pass_tape = gpu_samples::PassTape::maybe_start();
+                }
+                if let Some(tape) = deferred.pass_tape.as_mut() {
+                    tape.mark(&self.list, name);
+                }
+            }
             if !deferred.bound.insert(pso.as_raw() as usize) {
                 return;
             }
