@@ -1023,13 +1023,12 @@ pub(crate) fn wrote_batch(ranges: &[(usize, usize)]) {
         }
         let first = at / PAGE;
         let end = at.saturating_add(len).div_ceil(PAGE);
-        if first == last_page && end == first + 1 {
-            continue;
-        }
-        for page in first..end {
-            if page != last_page {
-                j.note(page, WHOLE, now);
-                last_page = page;
+        if first != last_page || end != first + 1 {
+            for page in first..end {
+                if page != last_page {
+                    j.note(page, WHOLE, now);
+                    last_page = page;
+                }
             }
         }
         for (_, others) in elsewhere(at, len) {
