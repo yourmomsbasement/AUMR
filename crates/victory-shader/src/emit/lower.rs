@@ -369,6 +369,9 @@ struct Lower<'a> {
     swizzle_mode: CtaSwizzle,
     /// Cached swizzled `(group_id.x, group_id.y)` computed in the entry block.
     swizzled_gid: Option<(V, V)>,
+    /// Phase 4 experimental LDS bank-conflict layout mode and original guest LDS dword count.
+    lds_layout_mode: LdsLayout,
+    guest_lds_dwords: u32,
     /// A console wave64 program in host waves of 32: the LDS dword counting the console threads
     /// handed to host waves (`wave_base`), and the base made in the entry block.
     halves: Option<u32>,
@@ -1433,15 +1436,67 @@ fn cta_swizzle() -> CtaSwizzle {
     })
 }
 
+/// Phase 4 experimental LDS bank-conflict layout (`VICTORY_LDS_LAYOUT`):
+/// bijectively remaps guest LDS 32-bit dword indices to eliminate 32-bank
+/// conflicts on Blackwell. Strictly OFF by default.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LdsLayout {
+    Off,
+    /// Bijective 32-dword-row XOR swizzle: `d ^ ((d >> 5) & 31)` (0 extra LDS bytes).
+    Xor32,
+    /// Bijective 16-dword-row XOR swizzle: `d ^ ((d >> 4) & 15)` (0 extra LDS bytes).
+    Xor16,
+    /// +1 dword padding per 32 dwords: `d + (d >> 5)` (when total LDS <= 32 KiB).
+    Pad32,
+}
+
+impl LdsLayout {
+    fn parse(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() {
+            "xor32" => Self::Xor32,
+            "xor16" => Self::Xor16,
+            "pad32" => Self::Pad32,
+            _ => Self::Off,
+        }
+    }
+
+    fn code(self) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::Xor32 => 1,
+            Self::Xor16 => 2,
+            Self::Pad32 => 3,
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static TEST_LDS_LAYOUT: std::cell::Cell<Option<LdsLayout>> = const { std::cell::Cell::new(None) };
+}
+
+fn lds_layout() -> LdsLayout {
+    #[cfg(test)]
+    if let Some(m) = TEST_LDS_LAYOUT.get() {
+        return m;
+    }
+    static MODE: std::sync::OnceLock<LdsLayout> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        std::env::var("VICTORY_LDS_LAYOUT")
+            .ok()
+            .map_or(LdsLayout::Off, |v| LdsLayout::parse(&v))
+    })
+}
+
 /// What the translator was told of the host, for a cache's key: the widest
 /// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware (plus any experimental CTA swizzle mode).
+/// what it writes for the console's own hardware (plus any experimental CTA/LDS modes).
 pub fn host_settings() -> [u32; 4] {
     [
         host_max_wave(),
         super::shader::view_heap_limit(),
         super::shader::raw_views(),
-        host_rdna() | (cta_swizzle().code() << 16),
+        host_rdna() | (cta_swizzle().code() << 16) | (lds_layout().code() << 20),
     ]
 }
 
@@ -1775,9 +1830,31 @@ impl<'a> Lower<'a> {
         } else {
             LdsOrder::default()
         };
+        let mut guest_lds_dwords = 0u32;
+        let mut lds_layout_mode = LdsLayout::Off;
         if let StageIo::Cs(cs) = x.native.io {
             s.threads = Some(cs.threads);
-            s.lds_dwords = cs.lds_bytes() / 4;
+            guest_lds_dwords = cs.lds_bytes() / 4;
+            s.lds_dwords = guest_lds_dwords;
+            // Phase 4: activate LDS bank-conflict layout when guest LDS has >= 2 bank rows.
+            let req_lds = lds_layout();
+            if req_lds != LdsLayout::Off && guest_lds_dwords >= 64 {
+                match req_lds {
+                    LdsLayout::Xor32 | LdsLayout::Xor16 => {
+                        lds_layout_mode = req_lds;
+                    }
+                    LdsLayout::Pad32 => {
+                        let padded = guest_lds_dwords + (guest_lds_dwords >> 5);
+                        // Stay safely under D3D12's 32 KiB (8192 dword) group shared memory cap,
+                        // leaving headroom for any wave64 exchange/ticket dwords.
+                        if padded <= 8000 {
+                            s.lds_dwords = padded;
+                            lds_layout_mode = LdsLayout::Pad32;
+                        }
+                    }
+                    LdsLayout::Off => {}
+                }
+            }
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.
@@ -2111,6 +2188,8 @@ impl<'a> Lower<'a> {
             exchange_block: HashMap::new(),
             swizzle_mode,
             swizzled_gid: None,
+            lds_layout_mode,
+            guest_lds_dwords,
             halves,
             ticket,
             wave_base: None,
@@ -6234,7 +6313,35 @@ impl<'a> Lower<'a> {
             let o = l.s.m.i32(bytes);
             let at = l.s.m.bin(c, Bin::Add, a, o);
             let two = l.s.m.i32(2);
-            let index = l.s.m.bin(c, Bin::LShr, at, two);
+            let raw_index = l.s.m.bin(c, Bin::LShr, at, two);
+            let index = match l.lds_layout_mode {
+                LdsLayout::Off => raw_index,
+                LdsLayout::Xor32 => {
+                    let full = l.s.m.i32(l.guest_lds_dwords & !31);
+                    let five = l.s.m.i32(5);
+                    let m31 = l.s.m.i32(31);
+                    let row = l.s.m.bin(c, Bin::LShr, raw_index, five);
+                    let row_mod = l.s.m.bin(c, Bin::And, row, m31);
+                    let swz = l.s.m.bin(c, Bin::Xor, raw_index, row_mod);
+                    let in_full = l.s.m.cmp(c, pred::IULT, raw_index, full);
+                    l.s.m.select(c, in_full, swz, raw_index)
+                }
+                LdsLayout::Xor16 => {
+                    let full = l.s.m.i32(l.guest_lds_dwords & !15);
+                    let four = l.s.m.i32(4);
+                    let m15 = l.s.m.i32(15);
+                    let row = l.s.m.bin(c, Bin::LShr, raw_index, four);
+                    let row_mod = l.s.m.bin(c, Bin::And, row, m15);
+                    let swz = l.s.m.bin(c, Bin::Xor, raw_index, row_mod);
+                    let in_full = l.s.m.cmp(c, pred::IULT, raw_index, full);
+                    l.s.m.select(c, in_full, swz, raw_index)
+                }
+                LdsLayout::Pad32 => {
+                    let five = l.s.m.i32(5);
+                    let pad = l.s.m.bin(c, Bin::LShr, raw_index, five);
+                    l.s.m.bin(c, Bin::Add, raw_index, pad)
+                }
+            };
             let lds = l.s.lds();
             l.s.m.element(c, lds, index)
         };
@@ -14821,6 +14928,54 @@ mod tests {
             let res = lowers(&words, 3 << 7);
             TEST_CTA_SWIZZLE.set(prev);
             res.unwrap_or_else(|e| panic!("CTA swizzle {mode:?} failed to lower: {e}"));
+        }
+    }
+
+    #[test]
+    fn lds_layout_bijection_and_bank_conflict_free() {
+        use super::LdsLayout;
+        let map = |mode: LdsLayout, d: u32, guest: u32| -> u32 {
+            match mode {
+                LdsLayout::Off => d,
+                LdsLayout::Xor32 => {
+                    let full = guest & !31;
+                    if d < full { d ^ ((d >> 5) & 31) } else { d }
+                }
+                LdsLayout::Xor16 => {
+                    let full = guest & !15;
+                    if d < full { d ^ ((d >> 4) & 15) } else { d }
+                }
+                LdsLayout::Pad32 => d + (d >> 5),
+            }
+        };
+        for mode in [LdsLayout::Xor32, LdsLayout::Xor16, LdsLayout::Pad32] {
+            for guest in [64u32, 97, 512, 1024, 4096] {
+                let alloc = if mode == LdsLayout::Pad32 {
+                    guest + (guest >> 5)
+                } else {
+                    guest
+                };
+                let mut seen = vec![false; alloc as usize];
+                for d in 0..guest {
+                    let out = map(mode, d, guest);
+                    assert!(out < alloc, "{mode:?} guest={guest} d={d} -> {out} >= {alloc}");
+                    assert!(!seen[out as usize], "{mode:?} guest={guest} collision at {out}");
+                    seen[out as usize] = true;
+                }
+            }
+        }
+        // Verify stride-32 column access across 32 warp lanes goes from 32-way conflict -> 0 conflicts.
+        for mode in [LdsLayout::Xor32, LdsLayout::Pad32] {
+            let mut banks = [false; 32];
+            for lane in 0..32u32 {
+                let d = lane * 32 + 7; // column 7 across 32 rows
+                let out = map(mode, d, 1024);
+                banks[(out & 31) as usize] = true;
+            }
+            assert!(
+                banks.iter().all(|&b| b),
+                "{mode:?} should hit all 32 distinct banks on stride-32 column access"
+            );
         }
     }
 }
