@@ -25,6 +25,40 @@ use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
 /// A title buffer's host copy.
+/// Number of page-striped `merging` locks per `Shadow` (power of two).
+const MERGING_STRIPES: usize = 64;
+
+/// Whether `Shadow::merging` is 64-way striped by 64 KiB title page (`VICTORY_STRIPED_MERGING=0`: single lock).
+fn striped_merging() -> bool {
+    crate::toggled!("VICTORY_STRIPED_MERGING")
+}
+
+/// Returns the sorted deduplicated stripe mask (bit `s` = stripe `s`) for title byte range `[from, to)`.
+fn merging_stripe_mask(from: usize, to: usize) -> u64 {
+    if from >= to {
+        return 0;
+    }
+    if !striped_merging() {
+        return 1;
+    }
+    let first = from / PAGE;
+    let last = (to - 1) / PAGE;
+    if last - first >= MERGING_STRIPES - 1 {
+        return u64::MAX;
+    }
+    let mut mask = 0u64;
+    for page in first..=last {
+        mask |= 1u64 << (page & (MERGING_STRIPES - 1));
+    }
+    mask
+}
+
+/// Guards holding read locks on a bitmask of `Shadow::merging` stripes in ascending order.
+struct MergingReadGuards<'a>(#[allow(dead_code)] Vec<std::sync::RwLockReadGuard<'a, ()>>);
+
+/// Guards holding write locks on a bitmask of `Shadow::merging` stripes in ascending order.
+struct MergingWriteGuards<'a>(#[allow(dead_code)] Vec<std::sync::RwLockWriteGuard<'a, ()>>);
+
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
     /// each, that what shaders wrote was put into since a refresh last looked
@@ -66,7 +100,7 @@ pub(crate) struct Shadow {
     /// its own bytes of it on several threads, and alone while title bytes
     /// go in under shader writes ([`Shadow::merge_under_writes`]), which
     /// takes `before`'s lock too. Taken ahead of that one.
-    merging: RwLock<()>,
+    merging: Box<[RwLock<()>; MERGING_STRIPES]>,
     /// With snapshots kept ([`keeps`]): which 64 KiB pieces of the snapshot
     /// hold the copy's bytes as they are now, and whether the snapshot is
     /// counted in [`KEPT_BYTES`].
@@ -3572,7 +3606,7 @@ impl Shadow {
             pending: Mutex::default(),
             flights: Mutex::default(),
             before: Mutex::default(),
-            merging: RwLock::default(),
+            merging: Box::new(std::array::from_fn(|_| RwLock::default())),
             kept: Mutex::default(),
             used: AtomicU64::new(crate::host::moment()),
             asked: [AtomicU64::new(u64::MAX), AtomicU64::new(0)],
@@ -4234,6 +4268,29 @@ impl Shadow {
     /// Whether the caller must still settle the flights: the journal
     /// cannot say what was written, a snapshot is missing, or `runs_left`
     /// ran out. Pages done before that stay done.
+    /// Number of page-striped `merging` locks per `Shadow` (power of two).
+    fn lock_merging_read(&self, from: usize, to: usize) -> MergingReadGuards<'_> {
+        let mut mask = merging_stripe_mask(from, to);
+        let mut guards = Vec::with_capacity(mask.count_ones() as usize);
+        while mask != 0 {
+            let s = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            guards.push(self.merging[s].read().unwrap_or_else(|e| e.into_inner()));
+        }
+        MergingReadGuards(guards)
+    }
+
+    fn lock_merging_write(&self, from: usize, to: usize) -> MergingWriteGuards<'_> {
+        let mut mask = merging_stripe_mask(from, to);
+        let mut guards = Vec::with_capacity(mask.count_ones() as usize);
+        while mask != 0 {
+            let s = mask.trailing_zeros() as usize;
+            mask &= mask - 1;
+            guards.push(self.merging[s].write().unwrap_or_else(|e| e.into_inner()));
+        }
+        MergingWriteGuards(guards)
+    }
+
     pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
@@ -4279,56 +4336,57 @@ impl Shadow {
             if stale.is_empty() {
                 continue;
             }
-            // The lock of the copy's reference (the snapshot, or the
-            // CPU's side of a copy in the card's memory), from before
-            // title memory is read until the title's bytes are in: with
-            // the copy-back on its own thread ([`relay`]) that thread
-            // puts what the card wrote into title memory and into the
-            // reference under the same lock, and a page read before
-            // such a merge and compared after it would take the card's
-            // bytes for the title's.
-            let merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
-            let mut before = self.before.lock().unwrap_or_else(|e| e.into_inner());
+            // Lock the reference per-page stripe so `victory-submit` merging one
+            // 64 KiB page never blocks `victory-land` landing disjoint pages of
+            // the same heap. For non-carded copies, `self.before` holds the snapshot.
+            let mut before = if self.card.is_none() {
+                Some(self.before.lock().unwrap_or_else(|e| e.into_inner()))
+            } else {
+                None
+            };
             let held = if self.card.is_some() {
                 self.data as usize
             } else {
-                before.as_mut().map_or(0, |snapshot| snapshot.as_mut_ptr() as usize)
+                before.as_deref_mut().and_then(|b| b.as_mut()).map_or(0, |snapshot| snapshot.as_mut_ptr() as usize)
             };
             if held == 0 {
                 note_stale(3);
                 return true;
             }
-            // A page's part in the range, compared and put in: the runs it
-            // changed; none for a page that is not there (left as it is, and
-            // looked at again next time) or that had too many.
-            type Done = Option<Vec<(usize, usize)>>;
-            struct SyncDone(Vec<std::cell::UnsafeCell<Done>>);
-            // SAFETY: each index `i` is written exclusively by task `i` in `each_under`,
-            // and read only after `each_under` joins.
-            unsafe impl Sync for SyncDone {}
-            impl SyncDone {
-                unsafe fn set(&self, i: usize, val: Done) {
-                    // SAFETY: caller guarantees exclusive access to index `i`.
-                    unsafe { *self.0[i].get() = val };
-                }
-            }
+            // A page's part in the range, compared and put in: whether it succeeded.
             let left = std::sync::atomic::AtomicI64::new(*runs_left as i64);
             let over = std::sync::atomic::AtomicBool::new(false);
-            let done = SyncDone(stale.iter().map(|_| std::cell::UnsafeCell::new(None)).collect());
+            let total_runs = std::sync::atomic::AtomicU64::new(0);
+            let total_bytes = std::sync::atomic::AtomicU64::new(0);
+            let taken_flags: Vec<std::sync::atomic::AtomicBool> =
+                stale.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
             let page_of = |i: usize| -> (usize, usize) { ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e)) };
             let one = |i: usize| {
                 let (lo, hi) = page_of(i);
                 if lo < hi && !over.load(Ordering::Relaxed) {
+                    let stripe = if striped_merging() { stale[i] & (MERGING_STRIPES - 1) } else { 0 };
+                    let _merging = self.merging[stripe].write().unwrap_or_else(|e| e.into_inner());
                     // SAFETY: the reference holds the copy's bytes at the
                     // copy's offsets, and these are in a declared range; the
-                    // locks held above keep out what else writes them, and
-                    // no two pages are the same.
+                    // per-stripe lock keeps out landing on this 64 KiB page,
+                    // and no two tasks share a page.
                     let runs = unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) };
                     match runs {
-                        Ok(runs) => {
-                            // SAFETY: index `i` is exclusively owned by this task.
-                            unsafe { done.set(i, runs) };
+                        Ok(Some(runs)) => {
+                            if !runs.is_empty() {
+                                let mut r_bytes = 0u64;
+                                self.card_changed_runs(runs.iter().map(|&(r, m)| {
+                                    r_bytes += m as u64;
+                                    (lo - start + r, lo - start + r + m)
+                                }));
+                                total_runs.fetch_add(runs.len() as u64, Ordering::Relaxed);
+                                total_bytes.fetch_add(r_bytes, Ordering::Relaxed);
+                            }
+                            if (stale[i] * PAGE).max(start) >= a && ((stale[i] + 1) * PAGE).min(end) <= e {
+                                taken_flags[i].store(true, Ordering::Relaxed);
+                            }
                         }
+                        Ok(None) => {}
                         Err(()) => over.store(true, Ordering::Relaxed),
                     }
                 }
@@ -4341,34 +4399,18 @@ impl Shadow {
                 (0..stale.len()).for_each(one);
             }
             drop(before);
-            drop(merging);
             *runs_left = left.into_inner().max(0) as usize;
-            let mut taken = Vec::new();
-            let mut all_runs: Vec<(usize, usize)> = Vec::new();
-            let mut run_count = 0u64;
-            let mut run_bytes = 0u64;
-            for (i, runs) in done.0.into_iter().enumerate() {
-                let Some(runs) = runs.into_inner() else {
-                    continue;
-                };
-                let (lo, hi) = ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e));
-                run_count += runs.len() as u64;
-                for (r, m) in runs {
-                    run_bytes += m as u64;
-                    all_runs.push((lo - start + r, lo - start + r + m));
-                }
-                // Taken, if the range holds all of the page that is in the
-                // copy; else the rest of it is the refresh's, which notes
-                // only whole pages, and the page is looked at again.
-                if lo < hi && (stale[i] * PAGE).max(start) >= a && ((stale[i] + 1) * PAGE).min(end) <= e {
-                    taken.push(stale[i]);
-                }
-            }
+            let run_count = total_runs.into_inner();
+            let run_bytes = total_bytes.into_inner();
             if run_count > 0 {
                 MERGED[1].fetch_add(run_count, Ordering::Relaxed);
                 MERGED[2].fetch_add(run_bytes, Ordering::Relaxed);
-                self.card_changed_runs(all_runs.into_iter());
             }
+            let taken: Vec<usize> = stale
+                .iter()
+                .zip(&taken_flags)
+                .filter_map(|(&page, ok)| ok.load(Ordering::Relaxed).then_some(page))
+                .collect();
             {
                 let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                 let mut filled = 0usize;
@@ -5073,7 +5115,7 @@ impl Shadow {
             return;
         }
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
-        let _merging = self.merging.write().unwrap_or_else(|e| e.into_inner());
+        let _merging = self.lock_merging_write(self.start as usize + from, self.start as usize + to);
         if self.card.is_some() {
             // SAFETY: inside the mapping of the CPU's side, in a range no
             // refresh writes; the lock keeps the landing out.
@@ -5401,31 +5443,30 @@ impl Shadow {
         let Some(card) = &self.card else {
             return 0;
         };
-        let waiting = std::time::Instant::now();
-        let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
-        crate::land::spent(crate::land::stat::LOCK, waiting);
-        let (from, to) = pieces.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.1)));
-        let skip: Vec<(usize, usize)> = {
-            let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
-            let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
-            let mut skip: Vec<(usize, usize)> = dirty.iter().copied().filter(|&(a, b)| a < to && b > from).collect();
-            sent.near(fetched_after, from, to, &mut skip);
-            skip
-        };
         let mut put = 0;
+        let base = self.start as usize;
         for &(lo, hi, now) in pieces {
             if lo >= hi || hi > self.len as usize {
                 continue;
             }
-            let near: Vec<(usize, usize)> = skip.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
+            let waiting = std::time::Instant::now();
+            let _merging = self.lock_merging_read(base + lo, base + hi);
+            crate::land::spent(crate::land::stat::LOCK, waiting);
+            let near: Vec<(usize, usize)> = {
+                let dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+                let sent = card.sent.lock().unwrap_or_else(|e| e.into_inner());
+                let mut skip: Vec<(usize, usize)> = dirty.iter().copied().filter(|&(a, b)| a < hi && b > lo).collect();
+                sent.near(fetched_after, lo, hi, &mut skip);
+                skip
+            };
             let parts: Vec<(usize, usize)> = outside(lo, hi, near).into_iter().map(|(a, b)| (a - lo, b - lo)).collect();
             // SAFETY: inside the mapping (checked above), in a range
             // declared and not done with, which no refresh writes; the
-            // title's bytes are kept out by the lock; the caller's.
+            // title's bytes are kept out by the per-stripe lock; the caller's.
             // Where title memory is not mapped the CPU's side keeps what
             // the card wrote, as before.
             let merged =
-                unsafe { crate::land::piece(self.start as usize + lo, now as *const u8, self.data.add(lo), &parts, true, notes, self) };
+                unsafe { crate::land::piece(base + lo, now as *const u8, self.data.add(lo), &parts, true, notes, self) };
             self.walls_merged(hi - lo, merged as usize);
             if merged > 0 {
                 self.note_landing(lo, hi);
@@ -5444,7 +5485,7 @@ impl Shadow {
             return 0;
         }
         let waiting = std::time::Instant::now();
-        let _merging = self.merging.read().unwrap_or_else(|e| e.into_inner());
+        let _merging = self.lock_merging_read(self.start as usize + at, self.start as usize + at + n);
         crate::land::spent(crate::land::stat::LOCK, waiting);
         // The snapshot's memory stays where it is until the range is done
         // with (`copy_back_done`), which comes after this.

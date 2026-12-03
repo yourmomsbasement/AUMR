@@ -52,7 +52,7 @@ pub(crate) fn threads() -> usize {
     static THREADS: OnceLock<usize> = OnceLock::new();
     *THREADS.get_or_init(|| {
         let asked = std::env::var("VICTORY_LAND_THREADS").ok().and_then(|v| v.trim().parse().ok());
-        asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() / 2).clamp(2, 6)).clamp(1, 16)
+        asked.unwrap_or_else(|| std::thread::available_parallelism().map_or(2, |n| n.get() * 3 / 4).clamp(2, 6)).clamp(1, 16)
     })
 }
 
