@@ -6772,7 +6772,33 @@ impl Host {
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
         // Or the reads are done on the card, behind the flights.
-        let own = if late { self.card_steps(runs) } else { None };
+        let mut batch = Batch::reused();
+        let overlap_ask = late && crate::watch::once() && crate::toggled!("VICTORY_OVERLAP_CARD_ASK");
+        let own = if overlap_ask {
+            let gathered = std::time::Instant::now();
+            batch.copy_spans(runs);
+            let Batch { spans, ranges, guarded_ranges, .. } = &mut batch;
+            ranges.clear();
+            guarded_ranges.clear();
+            for s in spans.iter() {
+                if s.0.asked_ahead() {
+                    ranges.push((s.1, s.2));
+                } else if s.0.is_guarded_ahead() {
+                    guarded_ranges.push((s.1, s.2));
+                }
+            }
+            SPLIT[8].fetch_add(gathered.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            let ranges_ref = &batch.ranges;
+            let guarded_ref = &batch.guarded_ranges;
+            crate::land::run_aside(
+                || crate::watch::ask_once_with_guarded(ranges_ref, guarded_ref),
+                || self.card_steps(runs),
+            )
+        } else if late {
+            self.card_steps(runs)
+        } else {
+            None
+        };
         ahead.part(12);
         stage.next("submit: waiting for flights it reads from");
         let mut waited_for_flights = false;
@@ -6842,6 +6868,7 @@ impl Host {
         // sweep waits for a submission that finds none in the air: there is
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let mut swept_settled = false;
         if async_sweep_on() && !upcheck::on() {
             let now = now_ms();
             if now > SWEPT.load(Ordering::Relaxed) + 1500 {
@@ -6858,6 +6885,7 @@ impl Host {
             // With the present sent ahead nothing else brings a moment
             // with nothing in the air: one is made for the sweep.
             self.settle(&mut submitted, WHY_SYNC);
+            swept_settled = true;
             if upcheck::on() {
                 upcheck::at_rest(self);
             }
@@ -6878,7 +6906,6 @@ impl Host {
         let mut lists: Vec<Option<ID3D12CommandList>> = Vec::with_capacity(2 * runs.len());
         // Where each run's lists start in `lists`.
         let mut firsts = Vec::with_capacity(runs.len());
-        let mut batch = Batch::reused();
         let split = Split::begin();
         // The time a settle of flights takes inside this preparing: the
         // wait for the card and the copy-back have their own places on the
@@ -6887,20 +6914,38 @@ impl Host {
         // One write-watch asking for everything the submission refreshes
         // (`VICTORY_ASK_ONCE`): per copy, the span of its refreshed ranges.
         if crate::watch::once() {
-            batch.copy_spans(runs);
-            let Batch { spans, ranges, guarded_ranges, .. } = &mut batch;
-            ranges.clear();
-            guarded_ranges.clear();
-            for s in spans.iter() {
-                if s.0.asked_ahead() {
-                    ranges.push((s.1, s.2));
-                } else if s.0.is_guarded_ahead() {
-                    guarded_ranges.push((s.1, s.2));
+            if overlap_ask && !waited_for_flights && !swept_settled {
+                if let Some(own) = &own {
+                    batch.extend_copy_spans(&[own.list()]);
+                    let Batch { spans, ranges, guarded_ranges, .. } = &mut batch;
+                    ranges.clear();
+                    guarded_ranges.clear();
+                    for s in spans.iter() {
+                        if s.0.asked_ahead() {
+                            ranges.push((s.1, s.2));
+                        } else if s.0.is_guarded_ahead() {
+                            guarded_ranges.push((s.1, s.2));
+                        }
+                    }
+                    stage.next("submit: asking the write watch");
+                    crate::watch::ask_once_extend(&batch.ranges, &batch.guarded_ranges);
                 }
+            } else {
+                batch.copy_spans(runs);
+                let Batch { spans, ranges, guarded_ranges, .. } = &mut batch;
+                ranges.clear();
+                guarded_ranges.clear();
+                for s in spans.iter() {
+                    if s.0.asked_ahead() {
+                        ranges.push((s.1, s.2));
+                    } else if s.0.is_guarded_ahead() {
+                        guarded_ranges.push((s.1, s.2));
+                    }
+                }
+                SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
+                stage.next("submit: asking the write watch");
+                crate::watch::ask_once_with_guarded(&batch.ranges, &batch.guarded_ranges);
             }
-            SPLIT[8].fetch_add(split.so_far(), Ordering::Relaxed);
-            stage.next("submit: asking the write watch");
-            crate::watch::ask_once_with_guarded(&batch.ranges, &batch.guarded_ranges);
             split.part(0);
             stage.next("submit: title bytes under flights' writes");
             // Behind flights: the title wrote memory that a flight's shaders
@@ -9684,6 +9729,10 @@ impl Batch {
         let _timing = crate::draw::phase::span(crate::draw::phase::COPY_SPANS);
         self.spans.clear();
         self.spans_at.clear();
+        self.extend_copy_spans(runs);
+    }
+
+    fn extend_copy_spans(&mut self, runs: &[&HostList]) {
         // (Most come several times on end.)
         let mut last = (0, 0);
         for list in runs {

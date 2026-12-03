@@ -1070,7 +1070,7 @@ pub(crate) fn ask_once_with_guarded(ranges: &[(usize, usize)], guarded_ranges: &
         if do_guarded && !ranges.is_empty() && parallel_ask_guard_on() {
             let kernel_out: Mutex<(Vec<(usize, usize)>, Vec<(usize, u16)>)> = Mutex::new((Vec::new(), Vec::new()));
             let guard_out: Mutex<(Vec<(usize, usize)>, Vec<usize>)> = Mutex::new((Vec::new(), Vec::new()));
-            crate::land::each_under(2, &|idx| {
+            crate::land::each_watch(2, &|idx| {
                 if idx == 0 {
                     *kernel_out.lock().unwrap_or_else(|e| e.into_inner()) = query_kernel_ranges(ranges);
                 } else {
@@ -1102,6 +1102,67 @@ pub(crate) fn ask_once_with_guarded(ranges: &[(usize, usize)], guarded_ranges: &
         let kept = !ahead.is_empty();
         j.kept = kept;
         j.ahead = ahead;
+        KEPT.store(kept, std::sync::atomic::Ordering::Release);
+    }
+    if !guard_pages.is_empty() && light() {
+        publish(&guard_pages);
+    }
+}
+
+/// Extends an active `ask_once` snapshot with any extra ranges (e.g. from
+/// `card_steps`'s own list) that are not already covered by `j.ahead` or
+/// `published`.
+pub(crate) fn ask_once_extend(ranges: &[(usize, usize)], guarded_ranges: &[(usize, usize)]) {
+    if !once() || (ranges.is_empty() && guarded_ranges.is_empty()) {
+        return;
+    }
+    let _all = Asking::hold_all();
+    let (extra_k, extra_g) = {
+        let j = journal();
+        let ek: Vec<(usize, usize)> = ranges
+            .iter()
+            .copied()
+            .filter(|&(s, e)| s < e && !published(s, e) && !ahead_contains(&j.ahead, s / PAGE, e.div_ceil(PAGE)))
+            .collect();
+        let eg: Vec<(usize, usize)> = if ask_guarded_once_on() {
+            guarded_ranges
+                .iter()
+                .copied()
+                .filter(|&(s, e)| s < e && !published(s, e) && !ahead_contains(&j.ahead, s / PAGE, e.div_ceil(PAGE)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (ek, eg)
+    };
+    if extra_k.is_empty() && extra_g.is_empty() {
+        return;
+    }
+    let (k_ahead, mut written) = if !extra_k.is_empty() {
+        query_kernel_ranges(&extra_k)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    let (g_ahead, guard_pages) = if !extra_g.is_empty() {
+        query_guarded_ranges(&extra_g)
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    for &p in &guard_pages {
+        written.push((p, WHOLE));
+    }
+    {
+        let mut j = journal_mut();
+        let now = next_asking();
+        j.ahead_asked = now;
+        for (page, parts) in written {
+            j.note(page, parts, now);
+        }
+        j.ahead.extend(k_ahead);
+        j.ahead.extend(g_ahead);
+        normalize_ahead(&mut j.ahead);
+        let kept = !j.ahead.is_empty();
+        j.kept = kept;
         KEPT.store(kept, std::sync::atomic::Ordering::Release);
     }
     if !guard_pages.is_empty() && light() {

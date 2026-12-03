@@ -342,6 +342,77 @@ pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
     .each(count, f);
 }
 
+/// Runs `bg` on a dedicated persistent helper thread concurrently with `fg`
+/// on the calling thread, waiting for `bg` to finish before returning `fg`'s
+/// result (`fg` never leaves the calling thread, so it needs no `Send`/`Sync`).
+pub(crate) fn run_aside<R>(bg: impl FnOnce() + Send, fg: impl FnOnce() -> R) -> R {
+    struct Slot(*mut (dyn FnMut() + Send));
+    // SAFETY: only accessed by the single helper thread while `run_aside` waits.
+    unsafe impl Send for Slot {}
+
+    struct Aside {
+        state: Mutex<(Option<Slot>, bool)>,
+        kick: Condvar,
+        done: Condvar,
+    }
+
+    static ASIDE: OnceLock<&'static Aside> = OnceLock::new();
+    let aside = *ASIDE.get_or_init(|| {
+        let a: &'static Aside = Box::leak(Box::new(Aside {
+            state: Mutex::new((None, false)),
+            kick: Condvar::new(),
+            done: Condvar::new(),
+        }));
+        let _ = std::thread::Builder::new().name("victory-ask".into()).spawn(move || {
+            crate::cores::keep_helper_on_fast_cores("victory-ask");
+            loop {
+                let job = {
+                    let mut s = a.state.lock().unwrap_or_else(|e| e.into_inner());
+                    while s.0.is_none() {
+                        s = a.kick.wait(s).unwrap_or_else(|e| e.into_inner());
+                    }
+                    s.0.take().unwrap()
+                };
+                // SAFETY: caller blocks on `done` until after this call returns.
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe { (*job.0)() }));
+                let mut s = a.state.lock().unwrap_or_else(|e| e.into_inner());
+                s.1 = true;
+                a.done.notify_one();
+            }
+        });
+        a
+    });
+
+    let mut bg = Some(bg);
+    let mut thunk = move || {
+        if let Some(f) = bg.take() {
+            f();
+        }
+    };
+    let ptr: *mut (dyn FnMut() + Send) = &mut thunk;
+    // SAFETY: `run_aside` waits on `aside.done` before `thunk` is dropped.
+    let erased: *mut (dyn FnMut() + Send + 'static) = unsafe { std::mem::transmute(ptr) };
+    {
+        let mut s = aside.state.lock().unwrap_or_else(|e| e.into_inner());
+        s.0 = Some(Slot(erased));
+        s.1 = false;
+        aside.kick.notify_one();
+    }
+    let out = fg();
+    let mut s = aside.state.lock().unwrap_or_else(|e| e.into_inner());
+    while !s.1 {
+        s = aside.done.wait(s).unwrap_or_else(|e| e.into_inner());
+    }
+    out
+}
+
+/// Dedicated 2-thread pool for running `GetWriteWatch` and view `guard()`
+/// concurrently inside `watch::ask_once_with_guarded`.
+pub(crate) fn each_watch(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    static POOL: OnceLock<&'static Pool> = OnceLock::new();
+    POOL.get_or_init(|| Pool::new("victory-watch", 2)).each(count, f);
+}
+
 /// Calls `f` with every number below `count`, on this thread and on threads
 /// kept for making descriptors (`VICTORY_VIEW_THREADS`, 4 with this one, 6 for records; 1:
 /// on this one alone). Those for `records`, the heaps' records copied as
