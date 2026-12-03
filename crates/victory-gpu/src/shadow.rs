@@ -2687,7 +2687,7 @@ fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
 #[target_feature(enable = "avx2")]
 unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
     use std::arch::x86_64::*;
-    let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut runs: Vec<(usize, usize)> = Vec::with_capacity(256);
     let mut push = |from: usize, len: usize| match runs.last_mut() {
         Some((a, n)) if *a + *n == from => *n += len,
         _ => runs.push((from, len)),
@@ -4476,7 +4476,21 @@ impl Shadow {
                 }
                 let was = (!runs.is_empty() && crate::host::upcheck::on()).then(|| held.to_vec());
                 for &(r, m) in &runs {
-                    held[r..r + m].copy_from_slice(&title[r..r + m]);
+                    if m == 4 {
+                        // SAFETY: `r + 4 <= n` for both `title` and `held`.
+                        unsafe {
+                            let v = title.as_ptr().add(r).cast::<u32>().read_unaligned();
+                            held.as_mut_ptr().add(r).cast::<u32>().write_unaligned(v);
+                        }
+                    } else if m == 8 {
+                        // SAFETY: `r + 8 <= n` for both `title` and `held`.
+                        unsafe {
+                            let v = title.as_ptr().add(r).cast::<u64>().read_unaligned();
+                            held.as_mut_ptr().add(r).cast::<u64>().write_unaligned(v);
+                        }
+                    } else {
+                        held[r..r + m].copy_from_slice(&title[r..r + m]);
+                    }
                 }
                 if let Some(was) = was {
                     crate::host::upcheck::note(self.id, at, &was, held);
