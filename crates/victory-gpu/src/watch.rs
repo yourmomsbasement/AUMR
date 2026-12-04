@@ -624,6 +624,12 @@ thread_local! {
 fn kernel_written(first: usize, last: usize) -> Option<Vec<(usize, u16)>> {
     use windows_sys::Win32::System::Memory::GetWriteWatch;
     const WRITE_WATCH_FLAG_RESET: u32 = 1;
+    // View memory read-only by our hand (`PROTECTED`) never has
+    // `MEM_WRITE_WATCH`: skip the doomed `GetWriteWatch` syscall across
+    // `ask_run`, `query_kernel_ranges`, `ask_once`, and `writes`.
+    if crate::toggled!("VICTORY_SKIP_KNOWN_VIEW_WATCH") && light() && PROTECTED.any(first, last) {
+        return None;
+    }
     FOUND.with(|found| {
         let mut found = found.borrow_mut();
         let mut count = (last - first) * PAGE / KERNEL_PAGE;
