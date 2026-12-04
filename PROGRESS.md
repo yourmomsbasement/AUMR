@@ -1,6 +1,6 @@
 # AUMR Progress Statement
 
-**Current HEAD:** `92c9b251` (branch `work/victory-memory` / `main`)  
+**Current HEAD:** `bd90078d` (branch `work/victory-memory` / `main`)  
 **Reference Test Hardware:** AMD Ryzen 7 9800X3D (8 physical Zen 5 cores, SMT off) · NVIDIA GeForce RTX 5070 Ti (16 GB VRAM) · Windows 11  
 **Verification Standard:** Every kept change requires passing unit tests, paired A/B benchmarks, zero D3D12 device losses, and visual frame capture verification (`VICTORY_CAPTURE_WORLD=1`) confirming zero rendering artifacts.
 
@@ -25,9 +25,20 @@
 - **Direct-table view caching (`DirectReady`):** Cached resolved texture views across list epoch bumps and cached pure-buffer direct UAVs (while keeping texture UAVs on the full path), cutting `tables: direct entries` by **-16% to -27%** (`14.29–16.35 ms → 11.92 ms` on matched slices) and `tables: made before, entries looked at again` by **-8% to -10%**.
 - **Skip `ListViews` invalidation on idle eviction + probe-order hint (`39ab87aa`):** Marked `let_go_idle`-evicted textures (which already proved `Arc::strong_count == 1` and `references == 1`) so `HostTexture::drop` no longer nukes all 8,192 thread-local cached views across worker threads, added a `last_buf` probe-order hint in `make_listed_with`, and cached `kept_raw` on `ListView`. Cut `listed: lookup` by **-14.9%** (`26.07 → 22.44 ms` on matched slices) and pushed non-PGO in-game median to **`32.85 ms` (`30.4 FPS`)**.
 
-### 4. Warning-Free Workspace & Hot-Path Cleanup (`92c9b251`)
-- Fixed all 22 release warnings and 2 diagnostic-profile warnings (`fetch_update` → `try_update`, `drop` on `Copy`, and diagnostic-only dead-code annotations) across `victory-gpu` and `victory-hle` — workspace builds with **0 warnings**.
-- Pruned ~170 lines of superseded legacy fallback branches (`!fast_send` in `host/send.rs` and `!one_lookup` in `draw.rs` / `descriptor/host.rs`) to shrink hot-path code size and I-cache footprint.
+### 4. Warning-Free Workspace & Hot-Path Cleanup (`92c9b251`, `c310a348`)
+- Fixed all 22 release warnings and 2 diagnostic-profile warnings (`fetch_update` → `try_update`, `drop` on `Copy`, and diagnostic-only dead-code annotations) across `victory-gpu` and `victory-hle` — workspace builds with **0 warnings** in both `--release` and `diag`.
+- Pruned superseded legacy fallback branches (`!fast_send`, `!one_lookup`, `!fast_landed`, `!fast_card_steps`, `!cache_entries`, `!VICTORY_CACHE_LIST_BUF_COPY`) and removed redundant launcher scripts and dead code.
+
+### 5. Five P0 Memory, Reclamation, VEH & Ledger Fixes (`31a55d81`)
+- **Release-build reclamation & ledger:** Removed `#[cfg(feature = "diagnostics")]` gating from `residency::update_memory_ledger()` and `xmem.rs` ledger recording calls so Phase 5 cold-page reclamation and layer gauges run in `--release` and PGO builds (live-verified: **33,400 cold zero pages reclaimed / 2,087 MiB saved**, **8,427 pages restored** on demand in `--release` with `VICTORY_MEM_POLICY=extreme-low-memory`).
+- **Kernel I/O hang fix:** Added `ensure_committed_if_reclaimed()` to `watch::kernel_writing()` so kernel `ReadFile` / DirectStorage writes into reclaimed pages re-commit first instead of returning `ERROR_NOACCESS` (998).
+- **`RestoreTable` safety & slab reuse:** Added `purge_range()` before `VirtualFree` (`title_virtual_free` & `XMemFree`) so recycled VAs never match stale slots, fixed `store_page()` to scan the full probe chain before claiming a tombstone (preventing duplicate entries), and replaced the append-only `slab_cursor` with a lock-free bitmap of reusable 48 KiB blocks.
+- **VEH stack frame, deterministic ordering, and tear-free restore:** Eliminated the 48 KiB stack frame on every process fault via zero-scratch `try_begin_restore()` + cold `#[inline(never)]` `restore_lz4_page()` (which decompresses off-page before committing); `KIND_ZERO` commits atomically with `target_protect` in one syscall; unified VEH dispatch inside `watch::on_write` in deterministic order (`soft.fault` → Phase 5 restore → write-guard → `safecopy` fail).
+- **Exact sub-range commit tracking & title-only working set:** Added disjoint interval tracking (`record_commit_range` / `record_decommit_range`) in `Ledger` keyed by containing reservation, and updated `XMemGetWorkingSetStatistics` to report title-only committed bytes (`7,184 MB / 7,776 MB` Series S) instead of whole-process `PagefileUsage` (~24–27 GiB).
+
+### 6. `victory-submit` Critical-Path Batching & Card-Memory Pipeline (`8a861408`, `bd90078d`)
+- **`VICTORY_BATCH_GUARD_CLEAN`, `VICTORY_BATCH_TAKE_LANDED`, and zero-alloc `SoftViews::has_soft` (`8a861408`):** Batch-filtered clean guarded intervals under one `GUARDS.lock()` in `query_guarded_ranges`, batched per-run `has_soft` / `ECHO` / `card_changed_runs` in `Shadow::take_landed`, and added a zero-allocation `SoftViews::has_soft` overlap check for `diff_copy_mapped`. Paired A/B cut non-PGO in-game median `35.00 → 33.45 ms` (`-4.4%`) and `prep_med` `17.65 → 16.35 ms` (`-7.4%`).
+- **Landing-thread card list pre-reset & fast `send::take` (`bd90078d`):** Pre-reset finished `sync` and `check` D3D12 command lists on the background landing thread (`card_done`), added single-pass short-run extraction and a `< 128 KiB` inline fast path in `send::take`, skipped the redundant `SEND_COPIES` loop when `own.is_some()`, and batched `CARD_PASSES` atomics. Paired A/B cut `send_own_record` `-30.0%` (`0.667 → 0.467 ms`), `card_record_compare` `-26.0%` (`0.327 → 0.242 ms`), `send_copies` `-90.0%`, and hit a new non-PGO in-game best of **`25.20 ms` (`39.7 FPS`)**.
 
 ---
 
@@ -37,15 +48,15 @@
 
 ### Series S Profile (DLSS Quality)
 
-| Metric | PGO-v11 (`763bcb28`) | PGO-v12 (`551b68c4`) | PGO-v13 (`bf6b90bc`) | PGO-v14 (`92c9b251`) |
-| :--- | :---: | :---: | :---: | :---: |
-| Overall `frame_ms_p50` | — | `28.2 ms` | `27.5 ms` | **`25.7 ms`** |
-| In-game best | `29.0 ms` (`34.5 FPS`) | `27.7 ms` (`36.1 FPS`) | `26.8 ms` (`37.3 FPS`) | **`25.7 ms` (`38.9 FPS`)** |
-| In-game median | `39.0 ms` (`25.6 FPS`) | **`35.7 ms` (`28.0 FPS`)** | `37.05 ms` (`27.0 FPS`) | `36.1 ms` (`27.7 FPS`) |
-| `victory-submit` (`prep_med`) | `21.5 ms` | **`17.1 ms`** (min `14.1 ms`) | `19.9 ms` (min `15.1 ms`) | `17.95 ms` (min `15.8 ms`) |
-| `copies_med` | — | `6.0 ms` | `7.1 ms` | **`5.9 ms`** |
-| Compiler warnings | 22 | 22 | 22 | **`0`** |
-| Device losses | `0` | `0` | `0` | **`0`** |
+| Metric | PGO-v12 (`551b68c4`) | PGO-v14 (`92c9b251`) | PGO-v15 (`31a55d81`) | PGO-v16 (`8a861408`) | PGO-v17 (`bd90078d`) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| Overall `frame_ms_p50` | `28.2 ms` | **`25.7 ms`** | `27.6 ms` | `28.1 ms` | `27.7 ms` |
+| In-game best | `27.7 ms` (`36.1 FPS`) | **`25.7 ms` (`38.9 FPS`)** | `26.0 ms` (`38.5 FPS`) | `26.7 ms` (`37.5 FPS`) | `26.5 ms` (`37.7 FPS`) |
+| In-game median | `35.7 ms` (`28.0 FPS`) | `36.1 ms` (`27.7 FPS`) | **`33.4 ms` (`29.9 FPS`)** | `34.0 ms` (`29.4 FPS`) | `36.15 ms` (`27.7 FPS`) |
+| `victory-submit` (`prep_med`) | `17.1 ms` | `17.95 ms` | `16.90 ms` | `17.35 ms` | **`16.40 ms`** |
+| `copies_med` | `6.0 ms` | `5.9 ms` | `6.05 ms` | `5.45 ms` | **`5.35 ms`** |
+| Compiler warnings | 22 | **`0`** | **`0`** | **`0`** | **`0`** |
+| Device losses | `0` | **`0`** | **`0`** | **`0`** | **`0`** |
 
 ### Series X Profile (1440p DLSS Performance)
 
@@ -60,10 +71,9 @@
 
 ## Active Roadmap (Next Optimization Targets)
 
-1. **`listed: lookup` (`20–26 ms` across threads) & `listed: keep` (`8–10 ms` across threads):**
-   - Investigate frequent `LIST_VIEWS_EPOCH` invalidations from `HostTexture::drop` / eviction wiping all 8,192 cached thread-local texture views across worker threads.
-   - Batch per-list `keep_resource` retention and eliminate redundant `views.made` + `views.buf_made` double-probing.
-2. **Submission coalescing (`VICTORY_JOIN_PARTS`) & `refresh_front`:**
-   - Reduce per-frame submission count (~17.4/frame) to amortize the Windows `GetWriteWatch` + `VirtualProtect` VAD-lock floor (~4.9 ms/frame) and D3D12 `ExecuteCommandLists` overhead.
+1. **`watch_guarded_all` dirty intervals (`2.55 ms` wall clock on `victory-submit`):**
+   - Profile whether `VirtualProtect` or `VirtualQuery` (`uncommitted_end`) dominates dirty view guards in `watch::guard()` and coalesce/reduce kernel calls.
+2. **`sending the lists` (`1.8–2.1 ms` wall clock on `victory-submit`):**
+   - Profile D3D12 `ExecuteCommandLists`, prelude texture-state transitions, and post-send list recycling.
 3. **Working-set / VRAM footprint:**
-   - Further trim peak working set (~23.8 GB) while keeping streaming hitch-free.
+   - Leverage the now-active release-mode Phase 5 reclamation and title-only working-set accounting to trim peak commit while keeping streaming hitch-free.
