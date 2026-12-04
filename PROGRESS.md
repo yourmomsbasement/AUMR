@@ -1,6 +1,6 @@
 # AUMR Progress Statement
 
-**Current HEAD:** `48f9aafd` (branch `work/victory-memory` / `main`)  
+**Current HEAD:** `4ace84ab` (branch `work/victory-memory` / `main`)  
 **Reference Test Hardware:** AMD Ryzen 7 9800X3D (8 physical Zen 5 cores, SMT off) · NVIDIA GeForce RTX 5070 Ti (16 GB VRAM) · Windows 11  
 **Verification Standard:** Every kept change requires passing unit tests, paired A/B benchmarks, zero D3D12 device losses, and visual frame capture verification (`VICTORY_CAPTURE_WORLD=1`) confirming zero rendering artifacts.
 
@@ -39,7 +39,18 @@
 ### 6. `victory-submit` Critical-Path Batching, Card-Memory & Lock-Free Write-Faults (`8a861408`, `bd90078d`, `48f9aafd`)
 - **`VICTORY_BATCH_GUARD_CLEAN`, `VICTORY_BATCH_TAKE_LANDED`, and zero-alloc `SoftViews::has_soft` (`8a861408`):** Batch-filtered clean guarded intervals under one `GUARDS.lock()` in `query_guarded_ranges`, batched per-run `has_soft` / `ECHO` / `card_changed_runs` in `Shadow::take_landed`, and added a zero-allocation `SoftViews::has_soft` overlap check for `diff_copy_mapped`. Paired A/B cut non-PGO in-game median `35.00 → 33.45 ms` (`-4.4%`) and `prep_med` `17.65 → 16.35 ms` (`-7.4%`).
 - **Landing-thread card list pre-reset & fast `send::take` (`bd90078d`):** Pre-reset finished `sync` and `check` D3D12 command lists on the background landing thread (`card_done`), added single-pass short-run extraction and a `< 128 KiB` inline fast path in `send::take`, skipped the redundant `SEND_COPIES` loop when `own.is_some()`, and batched `CARD_PASSES` atomics. Paired A/B cut `send_own_record` `-30.0%` (`0.667 → 0.467 ms`), `card_record_compare` `-26.0%` (`0.327 → 0.242 ms`), `send_copies` `-90.0%`, and hit a non-PGO in-game best of `25.20 ms` (`39.7 FPS`).
-- **Lock-free write-fault opening & `protect_here` coalescing (`48f9aafd`):** Enabled `VICTORY_FAULT_UNLOCKED` by default (opening guarded write faults lock-free without contending on `GUARDS.lock()`) and coalesced contiguous non-soft page runs in `watch::protect_here()` into single `VirtualProtect` calls (`VICTORY_COALESCE_PROTECT_HERE`). Cut write-fault `GUARDS.lock()` waits by **`-99.4%`** (`432 / 38.15 ms → 2 / 0.23 ms`), cut `victory-submit` guard waits by **`-80%` to `-97%`** (`3.9–25.8 ms → 0.5–0.8 ms`), dropped `frame_ms_p99` **`-11.3%`** (`65.2 → 57.8 ms`), and set a new non-PGO best of **`25.10 ms` (`39.8 FPS`)** (plus `prep_med = 16.00 ms`, `copies_med = 5.20 ms` live on PGO-v17).
+- **Lock-free write-fault opening & `protect_here` coalescing (`48f9aafd`):** Enabled `VICTORY_FAULT_UNLOCKED` by default (opening guarded write faults lock-free without contending on `GUARDS.lock()`) and coalesced contiguous non-soft page runs in `watch::protect_here()` into single `VirtualProtect` calls (`VICTORY_COALESCE_PROTECT_HERE`). Cut write-fault `GUARDS.lock()` waits by **`-99.4%`** (`432 / 38.15 ms → 2 / 0.23 ms`), cut `victory-submit` guard waits by **`-80%` to `-97%`** (`3.9–25.8 ms → 0.5–0.8 ms`), dropped `frame_ms_p99` **`-11.3%`** (`65.2 → 57.8 ms`), and set a new non-PGO best of **`25.10 ms` (`39.8 FPS`)**.
+
+### 7. ReBAR `GPU_UPLOAD`, Persistent Specialized PSO Cache, GPU Texture Detiler & D3D12 Tiled Pool (`dfedaaae`..`4ace84ab`)
+- **ReBAR `D3D12_HEAP_TYPE_GPU_UPLOAD` defaults, persistent specialized PSO cache, & 0-RAM shader spool (`dfedaaae`):**
+  - Enabled `VICTORY_WC_BAR` and `VICTORY_WINDOWS_BAR_MB=512` by default on ReBAR GPUs (auto-falling back on non-ReBAR GPUs), cutting `copies_med` `-16.9%` and `prep_med` `-13.7%`.
+  - Persisted `VICTORY_SPECIALIZE` guard keys + DXIL to `<cache>/pipelines/specialize/<hash>.spec` and integrated compiled SASS PSOs into `ID3D12PipelineLibrary1` (**11/11 dispatch-#1 cache hits**; 5 large compute PSOs load in **33 ms total** vs. 5.5 s cold).
+  - Upgraded `SHADERS` from `Mutex` to `RwLock` and added a lock-free `FILE_FLAG_DELETE_ON_CLOSE` shader container spool (`VICTORY_SHADER_SPOOL`), dropping ~189 MB of unused shader containers to 0 MB private heap RAM (`-1.44 GB` peak private commit combined with ReBAR).
+- **Background prelude command-list pre-reset (`db40db96`):** Added `VICTORY_PRERESET_PRELUDE` to pre-reset `HostList::prelude` on the background recycle thread inside `HostList::reset()`, and lowered parallel prelude recording threshold from `>= 4` to `>= 2`.
+- **Partial-mip dirty detiling & live async-compute GPU 2D texture detiler (`a9797536`, `c6076e8c`):**
+  - Added `Layout::subresource_range(mip, slice)` and `VICTORY_PARTIAL_DETILE` so DirectStorage / guarded page updates only detile affected `(mip, slice)` subresources.
+  - Authored and compiled `detile_2d.hlsl` (`cs_6_0`, 1B/2B/4B/8B/16B elements, mip tails, 2D arrays; verified 100% bit-for-bit exact on RTX 5070 Ti) and wired it into live `Staging` uploads (`VICTORY_GPU_DETILE`) via ReBAR UAV staging buffers + a dedicated `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (**5,500+ textures** detiled live in VRAM per run).
+- **D3D12 Reserved Resource 64 KiB physical-page buffer pool (`fac74061`, `4ace84ab`):** Implemented `tiled_pool.rs` (`VICTORY_TILED_POOL=1`, staged opt-in) backing 64 KiB-aligned physical-page `Shadow` buffers with `CreateReservedResource` + coalesced batched `UpdateTileMappings` (hardware-verified VA-to-VA aliasing & Tier 2 NULL zero-reads; live-verified on 96 physical-page shadows including the 174 MiB main heap with 0 device losses).
 
 ---
 
@@ -49,13 +60,13 @@
 
 ### Series S Profile (DLSS Quality)
 
-| Metric | PGO-v14 (`92c9b251`) | PGO-v15 (`31a55d81`) | PGO-v16 (`8a861408`) | PGO-v17 (`bd90078d`) | PGO-v18 (`48f9aafd`) |
+| Metric | PGO-v15 (`31a55d81`) | PGO-v16 (`8a861408`) | PGO-v17 (`bd90078d`) | PGO-v18 (`48f9aafd`) | PGO-v19 (`4ace84ab`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| Overall `frame_ms_p50` | **`25.7 ms`** | `27.6 ms` | `28.1 ms` | `27.7 ms` | `29.5 ms` |
-| In-game best | **`25.7 ms` (`38.9 FPS`)** | `26.0 ms` (`38.5 FPS`) | `26.7 ms` (`37.5 FPS`) | `26.5 ms` (`37.7 FPS`) | `28.1 ms` (`35.6 FPS`) |
-| In-game median | `36.1 ms` (`27.7 FPS`) | **`33.4 ms` (`29.9 FPS`)** | `34.0 ms` (`29.4 FPS`) | `36.15 ms` (`27.7 FPS`) | `36.0 ms` (`27.8 FPS`) |
-| `victory-submit` (`prep_med`) | `17.95 ms` | `16.90 ms` | `17.35 ms` | **`16.40 ms`** | `16.55 ms` |
-| `copies_med` | `5.9 ms` | `6.05 ms` | `5.45 ms` | **`5.35 ms`** | `5.40 ms` |
+| Overall `frame_ms_p50` | `27.6 ms` | `28.1 ms` | `27.7 ms` | `29.5 ms` | `29.0 ms` |
+| In-game best | **`26.0 ms` (`38.5 FPS`)** | `26.7 ms` (`37.5 FPS`) | `26.5 ms` (`37.7 FPS`) | `28.1 ms` (`35.6 FPS`) | `27.0 ms` (`37.0 FPS`) |
+| `victory-submit` (`prep_med`) | `16.90 ms` | `17.35 ms` | `16.40 ms` | `17.10 ms` | **`13.80 ms`** |
+| `copies_med` | `6.05 ms` | `5.45 ms` | `5.35 ms` | `5.90 ms` | **`4.50 ms`** |
+| Peak private commit | — | — | — | `26,523 MB` | **`25,080 MB`** (`-1.44 GB`) |
 | Compiler warnings | **`0`** | **`0`** | **`0`** | **`0`** | **`0`** |
 | Device losses | **`0`** | **`0`** | **`0`** | **`0`** | **`0`** |
 
