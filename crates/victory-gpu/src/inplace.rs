@@ -510,6 +510,27 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     crate::tiled_pool::on_view(at, len, section, offset);
 }
 
+/// Returns all currently mapped physical-page views `(at, len, section, offset)`
+/// overlapping `[at, at + len)`. Used by `tiled_pool` to seed initial tile
+/// mappings when a `ReservedBuffer` is created for an already-mapped VA span.
+pub(crate) fn views_in(at: usize, len: usize) -> Vec<(usize, usize, usize, u64)> {
+    let v = views_mut();
+    if v.views.is_empty() || len == 0 {
+        return Vec::new();
+    }
+    let end = at.saturating_add(len);
+    let mut out = Vec::new();
+    if let Some((&base, &(bytes, section, offset))) = v.views.range(..=at).next_back()
+        && base.saturating_add(bytes) > at
+    {
+        out.push((base, bytes, section, offset));
+    }
+    for (&base, &(bytes, section, offset)) in v.views.range(at.saturating_add(1)..end) {
+        out.push((base, bytes, section, offset));
+    }
+    out
+}
+
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).

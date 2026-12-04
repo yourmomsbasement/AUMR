@@ -465,22 +465,66 @@ pub(crate) fn flush_global_on(device: &ID3D12Device, queue: &ID3D12CommandQueue)
     }
     let mut pool = global().lock().unwrap_or_else(|e| e.into_inner());
     pool.flush_on(device, queue);
+    let calls = STATS[2].load(Ordering::Relaxed);
+    if calls == 1 || calls.is_multiple_of(250) {
+        tracing::info!(
+            reserved = STATS[0].load(Ordering::Relaxed),
+            phys_tiles = STATS[1].load(Ordering::Relaxed),
+            calls,
+            mapped = STATS[3].load(Ordering::Relaxed),
+            unmapped = STATS[4].load(Ordering::Relaxed),
+            us = STATS[5].load(Ordering::Relaxed),
+            "tiled_pool: UpdateTileMappings summary"
+        );
+    }
 }
 
-/// Creates and registers a global `ReservedBuffer` for `[va_base, va_base + len)`.
-#[allow(dead_code)]
-pub(crate) fn create_global_reserved(
+/// Creates and registers a global `ReservedBuffer` for `[va_base, va_base + len)`,
+/// seeding `initial_views` `(at, len, section, offset)` into its pending tile queue.
+pub(crate) fn create_global_reserved_with_views(
     device: &ID3D12Device,
     va_base: u64,
     len: u64,
+    initial_views: &[(usize, usize, usize, u64)],
 ) -> Option<ID3D12Resource> {
     if !enabled() || !TiledPool::supported(device) {
         return None;
     }
     let mut pool = global().lock().unwrap_or_else(|e| e.into_inner());
     let res = pool.create_reserved_buffer(device, va_base, len).ok()?;
+    let mut seeded = false;
+    for &(at, vlen, section, offset) in initial_views {
+        if pool.note_view(at as u64, vlen as u64, section, offset) {
+            seeded = true;
+        }
+    }
     HAS_BUFFERS.store(true, Ordering::Release);
+    if seeded {
+        HAS_PENDING.store(true, Ordering::Release);
+    }
+    let count = STATS[0].load(Ordering::Relaxed);
+    if count <= 8 || count.is_multiple_of(32) {
+        tracing::info!(
+            va = format_args!("{va_base:#x}"),
+            len_kb = len >> 10,
+            initial_views = initial_views.len(),
+            total_reserved = count,
+            "tiled_pool: created D3D12 ReservedBuffer for physical-page shadow"
+        );
+    }
     Some(res)
+}
+
+/// Unregisters a global `ReservedBuffer` when its `Shadow` is dropped.
+pub(crate) fn remove_global_reserved(va_base: u64) {
+    if !HAS_BUFFERS.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut pool = global().lock().unwrap_or_else(|e| e.into_inner());
+    pool.remove_reserved_buffer(va_base);
+    if pool.buffers.is_empty() {
+        HAS_BUFFERS.store(false, Ordering::Release);
+    }
 }
 
 #[cfg(test)]

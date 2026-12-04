@@ -136,6 +136,8 @@ pub(crate) struct Shadow {
     wc_logged: std::sync::atomic::AtomicBool,
     /// A window in card memory the CPU maps ([`window_mapped_for`]).
     mapped: bool,
+    /// True when `card` is backed by a `tiled_pool` D3D12 ReservedBuffer (`VICTORY_TILED_POOL=1`).
+    tiled_reserved: bool,
     /// With `crate::inplace`: not a copy at all. `buffer` is placed in a
     /// heap opened on the title memory itself, so shaders read and write
     /// the title's own bytes and nothing is copied either way. The heap,
@@ -3093,10 +3095,13 @@ impl Drop for Shadow {
             // A write-combined buffer's (`wc_bar`), counted with card sides.
             CARD_BYTES[0].fetch_sub(self.width(), Ordering::Relaxed);
         }
+        if self.tiled_reserved {
+            crate::tiled_pool::remove_global_reserved(self.start);
+        }
         if let Some(card) = &mut self.card {
             if window {
                 WINDOW_CARD_BYTES.fetch_sub(card.size, Ordering::Relaxed);
-            } else {
+            } else if !self.tiled_reserved {
                 CARD_BYTES[0].fetch_sub(card.size, Ordering::Relaxed);
             }
             if card.before.get_mut().unwrap_or_else(|e| e.into_inner()).is_some() {
@@ -3719,6 +3724,7 @@ impl Shadow {
             props_gen: AtomicU64::new(0),
             wc_logged: std::sync::atomic::AtomicBool::new(false),
             mapped: false,
+            tiled_reserved: false,
             place: None,
             track_inplace_writes: false,
             pending_count: std::sync::atomic::AtomicU32::new(0),
@@ -6274,8 +6280,33 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
         // A big one, with `cards`: shaders get a buffer in the card's own
         // memory, and the one just made is the CPU's side.
+        // When `VICTORY_TILED_POOL=1`, physical-page-backed buffers (64 KiB
+        // aligned, >= 64 KiB) use a D3D12 ReservedBuffer whose 64 KiB tiles
+        // mirror `XMemMapPhysicalPages` via batched `UpdateTileMappings`.
         let mut card_again = false;
-        let (buffer, card) = match if keep_coherent_on_host { None } else { card_for(size) } {
+        let mut tiled_reserved = false;
+        let mut card_alloc = None;
+        if !keep_coherent_on_host
+            && crate::tiled_pool::enabled()
+            && key.0.is_multiple_of(crate::tiled_pool::TILE_BYTES)
+            && size >= crate::tiled_pool::TILE_BYTES
+            && size < (1 << 30)
+            && let Some(h) = host()
+            && h.card_ready()
+        {
+            let views = crate::inplace::views_in(key.0 as usize, size as usize);
+            if !views.is_empty()
+                && let Some(reserved) =
+                    crate::tiled_pool::create_global_reserved_with_views(&h.device, key.0, size, &views)
+            {
+                tiled_reserved = true;
+                card_alloc = Some((reserved, true));
+            }
+        }
+        if card_alloc.is_none() && !keep_coherent_on_host {
+            card_alloc = card_for(size);
+        }
+        let (buffer, card) = match card_alloc {
             Some((on_card, again)) => {
                 card_again = again;
                 crate::host::name(&on_card, || format!("title buffer {:#x}+{len:#x} on the card", key.0));
@@ -6316,6 +6347,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         }
         let mut shadow = Shadow::new(buffer, data, gpu, key.0, len);
         shadow.card = card;
+        shadow.tiled_reserved = tiled_reserved;
         let shadow = Arc::new(shadow);
         if shadow.card.is_some() {
             carded(&shadow);
