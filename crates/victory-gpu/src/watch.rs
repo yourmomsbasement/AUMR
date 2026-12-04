@@ -4079,7 +4079,7 @@ pub(crate) fn install() {
         // VEH order before write-guard or safecopy-fail handling.
         if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             && r.NumberParameters >= 2
-            && victory_memory::os::try_handle_restore_fault(r.ExceptionInformation[1] as u64)
+            && victory_memory::os::try_handle_restore_fault(r.ExceptionInformation[1] as u64, r.ExceptionInformation[0])
         {
             return EXCEPTION_CONTINUE_EXECUTION;
         }

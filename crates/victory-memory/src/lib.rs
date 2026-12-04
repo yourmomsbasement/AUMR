@@ -5,6 +5,7 @@
 
 pub mod compress;
 pub mod dmc;
+pub mod fault;
 pub mod ledger;
 #[cfg(windows)]
 pub mod os;
