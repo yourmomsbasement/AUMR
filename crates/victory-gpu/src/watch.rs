@@ -61,6 +61,11 @@ const PAGE_MAX_SLOTS: usize = 65536;
 const PAGE_MAX_MASK: usize = PAGE_MAX_SLOTS - 1;
 static PAGE_MAX_WRITE: [std::sync::atomic::AtomicU64; PAGE_MAX_SLOTS] =
     [const { std::sync::atomic::AtomicU64::new(0) }; PAGE_MAX_SLOTS];
+/// 64 KiB block-granularity (`page >> 4`) upper bound on the latest asking that
+/// wrote any page in that block. Cuts `nothing_new_fast` atomic loads by 16x
+/// on multi-block buffers and extends the lock-free fast-path from 2 MiB to 32 MiB.
+static BLOCK_MAX_WRITE: [std::sync::atomic::AtomicU64; PAGE_MAX_SLOTS] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; PAGE_MAX_SLOTS];
 /// Global upper bound on the latest asking that wrote any page in `Journal::note`.
 static GLOBAL_MAX_WRITE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -381,6 +386,7 @@ impl Journal {
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         PAGE_MAX_WRITE[page & PAGE_MAX_MASK].fetch_max(now, std::sync::atomic::Ordering::Release);
+        BLOCK_MAX_WRITE[(page >> 4) & PAGE_MAX_MASK].fetch_max(now, std::sync::atomic::Ordering::Release);
         GLOBAL_MAX_WRITE.fetch_max(now, std::sync::atomic::Ordering::Release);
         if victory_memory::PageStateMode::from_env().is_enabled() {
             victory_memory::global_page_table().on_cpu_write_page(
@@ -1587,6 +1593,7 @@ impl JournalRead<'_> {
     }
 
     pub(crate) fn nothing_new_fast(&self, start: usize, end: usize, clean: u64) -> Option<bool> {
+        use std::sync::atomic::Ordering::Acquire;
         let (first, last) = (start / PAGE, end.div_ceil(PAGE));
         let known = published(start, end);
         #[cfg(feature = "diagnostics")]
@@ -1597,19 +1604,33 @@ impl JournalRead<'_> {
             return Some(false);
         }
         if clean != 0 {
-            if GLOBAL_MAX_WRITE.load(std::sync::atomic::Ordering::Acquire) <= clean {
+            if GLOBAL_MAX_WRITE.load(Acquire) <= clean {
                 return Some(true);
             }
-            if last.saturating_sub(first) <= 512 {
-                let unchanged = (first..last).all(|p| {
-                    PAGE_MAX_WRITE[p & PAGE_MAX_MASK].load(std::sync::atomic::Ordering::Acquire) <= clean
-                });
-                if unchanged {
+            let pages = last.saturating_sub(first);
+            if pages <= 16 {
+                if (first..last).all(|p| PAGE_MAX_WRITE[p & PAGE_MAX_MASK].load(Acquire) <= clean) {
+                    return Some(true);
+                }
+            } else if pages <= 8192 {
+                let b_first = first >> 4;
+                let b_last = last.div_ceil(16);
+                if (b_first..b_last).all(|b| BLOCK_MAX_WRITE[b & PAGE_MAX_MASK].load(Acquire) <= clean) {
                     return Some(true);
                 }
             }
         }
         None
+    }
+
+    /// Exact [`nothing_new`] check when the caller already verified via
+    /// [`Self::nothing_new_fast`] that `[start, end)` is covered (`published` or `ahead`).
+    pub(crate) fn nothing_new_slow_covered(&self, start: usize, end: usize, base: usize, copied: &[u64], ranged: u64) -> bool {
+        let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+        let Some(taken) = first.checked_sub(base).and_then(|from| copied.get(from..last - base)) else {
+            return false;
+        };
+        (ranged != 0 || taken.iter().all(|&at| at != 0)) && self.0.written_all_le(first, last, taken, ranged)
     }
 
     /// Exact [`nothing_new`] check reusing this held journal read lock.

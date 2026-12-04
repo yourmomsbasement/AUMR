@@ -4760,6 +4760,7 @@ impl Shadow {
         {
             return false;
         }
+        let mut already_covered = false;
         if crate::watch::light() {
             let clean = self.clean_at_for(from, to);
             if let Some(same) = j.nothing_new_fast(from, to, clean) {
@@ -4771,9 +4772,14 @@ impl Shadow {
                 }
                 return same;
             }
+            already_covered = true;
         }
         let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-        let same = j.nothing_new_slow(from, to, start / PAGE, &copied, self.ranged(from, to));
+        let same = if already_covered {
+            j.nothing_new_slow_covered(from, to, start / PAGE, &copied, self.ranged(from, to))
+        } else {
+            j.nothing_new_slow(from, to, start / PAGE, &copied, self.ranged(from, to))
+        };
         if same {
             let asked = j.ahead_asked();
             if asked != 0 {

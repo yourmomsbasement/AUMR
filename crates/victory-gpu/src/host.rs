@@ -10391,7 +10391,7 @@ impl Batch {
             const FEW: usize = 256;
             let fast = crate::watch::fast_refresh();
             let parallel_fast = fast
-                && self.front_active.len() >= 64
+                && self.front_active.len() >= 16
                 && crate::watch::is_kept()
                 && crate::toggled!("VICTORY_PARALLEL_FAST_REFRESH");
             let many = !fast && self.front_active.len() > FEW;
