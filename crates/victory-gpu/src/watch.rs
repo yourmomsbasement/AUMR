@@ -3406,7 +3406,7 @@ pub fn writing(at: usize, len: usize) {
 
 /// The kernel writes title memory `[at, at + len)` until what this returns
 /// is dropped ([`kernel_writing`]).
-pub struct KernelWrite(usize, usize);
+pub struct KernelWrite(usize, usize, #[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
 
 /// The runtime is about to have the kernel write title memory
 /// `[at, at + len)` (a file read): its guarded blocks are opened, as by
@@ -3415,6 +3415,7 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    let activity = victory_memory::activity::kernel_write();
     // Re-commit any Phase 5 reclaimed pages before kernel-mode I/O (ReadFile / dstorage)
     // writes into title memory (kernel I/O returns ERROR_NOACCESS instead of invoking VEH).
     victory_memory::os::ensure_committed_if_reclaimed(at, len);
@@ -3437,7 +3438,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
         }
     }
     crate::descriptor::host::remapped(at, len);
-    KernelWrite(first, if len == 0 { first } else { last })
+    KernelWrite(first, if len == 0 { first } else { last }, activity)
 }
 
 impl Drop for KernelWrite {
@@ -6356,5 +6357,37 @@ mod many_askers_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod kernel_reclaim_regressions {
+    use super::*;
+    #[test]
+    fn restored_kernel_destination_cannot_be_reclaimed_until_io_finishes() {
+        use windows_sys::Win32::System::Memory::*;
+        install();
+        // SAFETY: private reservation exclusively owned by this test.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!base.is_null());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            // SAFETY: live, committed private page with no users. Other tests
+            // may temporarily own the process-wide I/O exclusion.
+            if unsafe { victory_memory::os::reclaim_private_page(base as usize, PAGE_READWRITE, victory_memory::os::ReclaimMode::ZeroOnly) } { break; }
+            assert!(std::time::Instant::now() < until, "reclamation remained busy");
+            std::thread::yield_now();
+        }
+        let guard = kernel_writing(base as usize, BLOCK);
+        assert!(victory_memory::activity::try_reclaim().is_none());
+        // SAFETY: the test owns the reservation; reclamation must refuse it
+        // while the kernel writer holds its exclusion, without changing protection.
+        assert!(!unsafe { victory_memory::os::reclaim_private_page(base as usize, PAGE_READWRITE, victory_memory::os::ReclaimMode::ZeroOnly) });
+        // SAFETY: kernel_writing restored and keeps this destination writable.
+        unsafe { (base as *mut u8).write_volatile(42) };
+        drop(guard);
+        victory_memory::os::purge_reclaimed_range(base as usize, BLOCK);
+        // SAFETY: no test users remain.
+        assert_ne!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 0);
     }
 }

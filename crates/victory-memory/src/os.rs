@@ -410,6 +410,9 @@ pub enum ReclaimMode {
 /// `page_addr` must point to a valid, committed 64 KiB private virtual memory page
 /// belonging to this process.
 pub unsafe fn reclaim_private_page(page_addr: usize, orig_protect: u32, mode: ReclaimMode) -> bool {
+    // Covers snapshot, protection changes and decommit. KernelWrite holds the
+    // shared side before restoration and until the I/O operation finishes.
+    let Some(_exclusive) = crate::activity::try_reclaim() else { return false; };
     if !VEH_INSTALLED.load(Ordering::Acquire) {
         install_restore_veh();
     }
@@ -507,6 +510,18 @@ pub unsafe fn reclaim_cold_zero_pages_in_range(
 
 #[cfg(test)]
 mod tests {
+    // Reclamation is opportunistic: parallel I/O or another reclaim may own
+    // the exclusion. Tests expecting a reclaim retry that transient refusal.
+    unsafe fn reclaim_when_idle(at: usize, protection: u32, mode: super::ReclaimMode) -> bool {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            // SAFETY: forwards the test caller's exclusive allocation ownership.
+            if unsafe { super::reclaim_private_page(at, protection, mode) } { return true; }
+            if std::time::Instant::now() >= until { return false; }
+            std::thread::yield_now();
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -548,7 +563,7 @@ mod tests {
         for p in 0..4 {
             // SAFETY: valid private 64 KiB page.
             assert!(unsafe {
-                reclaim_private_page(ptr as usize + p * ps, PAGE_READWRITE, ReclaimMode::ZeroAndLz4)
+                reclaim_when_idle(ptr as usize + p * ps, PAGE_READWRITE, ReclaimMode::ZeroAndLz4)
             });
         }
 
@@ -580,7 +595,7 @@ mod tests {
         for p in 0..pages {
             // SAFETY: valid private 64 KiB zero page.
             assert!(unsafe {
-                reclaim_private_page(base_addr + p * ps, PAGE_READWRITE, ReclaimMode::ZeroOnly)
+                reclaim_when_idle(base_addr + p * ps, PAGE_READWRITE, ReclaimMode::ZeroOnly)
             });
         }
 

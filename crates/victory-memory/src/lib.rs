@@ -3,6 +3,7 @@
 //!
 //! All `unsafe` code is isolated to [`os`] under `#[cfg(windows)]`.
 
+pub mod activity;
 pub mod compress;
 pub mod dmc;
 pub mod ledger;
