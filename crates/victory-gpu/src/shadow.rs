@@ -4824,7 +4824,11 @@ impl Shadow {
         if let Some((first, known)) = run {
             runs.push(((first * PAGE).max(from), ((last + 1) * PAGE).min(to), known));
         }
-        let runs = by_parts(runs, &again_at, &crate::watch::parts_written(&again_at));
+        let runs = if again_at.is_empty() {
+            runs
+        } else {
+            by_parts(runs, &again_at, &crate::watch::parts_written(&again_at))
+        };
         let bytes = self.take_all(runs);
         if filled > 0 && self.unfilled_pages.fetch_sub(filled, Ordering::AcqRel) == filled {
             let min_at = copied.iter().copied().min().unwrap_or(0);
