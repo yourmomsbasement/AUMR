@@ -17,6 +17,32 @@ See [PROGRESS.md](PROGRESS.md) for detailed benchmark tables, recent engineering
 
 ---
 
+## Performance Benchmarks
+
+Measured on **AMD Ryzen 7 9800X3D** (8 physical Zen 5 cores, SMT off) · **NVIDIA GeForce RTX 5070 Ti** (16 GB VRAM, ReBAR) · **Windows 11**, automated 150 s opening-scene benchmark (`VICTORY_FRAME_INTERVAL_US=1000`, `VICTORY_CTA_SWIZZLE=m8`, `VICTORY_LDS_LAYOUT=xor32`, `VICTORY_SPECIALIZE=1`), **0 device losses**, **0 compiler warnings**.
+
+### PGO Progression (Series S Profile, DLSS Quality)
+
+| Metric | PGO-v15 | PGO-v17 | PGO-v18 | PGO-v19 (`4ace84ab`) | Change (v15 → v19) |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `victory-submit` (`prep_med`) | `16.90 ms` | `16.40 ms` | `17.10 ms` | **`13.80 ms`** | **`-18.3%`** (`-3.10 ms`) |
+| Buffer/texture `copies_med` | `6.05 ms` | `5.35 ms` | `5.90 ms` | **`4.50 ms`** | **`-25.6%`** (`-1.55 ms`) |
+| Peak private commit | — | — | `26,523 MB` | **`25,080 MB`** | **`-1.44 GB`** (vs v18) |
+| In-game best | `26.0 ms` (`38.5 FPS`) | `26.5 ms` (`37.7 FPS`) | `28.1 ms` (`35.6 FPS`) | **`27.0 ms` (`37.0 FPS`)** | — |
+| Device losses | `0` | `0` | `0` | **`0`** | — |
+
+### Post-PGO-v19 Subsystem Wins (Non-PGO `--release` A/B)
+
+| Optimization | Commit | Key Measured Impact |
+| :--- | :---: | :--- |
+| 64 KiB `BLOCK_MAX_WRITE` + `parallel_fast >= 16` | `92a01166` | `victory-submit` `19.70 → 18.45 ms`, `steps` `7.70 → 7.25 ms`, `p50` `30.3 → 27.8 ms` |
+| 19-slot `CachedNulls` + `sync_heaps` fast-skip | `34956533` | `sync_heaps` deferred pass **`-70%`** (`1.64–2.09 → 0.41–0.64 ms`), tail wait **`-42%`**, 10-sample in-game med **`44.20 → 38.35 ms`** (`+15.5%` FPS) |
+| Lock-free `VIEWS` SeqLock + `SHAPE_CHUNKS` | `7a6d63f7` | `VIEWS` lock stalls **`1,249 ms → 0 ms`** (`-100%`), **`p99` `72.4 → 56.1 ms`** (`-22.5%`), texture pass **+16% slots in 15% less time** |
+
+> Full PGO tables (including Series X 1440p) and verification details are tracked in [PROGRESS.md](PROGRESS.md).
+
+---
+
 ## Requirements
 
 - **OS:** Windows 10 or Windows 11 (64-bit)
@@ -102,6 +128,11 @@ All recent performance paths default **ON** and can be toggled individually with
 | `VICTORY_FAST_CARD_TAKE=0` | `victory-submit` | Disable compact `fills`, shadow-index `Op`s, and bitset `Taken` lookups |
 | `VICTORY_FAST_READABLE_TEX=0` | Descriptor binding | Disable single-lookup `hosted_pair` + `ensure_state_copy` in `readable_texture` |
 | `VICTORY_FAST_DIRECT_TABLE=0` | Descriptor binding | Disable direct-table texture view & pure-buffer UAV caching |
+| `VICTORY_CACHED_NULL_VIEWS=0` | Descriptor binding | Disable 19-slot pre-built null CBV/SRV/UAV descriptor cache |
+| `VICTORY_GPU_DETILE=0` | Texture uploads | Disable async-compute GPU 2D texture detiler on ReBAR GPUs |
+| `VICTORY_WC_BAR=0` | Memory / ReBAR | Disable `D3D12_HEAP_TYPE_GPU_UPLOAD` write-combined BAR tier |
+| `VICTORY_SHADER_SPOOL=0` | Memory | Disable zero-RAM temporary disk spool for translated shader containers |
+| `VICTORY_TILED_POOL=1` | Memory (opt-in) | Enable D3D12 Reserved Resource 64 KiB physical-page buffer pool |
 | `VICTORY_THIN_STATS=1` | Profiling | Enable detailed per-phase CPU timing breakdown in logs |
 | `VICTORY_GPU_PASS_PROFILE=1` | Profiling | Enable sampled per-pipeline GPU pass timing |
 

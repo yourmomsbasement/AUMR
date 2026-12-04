@@ -1,6 +1,6 @@
 # AUMR Progress Statement
 
-**Current HEAD:** `4ace84ab` (branch `work/victory-memory` / `main`)  
+**Current HEAD:** `7a6d63f7` (branch `work/victory-memory` / `main`)  
 **Reference Test Hardware:** AMD Ryzen 7 9800X3D (8 physical Zen 5 cores, SMT off) · NVIDIA GeForce RTX 5070 Ti (16 GB VRAM) · Windows 11  
 **Verification Standard:** Every kept change requires passing unit tests, paired A/B benchmarks, zero D3D12 device losses, and visual frame capture verification (`VICTORY_CAPTURE_WORLD=1`) confirming zero rendering artifacts.
 
@@ -52,6 +52,11 @@
   - Authored and compiled `detile_2d.hlsl` (`cs_6_0`, 1B/2B/4B/8B/16B elements, mip tails, 2D arrays; verified 100% bit-for-bit exact on RTX 5070 Ti) and wired it into live `Staging` uploads (`VICTORY_GPU_DETILE`) via ReBAR UAV staging buffers + a dedicated `D3D12_COMMAND_LIST_TYPE_COMPUTE` queue (**5,500+ textures** detiled live in VRAM per run).
 - **D3D12 Reserved Resource 64 KiB physical-page buffer pool (`fac74061`, `4ace84ab`):** Implemented `tiled_pool.rs` (`VICTORY_TILED_POOL=1`, staged opt-in) backing 64 KiB-aligned physical-page `Shadow` buffers with `CreateReservedResource` + coalesced batched `UpdateTileMappings` (hardware-verified VA-to-VA aliasing & Tier 2 NULL zero-reads; live-verified on 96 physical-page shadows including the 174 MiB main heap with 0 device losses).
 
+### 8. 64 KiB `BLOCK_MAX_WRITE`, 19-Slot `CachedNulls`, & Lock-Free Descriptor `VIEWS`/`SHAPES` (`92a01166`, `34956533`, `7a6d63f7`)
+- **64 KiB `BLOCK_MAX_WRITE` fast-path & `parallel_fast` threshold (`92a01166`):** Added a 64 KiB-aligned `BLOCK_MAX_WRITE` table in `watch.rs` (16× fewer atomic loads, extending lock-free `nothing_new_fast` from 2 MiB → 32 MiB), added `nothing_new_slow_covered()` to skip duplicate `covered()` checks in `shadow.rs`, and lowered the `parallel_fast` fan-out threshold from `>= 64` to `>= 16` in `host.rs`. Cut non-PGO `victory-submit` total `19.70 → 18.45 ms`, `steps` `7.70 → 7.25 ms`, and overall `p50` `30.3 → 27.8 ms`.
+- **19-slot `CachedNulls` & `sync_heaps` `quick_key_at` fast-skip (`34956533`):** Expanded `CachedNulls` from 2 slots to all 19 constant null CBV/SRV/UAV variants (`cached_null_for`), wired synchronous `copy_from_now` under `self.made.lock(index)` in `HostHeap::mirror` / `unmake` (race-free, eliminating ~9,000 `Create*View(None)` driver calls/frame) and batched `copy_from` in dynamic-slot paths, and skipped already-mirrored slots in `sync_heaps` via `quick_key_at`. Cut `sync_heaps` deferred `before` pass **`1.64–2.09 ms → 0.41–0.64 ms`** (`-70%`), `making` **`4.30–4.72 ms → 3.39–3.76 ms`** (`-22%`), `victory-submit` tail wait **`0.85–1.05 ms → 0.40–0.68 ms`** (`-42%`), and 10-sample non-PGO in-game median **`44.20 → 38.35 ms`** (`+15.5%` FPS).
+- **100% lock-free `view_at` & placed `SHAPE_CHUNKS` (`7a6d63f7`):** Replaced global `VIEWS` `RwLock` reads on every descriptor lookup with an append-only lock-free `SHAPE_CHUNKS` array (for `PLACED` views) and an atomic-word SeqLock `VIEW_CHUNKS` mirror (for table entries), plus a separate `SHAPE_INDEX` and read-check guard in `forget(resource)`. Eliminated **`1,130 ms` (worker threads) + `119 ms` (texture pass) → `0 ms + 0 ms`** of 5-second `VIEWS` lock stalls (`-100%`), cut non-PGO **`p99` `72.4 → 56.1 ms`** (`-22.5%`) and `diag` `p99` **`144.3 → 68.9 ms`**, and lifted texture pass throughput by **+16% slots in 15% less time** (`70,782` in `1,324 ms` → `82,054` in `1,122 ms`).
+
 ---
 
 ## Measured PGO Progression
@@ -83,9 +88,8 @@
 
 ## Active Architectural Roadmap
 
-1. **DirectStorage → GPU Dirty Bus & Compute Texture Detiling:** Stamp exact 64 KiB page epochs from DirectStorage workers into `victory-memory` to replace full-texture CPU hashing on physical views, and offload RDNA2 texture detiling to a GPU compute kernel.
-2. **D3D12 `GPU_UPLOAD` (Resizable BAR) Tier for Write-Combined Guest Memory:** Route write-combined (`0x400`) dynamic guest buffers directly into `D3D12_HEAP_TYPE_GPU_UPLOAD` ReBAR VRAM heaps to eliminate `PAGE_GUARD` faults and `UPLOAD → DEFAULT` copies.
-3. **User-Space Commit Bitmap & Adaptive Guard Demotion (`watch_guarded_all`):** Replace `VirtualQuery` (`uncommitted_end`) in `watch::guard()` with a lock-free user-space commit bitmap in `victory-memory` and adaptively demote hot per-frame guarded views out of `PAGE_GUARD` VEH trapping.
-4. **True 2-Frame Pipelined `victory-submit` (`LATE_WAIT` v2) & Command-List Coalescing:** Overlap frame `N+1` CPU prep with frame `N` GPU execution using hazard-tracked write ranges and double-buffered upload slabs, and coalesce consecutive small host command lists sharing descriptor heaps.
-5. **Persistent Disk Cache for Specialized PSOs & Zero-RAM Shader Archive:** Persist `VICTORY_SPECIALIZE` keys to disk for dispatch-#1 hits (and extend to pixel shader root constants), and mmap/drop raw `Shader::container` heap vectors after translation.
-6. **D3D12 Tiled Resources (`UpdateTileMappings`) for the 64 KiB Physical Page Pool:** Back GPU-visible 64 KiB physical page pools with D3D12 Reserved Resources + `ID3D12Heap` and mirror `XMemMapPhysicalPages` via batched `UpdateTileMappings`.
+1. **Texture Queue Lock Contention (`HostHeap::textures`):** Eliminate remaining `285–355 ms` / 5 s contention on the texture queue mutex across recording threads, `sync_heaps`, and the index-picked texture pass.
+2. **PGO-v20 Retraining:** Stack the post-PGO-v19 `watch` 64 KiB `BLOCK_MAX_WRITE`, 19-slot `CachedNulls`, lock-free `VIEWS`/`SHAPES`, and `TextureQueue` optimizations into a fresh PGO release build.
+3. **Pixel-Shader Runtime Specialization:** Extend `VICTORY_SPECIALIZE` (currently compute-only with persistent disk cache) to graphics pixel shaders with invariant root constants.
+4. **User-Space Commit Bitmap & Adaptive Guard Demotion:** Replace `VirtualQuery` (`uncommitted_end`) in `watch::guard()` with a lock-free user-space commit bitmap in `victory-memory`.
+5. **True 2-Frame Pipelined `victory-submit` (`LATE_WAIT` v2):** Overlap frame `N+1` CPU prep with frame `N` GPU execution using hazard-tracked write ranges and double-buffered upload slabs.
