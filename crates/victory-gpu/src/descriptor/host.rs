@@ -7488,6 +7488,11 @@ pub(crate) fn invalidate_buffer_list_views() {
     BUFFER_VIEWS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
+/// Current texture-views invalidation epoch.
+pub(crate) fn list_views_epoch() -> u64 {
+    LIST_VIEWS_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Current buffer-views invalidation epoch (bumps whenever any shadow buffer
 /// is created or dropped).
 pub(crate) fn buffer_views_epoch() -> u64 {

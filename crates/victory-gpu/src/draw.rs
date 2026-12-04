@@ -4583,10 +4583,12 @@ impl State {
         let (Some(host), Some(index)) = (heap.host(), heap.index(handle)) else {
             return;
         };
+        let fast_direct = crate::toggled!("VICTORY_FAST_DIRECT_TABLE");
         let kind_tag = match u.kind {
             ResourceType::Srv => 1u8,
             ResourceType::Cbv => 2u8,
             ResourceType::Sampler => 3u8,
+            ResourceType::Uav if fast_direct => 4u8,
             _ => 0u8,
         };
         let cacheable = kind_tag != 0 && crate::toggled!("VICTORY_CACHE_DIRECT_TABLES");
@@ -4597,21 +4599,39 @@ impl State {
             && let Some(entry) = self.direct_ready.get_mut(&(handle, kind_tag))
             && entry.key == key
         {
-            let epoch = list.epoch();
-            if entry.epoch == epoch && entry.tested == tested_before.0 {
-                if entry.depth {
-                    TESTED_DEPTH.set((tested_before.0, true));
+            if kind_tag != 4 {
+                let epoch = list.epoch();
+                if entry.epoch == epoch && entry.tested == tested_before.0 {
+                    if entry.depth {
+                        TESTED_DEPTH.set((tested_before.0, true));
+                    }
+                    return;
                 }
-                return;
             }
             if cache_buf
                 && let Some(bc) = entry.buf_copy.as_ref()
                 && entry.buf_epoch == crate::descriptor::host::buffer_views_epoch()
             {
                 readable_buffer(list, u.kind, bc.as_ref());
+                if kind_tag != 4 {
+                    entry.epoch = list.epoch();
+                    entry.tested = tested_before.0;
+                    entry.depth = false;
+                }
+                return;
+            }
+            if fast_direct
+                && kind_tag != 4
+                && let Some(view) = entry.tex_view.as_ref()
+                && entry.tex_epoch == crate::descriptor::host::list_views_epoch()
+            {
+                TESTED_DEPTH.set((tested_before.0, false));
+                readable_texture(list, u.kind, view);
+                let depth_hit = TESTED_DEPTH.get().1;
+                TESTED_DEPTH.set((tested_before.0, tested_before.1 || depth_hit));
                 entry.epoch = list.epoch();
                 entry.tested = tested_before.0;
-                entry.depth = false;
+                entry.depth = depth_hit;
                 return;
             }
         }
@@ -4621,6 +4641,8 @@ impl State {
             let pure_buf = crate::descriptor::host::is_pure_buffer_view(&view);
             let mut cached_bc: Option<Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>> = None;
             let mut buf_epoch = 0u64;
+            let mut cached_tex: Option<View> = None;
+            let mut tex_epoch = 0u64;
             if cache_buf && pure_buf {
                 buf_epoch = crate::descriptor::host::buffer_views_epoch();
                 let bc = crate::descriptor::host::buffer_copy(&view);
@@ -4628,6 +4650,10 @@ impl State {
                 cached_bc = Some(bc);
             } else {
                 readable(list, u.kind, &view);
+                if fast_direct && kind_tag != 4 && is_tex {
+                    tex_epoch = crate::descriptor::host::list_views_epoch();
+                    cached_tex = Some(view);
+                }
             }
             let depth_hit = TESTED_DEPTH.get().1;
             TESTED_DEPTH.set((tested_before.0, tested_before.1 || depth_hit));
@@ -4638,6 +4664,7 @@ impl State {
                 host.slot_tabled(index);
             }
             if cacheable
+                && (kind_tag != 4 || cached_bc.is_some())
                 && let Some(key) = host.quick_key_at(index, handle)
             {
                 self.direct_ready.insert(
@@ -4649,6 +4676,8 @@ impl State {
                         depth: depth_hit,
                         buf_epoch,
                         buf_copy: cached_bc,
+                        tex_epoch,
+                        tex_view: cached_tex,
                     },
                 );
             }
@@ -6085,6 +6114,8 @@ struct DirectReady {
     depth: bool,
     buf_epoch: u64,
     buf_copy: Option<Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>,
+    tex_epoch: u64,
+    tex_view: Option<View>,
 }
 
 /// Cached resolved entry inside a [`FreshTable`] so repeated `T_HIT_CHECK`
@@ -6177,29 +6208,56 @@ fn readable_texture(list: &HostList, kind: ResourceType, view: &View) {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
+    let fast_tex = crate::toggled!("VICTORY_FAST_READABLE_TEX");
     match (view, kind) {
         (View::Shader(resource, _), ResourceType::Srv) => {
-            let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
-            if !aliased
-                && let Some(t) = crate::resource::host_copy(*resource as This)
-                && t.flags() & 0x7 == 0
-            {
-                let first = match (&placed, view) {
-                    (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
-                    _ => 0,
+            if fast_tex {
+                let Some((copy, twin)) = crate::resource::hosted_pair(*resource as This) else {
+                    return;
                 };
-                crate::texture::upload_from(list, *resource as This, first);
-            }
-            list.twin_use(*resource as This, false, false);
-            let (tested, _) = TESTED_DEPTH.get();
-            let state = if tested != 0 && tested == *resource {
-                TESTED_DEPTH.set((tested, true));
-                DEPTH_READ | SHADER_RESOURCE
+                let aliased = crate::resource::alias_of(*resource as This)
+                    .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+                if !aliased && copy.flags() & 0x7 == 0 {
+                    let first = match (&placed, view) {
+                        (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
+                        _ => 0,
+                    };
+                    crate::texture::upload_from(list, *resource as This, first);
+                }
+                if twin.is_some() {
+                    list.twin_use(*resource as This, false, false);
+                }
+                let (tested, _) = TESTED_DEPTH.get();
+                let state = if tested != 0 && tested == *resource {
+                    TESTED_DEPTH.set((tested, true));
+                    DEPTH_READ | SHADER_RESOURCE
+                } else {
+                    SHADER_RESOURCE
+                };
+                crate::list::ensure_state_copy(list, copy, state);
             } else {
-                SHADER_RESOURCE
-            };
-            crate::list::ensure_state(list, *resource as This, state);
+                let aliased = crate::resource::alias_of(*resource as This)
+                    .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+                if !aliased
+                    && let Some(t) = crate::resource::host_copy(*resource as This)
+                    && t.flags() & 0x7 == 0
+                {
+                    let first = match (&placed, view) {
+                        (Some(_), View::Shader(_, Some(desc))) => crate::resource::first_mip(desc),
+                        _ => 0,
+                    };
+                    crate::texture::upload_from(list, *resource as This, first);
+                }
+                list.twin_use(*resource as This, false, false);
+                let (tested, _) = TESTED_DEPTH.get();
+                let state = if tested != 0 && tested == *resource {
+                    TESTED_DEPTH.set((tested, true));
+                    DEPTH_READ | SHADER_RESOURCE
+                } else {
+                    SHADER_RESOURCE
+                };
+                crate::list::ensure_state(list, *resource as This, state);
+            }
             #[cfg(feature = "diagnostics")]
             if tracing::enabled!(tracing::Level::DEBUG)
                 && let Some(t) = crate::resource::host_resource(*resource as This)
@@ -6219,7 +6277,13 @@ fn readable_texture(list: &HostList, kind: ResourceType, view: &View) {
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(*resource as This);
             list.texture_written(*resource as This);
-            if !list.twin_use(*resource as This, true, true) {
+            if fast_tex {
+                if let Some((copy, twin)) = crate::resource::hosted_pair(*resource as This) {
+                    if !(twin.is_some() && list.twin_use(*resource as This, true, true)) {
+                        crate::list::ensure_state_copy(list, copy, UNORDERED_ACCESS);
+                    }
+                }
+            } else if !list.twin_use(*resource as This, true, true) {
                 crate::list::ensure_state(list, *resource as This, UNORDERED_ACCESS);
             }
         }
