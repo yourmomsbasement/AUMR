@@ -487,6 +487,7 @@ pub fn title_memory_section_gone(section: usize) {
         // (`crate::watch::title_memory_reading`), which came before this.
         unsafe { mem::UnmapViewOfFile(mem::MEMORY_MAPPED_VIEW_ADDRESS { Value: base as *mut c_void }) };
     }
+    crate::tiled_pool::on_section_gone(section);
 }
 
 /// The runtime mapped `[at, at + len)` as a view of `section` from
@@ -506,12 +507,14 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
     crate::watch::views_mapped(section, offset, len);
+    crate::tiled_pool::on_view(at, len, section, offset);
 }
 
 /// What `[at, at + len)` showed is gone ([`crate::title_memory_remapped`]):
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
+    crate::tiled_pool::on_unmap(at, len);
     let mut v = views_mut();
     if v.views.is_empty() {
         return;

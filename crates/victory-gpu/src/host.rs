@@ -7226,6 +7226,9 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
         if late {
+            if crate::tiled_pool::has_pending() {
+                crate::tiled_pool::flush_global_on(&self.device, &self.queue);
+            }
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
             if let Some([front, behind]) = self.span_lists() {
