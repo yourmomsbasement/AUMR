@@ -1,6 +1,6 @@
 # AUMR Progress Statement
 
-**Current HEAD:** `bf6b90bc` (branch `work/victory-memory` / `main`)  
+**Current HEAD:** `39ab87aa` (branch `work/victory-memory` / `main`)  
 **Reference Test Hardware:** AMD Ryzen 7 9800X3D (8 physical Zen 5 cores, SMT off) · NVIDIA GeForce RTX 5070 Ti (16 GB VRAM) · Windows 11  
 **Verification Standard:** Every kept change requires passing unit tests, paired A/B benchmarks, zero D3D12 device losses, and visual frame capture verification (`VICTORY_CAPTURE_WORLD=1`) confirming zero rendering artifacts.
 
@@ -19,10 +19,11 @@
 - **Fix:** Added `is_pure_buffer_view(&view)` and gated all entry-cache paths so texture UAVs always flow through `readable_texture`.
 - **Verification:** Verified across 200+ captured 3D world frames per build with automated luminance-flash scanning (**0 single-frame flashes, 0 blowouts, 0 device losses**) and direct visual inspection.
 
-### 3. Descriptor Binding & Command-List Recording (`bf6b90bc`)
+### 3. Descriptor Binding & Command-List Recording (`bf6b90bc`, `39ab87aa`)
 - **Shared-read `Resource.host.made` (`RwLock`) + `hosted_pair()`:** Eliminated exclusive `Mutex` contention across concurrent render threads when looking up shared textures.
 - **Single-lookup `readable_texture` + `AddressHash` `HostList::states`:** Reduced `hosted()` lookups from 3× to 1× per texture SRV, skipped `twin_use` on the ~99.7% of textures without colour twins, and replaced SipHash in `HostList::states` with `AddressHash`.
 - **Direct-table view caching (`DirectReady`):** Cached resolved texture views across list epoch bumps and cached pure-buffer direct UAVs (while keeping texture UAVs on the full path), cutting `tables: direct entries` by **-16% to -27%** (`14.29–16.35 ms → 11.92 ms` on matched slices) and `tables: made before, entries looked at again` by **-8% to -10%**.
+- **Skip `ListViews` invalidation on idle eviction + probe-order hint (`39ab87aa`):** Marked `let_go_idle`-evicted textures (which already proved `Arc::strong_count == 1` and `references == 1`) so `HostTexture::drop` no longer nukes all 8,192 thread-local cached views across worker threads, added a `last_buf` probe-order hint in `make_listed_with`, and cached `kept_raw` on `ListView`. Cut `listed: lookup` by **-14.9%** (`26.07 → 22.44 ms` on matched slices) and pushed non-PGO in-game median to **`32.85 ms` (`30.4 FPS`)**.
 
 ---
 
