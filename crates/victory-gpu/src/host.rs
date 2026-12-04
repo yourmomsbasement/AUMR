@@ -5665,13 +5665,23 @@ impl Host {
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
+                    let mut last_shadow = 0usize;
+                    let mut last_size = 0u32;
                     for r in plan.ranges.iter().filter(|r| r.compared) {
-                        let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
-                            continue;
+                        let ptr = Arc::as_ptr(&r.shadow) as usize;
+                        let size = if ptr == last_shadow {
+                            last_size
+                        } else {
+                            let (Some((_, Some(before), _)), size) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
+                                continue;
+                            };
+                            list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
+                            last_shadow = ptr;
+                            last_size = size as u32;
+                            last_size
                         };
-                        list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
-                        list.SetComputeRootUnorderedAccessView(2, before.GetGPUVirtualAddress());
-                        card_pass(list, &r.span, size as u32, r.at, if flown && !r.picked { 2 } else { 1 });
+                        card_pass(list, &r.span, size, r.at, if flown && !r.picked { 2 } else { 1 });
                         CARD_PASSES[2].fetch_add(1, Ordering::Relaxed);
                         card_top_note_compare(&r.shadow, r.span.pieces);
                     }
@@ -10292,6 +10302,7 @@ impl Batch {
                 && crate::toggled!("VICTORY_PARALLEL_FAST_REFRESH");
             let many = !fast && self.front_active.len() > FEW;
             if (fast && !parallel_fast) || !many && !parallel_fast {
+                let _ft = crate::draw::phase::span(crate::draw::phase::RF_FEW_FILTER);
                 let all = self.front_active.len();
                 let j = crate::watch::journal_read();
                 let spans_ref = &self.spans;
@@ -10485,6 +10496,7 @@ impl Batch {
                         });
                     }
                 } else {
+                    let _rt = crate::draw::phase::span(crate::draw::phase::RF_FEW_RUN);
                     FLUSHES[3].fetch_add(active_ref.len() as u64, Ordering::Relaxed);
                     crate::land::each_under(total, &|i| {
                         let Some(i) = i.checked_sub(due_ref.len()) else {

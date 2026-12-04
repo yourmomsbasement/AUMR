@@ -777,17 +777,28 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
             .unwrap_or_default()
     };
     let shadows: Vec<Arc<Shadow>> = touched.into_iter().filter_map(|w| w.upgrade()).collect();
-    if shadows.len() >= 4 && crate::toggled!("VICTORY_WIDE_CARD_DIRTY") {
-        let slots: Vec<Mutex<Vec<(usize, usize)>>> = (0..shadows.len()).map(|_| Mutex::new(Vec::new())).collect();
+    let wide_threshold = if crate::toggled!("VICTORY_FAST_CARD_DIRTY") { 16 } else { 4 };
+    if shadows.len() >= wide_threshold && crate::toggled!("VICTORY_WIDE_CARD_DIRTY") {
+        struct SyncSlots(Vec<std::cell::UnsafeCell<Vec<(usize, usize)>>>);
+        // SAFETY: each index `i` is written exclusively by task `i` in `each_under`.
+        unsafe impl Sync for SyncSlots {}
+        impl SyncSlots {
+            unsafe fn set(&self, i: usize, val: Vec<(usize, usize)>) {
+                // SAFETY: caller guarantees exclusive access to index `i`.
+                unsafe { *self.0[i].get() = val };
+            }
+        }
+        let slots = SyncSlots((0..shadows.len()).map(|_| std::cell::UnsafeCell::new(Vec::new())).collect());
         crate::land::each_under(shadows.len(), &|i| {
             let ranges = take_one(&shadows[i]);
             if !ranges.is_empty() {
-                *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = ranges;
+                // SAFETY: index `i` is exclusively owned by task `i`.
+                unsafe { slots.set(i, ranges) };
             }
         });
         let mut out = Vec::with_capacity(shadows.len());
-        for (shadow, slot) in shadows.into_iter().zip(slots) {
-            let ranges = slot.into_inner().unwrap_or_else(|e| e.into_inner());
+        for (shadow, slot) in shadows.into_iter().zip(slots.0) {
+            let ranges = slot.into_inner();
             if !ranges.is_empty() {
                 out.push((shadow, ranges));
             }

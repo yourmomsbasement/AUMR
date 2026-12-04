@@ -1063,17 +1063,21 @@ pub(crate) fn ask_once_with_guarded(ranges: &[(usize, usize)], guarded_ranges: &
     if !once() {
         return;
     }
+    let _hold_t = crate::draw::phase::span(crate::draw::phase::WATCH_HOLD);
     ask_once_end();
     let do_guarded = ask_guarded_once_on() && !guarded_ranges.is_empty();
     let _all = Asking::hold_all();
+    drop(_hold_t);
     let ((mut ahead, mut written), (guard_ahead, guard_pages)) =
         if do_guarded && !ranges.is_empty() && parallel_ask_guard_on() {
             let kernel_out: Mutex<(Vec<(usize, usize)>, Vec<(usize, u16)>)> = Mutex::new((Vec::new(), Vec::new()));
             let guard_out: Mutex<(Vec<(usize, usize)>, Vec<usize>)> = Mutex::new((Vec::new(), Vec::new()));
             crate::land::each_watch(2, &|idx| {
                 if idx == 0 {
+                    let _kt = crate::draw::phase::span(crate::draw::phase::WATCH_KERNEL_ALL);
                     *kernel_out.lock().unwrap_or_else(|e| e.into_inner()) = query_kernel_ranges(ranges);
                 } else {
+                    let _gt = crate::draw::phase::span(crate::draw::phase::WATCH_GUARDED_ALL);
                     *guard_out.lock().unwrap_or_else(|e| e.into_inner()) = query_guarded_ranges(guarded_ranges);
                 }
             });
@@ -1082,10 +1086,21 @@ pub(crate) fn ask_once_with_guarded(ranges: &[(usize, usize)], guarded_ranges: &
                 guard_out.into_inner().unwrap_or_else(|e| e.into_inner()),
             )
         } else {
-            let k = if !ranges.is_empty() { query_kernel_ranges(ranges) } else { (Vec::new(), Vec::new()) };
-            let g = if do_guarded { query_guarded_ranges(guarded_ranges) } else { (Vec::new(), Vec::new()) };
+            let k = if !ranges.is_empty() {
+                let _kt = crate::draw::phase::span(crate::draw::phase::WATCH_KERNEL_ALL);
+                query_kernel_ranges(ranges)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let g = if do_guarded {
+                let _gt = crate::draw::phase::span(crate::draw::phase::WATCH_GUARDED_ALL);
+                query_guarded_ranges(guarded_ranges)
+            } else {
+                (Vec::new(), Vec::new())
+            };
             (k, g)
         };
+    let _note_t = crate::draw::phase::span(crate::draw::phase::WATCH_JOURNAL_NOTE);
     note_hot(&written);
     for &p in &guard_pages {
         written.push((p, WHOLE));

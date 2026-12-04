@@ -6770,7 +6770,13 @@ pub(crate) mod phase {
     pub(crate) const RF_NOTHING_NEW: usize = 123;
     pub(crate) const RF_UPDATE: usize = 124;
     pub(crate) const RF_TAKE_LANDED: usize = 125;
-    const NAMES: [&str; 126] = [
+    pub(crate) const WATCH_HOLD: usize = 126;
+    pub(crate) const WATCH_KERNEL_ALL: usize = 127;
+    pub(crate) const WATCH_GUARDED_ALL: usize = 128;
+    pub(crate) const WATCH_JOURNAL_NOTE: usize = 129;
+    pub(crate) const RF_FEW_FILTER: usize = 130;
+    pub(crate) const RF_FEW_RUN: usize = 131;
+    const NAMES: [&str; 132] = [
         "early textures", "heaps", "root signature and pipeline", "stages' other steps", "descriptor tables",
         "title memory by address", "root values and views", "after the stages", "indirect: checks",
         "indirect: binding and the execution (bind's parts above among it)", "indirect: arguments found",
@@ -6889,8 +6895,14 @@ pub(crate) mod phase {
         "rf_nothing_new",
         "rf_update",
         "rf_take_landed",
+        "watch_hold",
+        "watch_kernel_all",
+        "watch_guarded_all",
+        "watch_journal_note",
+        "rf_few_filter",
+        "rf_few_run",
     ];
-    static NS: [[AtomicU64; 2]; 126] = [const { [const { AtomicU64::new(0) }; 2] }; 126];
+    static NS: [[AtomicU64; 2]; 132] = [const { [const { AtomicU64::new(0) }; 2] }; 132];
 
     /// Adds `n` to a count (kept in the time column, shown as a number).
     pub(crate) fn count(what: usize, n: u64) {
