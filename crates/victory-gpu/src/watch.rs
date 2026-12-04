@@ -1146,6 +1146,7 @@ pub(crate) fn ask_once_with_guarded(ranges: &[(usize, usize)], guarded_ranges: &
         let mut j = journal_mut();
         let now = next_asking();
         j.ahead_asked = now;
+        AHEAD_ASKED_EPOCH.store(now, std::sync::atomic::Ordering::Release);
         for (page, parts) in written {
             j.note(page, parts, now);
         }
@@ -1205,6 +1206,7 @@ pub(crate) fn ask_once_extend(ranges: &[(usize, usize)], guarded_ranges: &[(usiz
         let mut j = journal_mut();
         let now = next_asking();
         j.ahead_asked = now;
+        AHEAD_ASKED_EPOCH.store(now, std::sync::atomic::Ordering::Release);
         for (page, parts) in written {
             j.note(page, parts, now);
         }
@@ -1324,6 +1326,7 @@ fn ask_rest(ranges: &[(usize, usize)], guarded_ranges: &[(usize, usize)]) {
         // part's number that write was older than the copy, and never copied.
         let now = next_asking();
         j.ahead_asked = now;
+        AHEAD_ASKED_EPOCH.store(now, std::sync::atomic::Ordering::Release);
         for (page, parts) in written {
             j.note(page, parts, now);
         }
@@ -1344,8 +1347,17 @@ pub(crate) fn ask_once_end() {
     if j.kept {
         j.kept = false;
         j.ahead.clear();
+        AHEAD_ASKED_EPOCH.store(0, std::sync::atomic::Ordering::Release);
         KEPT.store(false, std::sync::atomic::Ordering::Release);
     }
+}
+
+static AHEAD_ASKED_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Current submission's `ask_once` epoch (0 when no `ask_once` snapshot is active).
+#[inline]
+pub(crate) fn ask_once_epoch() -> u64 {
+    AHEAD_ASKED_EPOCH.load(std::sync::atomic::Ordering::Acquire)
 }
 
 /// We wrote title memory `[at, at + len)` while a submission's one asking

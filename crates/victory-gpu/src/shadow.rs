@@ -5346,6 +5346,29 @@ impl Shadow {
         let Some(card) = &self.card else {
             return;
         };
+        if self.tiled_reserved {
+            let filtered = crate::tiled_pool::filter_card_uploads(
+                self.start,
+                runs,
+                crate::watch::ask_once_epoch(),
+            );
+            if filtered.is_empty() {
+                return;
+            }
+            let mut dirty = card.dirty.lock().unwrap_or_else(|e| e.into_inner());
+            for (from, to) in filtered {
+                match dirty.last_mut() {
+                    Some(last) if from <= last.1 && to >= last.0 => *last = (last.0.min(from), last.1.max(to)),
+                    _ => dirty.push((from, to)),
+                }
+            }
+            if !card.touched.swap(true, Ordering::AcqRel)
+                && let Some(me) = card.me.get()
+            {
+                TOUCHED.lock().unwrap_or_else(|e| e.into_inner()).push(me.clone());
+            }
+            return;
+        }
         let mut runs = runs.filter(|r| r.0 < r.1).peekable();
         if runs.peek().is_none() {
             return;
@@ -6285,6 +6308,7 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // mirror `XMemMapPhysicalPages` via batched `UpdateTileMappings`.
         let mut card_again = false;
         let mut tiled_reserved = false;
+        let mut tiled_initial_runs: Vec<(usize, usize)> = Vec::new();
         let mut card_alloc = None;
         if !keep_coherent_on_host
             && crate::tiled_pool::enabled()
@@ -6300,7 +6324,16 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
                     crate::tiled_pool::create_global_reserved_with_views(&h.device, key.0, size, &views)
             {
                 tiled_reserved = true;
-                card_alloc = Some((reserved, true));
+                let base = key.0 as usize;
+                let end = base.saturating_add(size as usize);
+                for &(vat, vlen, _, _) in &views {
+                    let lo = vat.max(base).saturating_sub(base);
+                    let hi = vat.saturating_add(vlen).min(end).saturating_sub(base);
+                    if lo < hi {
+                        tiled_initial_runs.push((lo, hi));
+                    }
+                }
+                card_alloc = Some((reserved, false));
             }
         }
         if card_alloc.is_none() && !keep_coherent_on_host {
@@ -6356,6 +6389,8 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
             // next submission, so that it begins as a new allocation does.
             if card_again {
                 shadow.card_changed(0, size as usize);
+            } else if !tiled_initial_runs.is_empty() {
+                shadow.card_changed_runs(tiled_initial_runs.into_iter());
             }
         }
         entry.shadow = Some(shadow);

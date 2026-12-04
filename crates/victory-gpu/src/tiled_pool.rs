@@ -41,9 +41,10 @@ static HAS_PENDING: AtomicBool = AtomicBool::new(false);
 /// Telemetry counters:
 /// `[0]` reserved buffers alive, `[1]` physical tiles allocated,
 /// `[2]` batched `UpdateTileMappings` calls, `[3]` tiles mapped,
-/// `[4]` tiles unmapped, `[5]` total `UpdateTileMappings` microseconds.
+/// `[4]` tiles unmapped, `[5]` total `UpdateTileMappings` microseconds,
+/// `[6]` alias-deduplicated tile uploads skipped, `[7]` unmapped NULL tile uploads skipped.
 #[allow(dead_code)]
-pub(crate) static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+pub(crate) static STATS: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
 
 /// Fast lock-free check used on the submission hot path.
 pub(crate) fn has_pending() -> bool {
@@ -72,6 +73,9 @@ struct ReservedBuffer {
     va_base: u64,
     num_tiles: u32,
     resource: ID3D12Resource,
+    /// Current logical mapping for each virtual tile (`va_tile -> PhysPage`).
+    /// Absent tiles are unmapped (`NULL`, Tier 2 hardware zeros).
+    mapped: HashMap<u32, PhysPage>,
     /// Pending updates for this buffer: `va_tile -> Some(PhysPage)` (map) or `None` (unmap/NULL).
     pending: BTreeMap<u32, Option<PhysPage>>,
 }
@@ -82,6 +86,9 @@ pub(crate) struct TiledPool {
     heaps: Vec<HeapChunk>,
     phys_to_tile: HashMap<PhysPage, TileLoc>,
     section_pages: HashMap<usize, Vec<u64>>,
+    /// Per-physical-page last upload `(ask_epoch, sub_lo, sub_hi)` within the 64 KiB tile
+    /// for Phase 2 alias upload deduplication.
+    phys_last_upload: HashMap<PhysPage, (u64, u32, u32)>,
     /// Keyed by `va_base` (64 KiB aligned).
     buffers: BTreeMap<u64, ReservedBuffer>,
     /// Cumulative `UpdateTileMappings` calls issued by this pool instance.
@@ -98,6 +105,7 @@ impl TiledPool {
             heaps: Vec::new(),
             phys_to_tile: HashMap::new(),
             section_pages: HashMap::new(),
+            phys_last_upload: HashMap::new(),
             buffers: BTreeMap::new(),
             update_calls: 0,
         }
@@ -155,6 +163,7 @@ impl TiledPool {
                 va_base,
                 num_tiles,
                 resource: resource.clone(),
+                mapped: HashMap::new(),
                 pending: BTreeMap::new(),
             },
         );
@@ -189,13 +198,13 @@ impl TiledPool {
             for t in first_tile..last_tile.min(buf.num_tiles) {
                 let va_addr = buf.va_base + u64::from(t) * TILE_BYTES;
                 let phys_off = offset.saturating_add(va_addr.saturating_sub(at));
-                buf.pending.insert(
-                    t,
-                    Some(PhysPage {
-                        section,
-                        page: phys_off / TILE_BYTES,
-                    }),
-                );
+                let phys = PhysPage {
+                    section,
+                    page: phys_off / TILE_BYTES,
+                };
+                buf.mapped.insert(t, phys);
+                buf.pending.insert(t, Some(phys));
+                self.phys_last_upload.remove(&phys);
                 any = true;
             }
         }
@@ -220,6 +229,9 @@ impl TiledPool {
             let first_tile = ((lo - buf.va_base) / TILE_BYTES) as u32;
             let last_tile = ((hi - buf.va_base).div_ceil(TILE_BYTES)) as u32;
             for t in first_tile..last_tile.min(buf.num_tiles) {
+                if let Some(old) = buf.mapped.remove(&t) {
+                    self.phys_last_upload.remove(&old);
+                }
                 buf.pending.insert(t, None);
                 any = true;
             }
@@ -233,7 +245,9 @@ impl TiledPool {
             return;
         };
         for page in pages {
-            if let Some(loc) = self.phys_to_tile.remove(&PhysPage { section, page }) {
+            let phys = PhysPage { section, page };
+            self.phys_last_upload.remove(&phys);
+            if let Some(loc) = self.phys_to_tile.remove(&phys) {
                 if let Some(chunk) = self.heaps.get_mut(loc.heap_idx) {
                     chunk.free.push(loc.tile_idx);
                 }
@@ -282,6 +296,73 @@ impl TiledPool {
         self.section_pages.entry(phys.section).or_default().push(phys.page);
         STATS[1].store(self.phys_to_tile.len() as u64, Ordering::Relaxed);
         Some(loc)
+    }
+
+    /// Phase 2 physical-tile upload deduplication:
+    /// Filters `[from, to)` byte offsets within the `ReservedBuffer` at `va_base`:
+    /// - Skips unmapped (`NULL`) 64 KiB tiles (Tier 2 hardware drops writes to NULL tiles).
+    /// - When `ask_epoch != 0`, skips any sub-tile range `[sub_lo, sub_hi)` whose
+    ///   underlying `PhysPage` was already claimed for upload at the same `ask_epoch`
+    ///   by another VA alias with a containing `[prev_lo, prev_hi)`.
+    /// Coalesces surviving sub-runs into `out`.
+    pub(crate) fn claim_tile_uploads(
+        &mut self,
+        va_base: u64,
+        from: usize,
+        to: usize,
+        ask_epoch: u64,
+        out: &mut Vec<(usize, usize)>,
+    ) {
+        let Some(buf) = self.buffers.get(&va_base) else {
+            out.push((from, to));
+            return;
+        };
+        let tile_sz = TILE_BYTES as usize;
+        let first_tile = from / tile_sz;
+        let last_tile = to.div_ceil(tile_sz);
+        for t in first_tile..last_tile {
+            let t_start = t * tile_sz;
+            let t_end = t_start + tile_sz;
+            let seg_from = from.max(t_start);
+            let seg_to = to.min(t_end);
+            if seg_from >= seg_to {
+                continue;
+            }
+            let Some(&phys) = buf.mapped.get(&(t as u32)) else {
+                STATS[7].fetch_add(1, Ordering::Relaxed);
+                continue;
+            };
+            let sub_lo = (seg_from - t_start) as u32;
+            let sub_hi = (seg_to - t_start) as u32;
+            if ask_epoch != 0 {
+                if let Some(&(prev_epoch, prev_lo, prev_hi)) = self.phys_last_upload.get(&phys)
+                    && prev_epoch == ask_epoch
+                    && prev_lo <= sub_lo
+                    && sub_hi <= prev_hi
+                {
+                    STATS[6].fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                self.phys_last_upload
+                    .entry(phys)
+                    .and_modify(|e| {
+                        if e.0 == ask_epoch {
+                            e.1 = e.1.min(sub_lo);
+                            e.2 = e.2.max(sub_hi);
+                        } else {
+                            *e = (ask_epoch, sub_lo, sub_hi);
+                        }
+                    })
+                    .or_insert((ask_epoch, sub_lo, sub_hi));
+            }
+            if let Some(last) = out.last_mut()
+                && seg_from <= last.1
+            {
+                last.1 = last.1.max(seg_to);
+            } else {
+                out.push((seg_from, seg_to));
+            }
+        }
     }
 
     /// Flushes all pending tile mappings/unmaps onto `queue` using coalesced
@@ -474,9 +555,28 @@ pub(crate) fn flush_global_on(device: &ID3D12Device, queue: &ID3D12CommandQueue)
             mapped = STATS[3].load(Ordering::Relaxed),
             unmapped = STATS[4].load(Ordering::Relaxed),
             us = STATS[5].load(Ordering::Relaxed),
+            deduped_aliases = STATS[6].load(Ordering::Relaxed),
+            skipped_null = STATS[7].load(Ordering::Relaxed),
             "tiled_pool: UpdateTileMappings summary"
         );
     }
+}
+
+/// Filters `runs` (byte offsets within the `ReservedBuffer` at `va_base`) through
+/// Phase 2 physical-tile alias deduplication and NULL-tile skipping.
+pub(crate) fn filter_card_uploads(
+    va_base: u64,
+    runs: impl Iterator<Item = (usize, usize)>,
+    ask_epoch: u64,
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    let mut pool = global().lock().unwrap_or_else(|e| e.into_inner());
+    for (from, to) in runs {
+        if from < to {
+            pool.claim_tile_uploads(va_base, from, to, ask_epoch, &mut out);
+        }
+    }
+    out
 }
 
 /// Creates and registers a global `ReservedBuffer` for `[va_base, va_base + len)`,
@@ -728,5 +828,45 @@ mod tests {
         pool.section_gone(42);
         assert_eq!(pool.phys_to_tile.len(), 0);
         assert_eq!(pool.heaps[0].free.len(), HEAP_TILES as usize);
+    }
+
+    #[test]
+    fn tiled_pool_deduplicates_alias_uploads_and_skips_null_tiles() {
+        let Some(rig) = Rig::new() else {
+            return;
+        };
+        let mut pool = TiledPool::new();
+        let va_a = 0x30_0000_0000u64;
+        let va_b = 0x40_0000_0000u64;
+        let _res_a = pool.create_reserved_buffer(&rig.device, va_a, 2 * TILE_BYTES).unwrap();
+        let _res_b = pool.create_reserved_buffer(&rig.device, va_b, 2 * TILE_BYTES).unwrap();
+
+        // Map tile 0 of both va_a and va_b to the same physical page (section=9, page=3).
+        // Leave tile 1 of both unmapped (NULL).
+        assert!(pool.note_view(va_a, TILE_BYTES, 9, 3 * TILE_BYTES));
+        assert!(pool.note_view(va_b, TILE_BYTES, 9, 3 * TILE_BYTES));
+
+        let t = TILE_BYTES as usize;
+        // Epoch 100: upload full 2-tile range on va_a -> tile 0 passes, tile 1 (NULL) skipped.
+        let mut out_a = Vec::new();
+        pool.claim_tile_uploads(va_a, 0, 2 * t, 100, &mut out_a);
+        assert_eq!(out_a, vec![(0, t)]);
+
+        // Same epoch 100: upload full 2-tile range on alias va_b -> tile 0 deduplicated, tile 1 NULL!
+        let mut out_b = Vec::new();
+        pool.claim_tile_uploads(va_b, 0, 2 * t, 100, &mut out_b);
+        assert!(out_b.is_empty(), "alias upload at same epoch should be deduplicated");
+
+        // Next epoch 101: partial sub-tile uploads on different offsets MUST both pass.
+        let mut out_p1 = Vec::new();
+        pool.claim_tile_uploads(va_a, 0, 4096, 101, &mut out_p1);
+        assert_eq!(out_p1, vec![(0, 4096)]);
+        let mut out_p2 = Vec::new();
+        pool.claim_tile_uploads(va_b, 8192, 12288, 101, &mut out_p2);
+        assert_eq!(out_p2, vec![(8192, 12288)]);
+        // Overlapping sub-tile already covered at epoch 101 -> deduplicated!
+        let mut out_p3 = Vec::new();
+        pool.claim_tile_uploads(va_b, 0, 4096, 101, &mut out_p3);
+        assert!(out_p3.is_empty());
     }
 }
