@@ -1006,7 +1006,7 @@ impl Tells<'_> {
     /// Few slots' work (some microseconds each), so that a pass that takes
     /// the slots due meanwhile on another thread finds few of these told
     /// late.
-    const BATCH: usize = 16;
+    const BATCH: usize = 128;
 
     fn tell(&mut self, index: u32, write: u64, what: crate::descriptor::host::Told) {
         use crate::descriptor::host::Told;
@@ -3321,9 +3321,16 @@ impl State {
             // What the queue knew of it when the slots due were taken, while
             // its marks say it holds the write handed out still; else (or with
             // `VICTORY_QUEUE_BATCH=0`) asked now.
-            let checked = match knew {
-                knew if queue_batch() && host.texture_slot_write(index) == Some(write) => knew,
-                _ => rest(0, || host.texture_slot_checked(index)),
+            let checked = if queue_batch() {
+                match host.texture_slot_write(index) {
+                    Some(current) if current == write => knew,
+                    // Slot already left the queue (`0`) or was overwritten by a
+                    // newer write (which clears `checked`): no need to lock `TELL`.
+                    Some(_) => None,
+                    None => rest(0, || host.texture_slot_checked(index)),
+                }
+            } else {
+                rest(0, || host.texture_slot_checked(index))
             };
             if let Some((at, len, print, looks, uploaded)) = checked {
                 let looked = timed(0, || crate::texture::fingerprint(at, len));
