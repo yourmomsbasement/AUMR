@@ -7474,6 +7474,12 @@ pub(crate) fn invalidate_buffer_list_views() {
     BUFFER_VIEWS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
 }
 
+/// Current buffer-views invalidation epoch (bumps whenever any shadow buffer
+/// is created or dropped).
+pub(crate) fn buffer_views_epoch() -> u64 {
+    BUFFER_VIEWS_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// Whether thread-local [`ListViews`] persist across command-list recordings
 /// instead of clearing 220x/frame (`VICTORY_PERSIST_LIST_VIEWS=0`: clear per list).
 pub(crate) fn persist_list_views() -> bool {
