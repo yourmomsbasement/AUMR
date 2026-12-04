@@ -435,6 +435,7 @@ fn plan(does: &[Does], stage: u32, by_order: bool, behind: &mut Option<(usize, u
 
 /// Whether a refresh of `does` brings a host copy other than `shadow` up to
 /// date in `[from, to)`.
+#[cfg(test)]
 fn elsewhere(does: &[Does], shadow: usize, from: usize, to: usize) -> bool {
     does.iter().any(|d| match *d {
         Does::Refresh { shadow: s, from: a, to: b } => s != shadow && meet((a, b), (from, to)),
@@ -1114,7 +1115,6 @@ impl Host {
         let mut held: HashMap<(usize, usize), u32> =
             HashMap::with_capacity_and_hasher(chosen.len().min(1024), Default::default());
         let mut room: HashMap<usize, ()> = HashMap::default();
-        let fast_card_steps = crate::toggled!("VICTORY_FAST_CARD_STEPS");
         let mut extra_writers: Vec<Writer> = Vec::new();
         // Lazily built compact list of `Does::Refresh` ranges so `elsewhere`
         // doesn't linearly scan all 16k+ steps in `does` for every `Does::Copy`.
@@ -1159,20 +1159,15 @@ impl Host {
                 Does::Copy { .. } => {
                     let to = holder_indexed(&writers, &prefix_max_to, &extra_writers, dst, dst + len)?;
                     let to_ptr = Arc::as_ptr(&to) as usize;
-                    let conflict = if fast_card_steps {
-                        let list = refresh_ranges.get_or_insert_with(|| {
-                            does.iter()
-                                .filter_map(|d| match *d {
-                                    Does::Refresh { shadow, from, to } => Some((shadow, from, to)),
-                                    _ => None,
-                                })
-                                .collect()
-                        });
-                        list.iter().any(|&(s, a, b)| s != to_ptr && meet((a, b), (dst, dst + len)))
-                    } else {
-                        elsewhere(&does, to_ptr, dst, dst + len)
-                    };
-                    if conflict {
+                    let list = refresh_ranges.get_or_insert_with(|| {
+                        does.iter()
+                            .filter_map(|d| match *d {
+                                Does::Refresh { shadow, from, to } => Some((shadow, from, to)),
+                                _ => None,
+                            })
+                            .collect()
+                    });
+                    if list.iter().any(|&(s, a, b)| s != to_ptr && meet((a, b), (dst, dst + len))) {
                         return Err("another host copy of what it writes is read");
                     }
                     if !mapped(dst, dst + len, &mut room) {
@@ -1180,20 +1175,13 @@ impl Host {
                     }
                     // What the steps behind it read of it is in that host
                     // copy, or nowhere.
-                    let w = Writer {
+                    extra_writers.push(Writer {
                         shadow: Some(to.clone()),
                         from: dst,
                         to: dst + len,
                         copy: true,
-                    };
-                    if fast_card_steps {
-                        extra_writers.push(w);
-                        held.retain(|&(s, l), _| s + l <= dst || s >= dst + len);
-                    } else {
-                        writers.push(w);
-                        prefix_max_to.clear();
-                        held.clear();
-                    }
+                    });
+                    held.retain(|&(s, l), _| s + l <= dst || s >= dst + len);
                     let to_idx = intern_shadow(&mut shadows, to);
                     To::Copy(to_idx, dst)
                 }

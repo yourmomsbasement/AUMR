@@ -4811,75 +4811,54 @@ impl State {
                 );
                 let depth_before = TESTED_DEPTH.get();
                 TESTED_DEPTH.set((depth_before.0, false));
-                let cache_entries = crate::toggled!("VICTORY_CACHE_FRESH_TABLE_ENTRIES");
-                if cache_entries {
-                    let cur_buf_epoch = crate::descriptor::host::buffer_views_epoch();
-                    if known.buf_epoch != cur_buf_epoch {
-                        known.entries.clear();
-                        known.buf_epoch = cur_buf_epoch;
+                let cur_buf_epoch = crate::descriptor::host::buffer_views_epoch();
+                if known.buf_epoch != cur_buf_epoch {
+                    known.entries.clear();
+                    known.buf_epoch = cur_buf_epoch;
+                }
+                fn resolve_fresh_entry<'a>(
+                    entries_vec: &'a mut Vec<Option<FreshEntry>>,
+                    k_idx: usize,
+                    handle: u64,
+                ) -> &'a FreshEntry {
+                    if entries_vec.len() <= k_idx {
+                        entries_vec.resize_with(k_idx + 1, || None);
                     }
-                    fn resolve_fresh_entry<'a>(
-                        entries_vec: &'a mut Vec<Option<FreshEntry>>,
-                        k_idx: usize,
-                        handle: u64,
-                    ) -> &'a FreshEntry {
-                        if entries_vec.len() <= k_idx {
-                            entries_vec.resize_with(k_idx + 1, || None);
-                        }
-                        entries_vec[k_idx].get_or_insert_with(|| match crate::descriptor::view(handle) {
-                            Some(view) => {
-                                let vk = view_kind(&view);
-                                if crate::descriptor::host::is_pure_buffer_view(&view) {
-                                    let bc = crate::descriptor::host::buffer_copy(&view);
-                                    FreshEntry::Buffer(bc, vk)
-                                } else {
-                                    FreshEntry::Texture(view, vk)
-                                }
+                    entries_vec[k_idx].get_or_insert_with(|| match crate::descriptor::view(handle) {
+                        Some(view) => {
+                            let vk = view_kind(&view);
+                            if crate::descriptor::host::is_pure_buffer_view(&view) {
+                                let bc = crate::descriptor::host::buffer_copy(&view);
+                                FreshEntry::Buffer(bc, vk)
+                            } else {
+                                FreshEntry::Texture(view, vk)
                             }
-                            None => FreshEntry::Empty,
-                        })
+                        }
+                        None => FreshEntry::Empty,
+                    })
+                }
+                for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
+                    let handle = table + u64::from(u.table_offset_dwords) * 4;
+                    if u.table_offset_dwords % 8 == 0 {
+                        let k_idx = (u.table_offset_dwords / 8) as usize;
+                        match resolve_fresh_entry(&mut known.entries, k_idx, handle) {
+                            FreshEntry::Buffer(bc, _) => readable_buffer(list, u.kind, bc.as_ref()),
+                            FreshEntry::Texture(view, _) => readable_texture(list, u.kind, view),
+                            FreshEntry::Empty => {}
+                        }
+                    } else if let Some(view) = crate::descriptor::view(handle) {
+                        readable(list, u.kind, &view);
                     }
-                    for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
-                        let handle = table + u64::from(u.table_offset_dwords) * 4;
-                        if u.table_offset_dwords % 8 == 0 {
-                            let k_idx = (u.table_offset_dwords / 8) as usize;
-                            match resolve_fresh_entry(&mut known.entries, k_idx, handle) {
-                                FreshEntry::Buffer(bc, _) => readable_buffer(list, u.kind, bc.as_ref()),
-                                FreshEntry::Texture(view, _) => readable_texture(list, u.kind, view),
-                                FreshEntry::Empty => {}
-                            }
-                        } else if let Some(view) = crate::descriptor::view(handle) {
-                            readable(list, u.kind, &view);
-                        }
+                }
+                for k in selected {
+                    if group.entry(k).is_some() {
+                        continue;
                     }
-                    for k in selected {
-                        if group.entry(k).is_some() {
-                            continue;
-                        }
-                        let handle = table + u64::from(k) * 32;
-                        match resolve_fresh_entry(&mut known.entries, k as usize, handle) {
-                            FreshEntry::Buffer(bc, Some(kind)) => readable_buffer(list, *kind, bc.as_ref()),
-                            FreshEntry::Texture(view, Some(kind)) => readable_texture(list, *kind, view),
-                            _ => {}
-                        }
-                    }
-                } else {
-                    for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
-                        let handle = table + u64::from(u.table_offset_dwords) * 4;
-                        if let Some(view) = crate::descriptor::view(handle) {
-                            readable(list, u.kind, &view);
-                        }
-                    }
-                    for k in selected {
-                        if group.entry(k).is_some() {
-                            continue;
-                        }
-                        let handle = table + u64::from(k) * 32;
-                        if let Some(view) = crate::descriptor::view(handle)
-                            && let Some(kind) = view_kind(&view)
-                        {
-                            readable(list, kind, &view);
-                        }
+                    let handle = table + u64::from(k) * 32;
+                    match resolve_fresh_entry(&mut known.entries, k as usize, handle) {
+                        FreshEntry::Buffer(bc, Some(kind)) => readable_buffer(list, *kind, bc.as_ref()),
+                        FreshEntry::Texture(view, Some(kind)) => readable_texture(list, *kind, view),
+                        _ => {}
                     }
                 }
                 let depth = TESTED_DEPTH.get().1;
@@ -5000,11 +4979,7 @@ impl State {
                             } else {
                                 let _ = crate::residency::take_staging_deferred();
                                 TESTED_DEPTH.set((tested.0, false));
-                                if crate::toggled!("VICTORY_CACHE_LIST_BUF_COPY") {
-                                    readable_listed(list, kind, view, listed.texture, cached_buf_copy);
-                                } else {
-                                    readable(list, kind, view);
-                                }
+                                readable_listed(list, kind, view, listed.texture, cached_buf_copy);
                                 let depth = TESTED_DEPTH.get().1;
                                 TESTED_DEPTH.set((tested.0, tested.1 || depth));
                                 if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {

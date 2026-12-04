@@ -874,21 +874,6 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
     done
 }
 
-/// Copies of memory (from, to, bytes: apart), on several threads if they are
-/// many.
-#[allow(dead_code)]
-pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
-    let bytes: usize = copies.iter().map(|c| c.2).sum();
-    if bytes > 4 << 20 {
-        wide(copy_jobs(copies));
-        return;
-    }
-    for (src, dst, len) in copies {
-        // SAFETY: the caller's ranges.
-        unsafe { std::ptr::copy_nonoverlapping(src as *const u8, dst as *mut u8, len) };
-    }
-}
-
 /// A title buffer copy was done on the CPU into `[dst, dst + len)`: all of it
 /// goes up to the copies in the card's memory that hold it, whether their
 /// CPU side held the same before or not. Left out is what shaders in the air
@@ -5065,72 +5050,47 @@ impl Shadow {
                 at = next;
             }
         }
-        let fast_landed = crate::toggled!("VICTORY_FAST_TAKE_LANDED");
         TITLE.with_borrow_mut(|title| {
             for (from, to, noted) in runs {
                 if !noted {
                     self.copy(from, to, true);
                     continue;
                 }
-                if fast_landed {
-                    let mut at = from;
-                    let mut fallback = false;
-                    while at < to {
-                        let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
-                        let len = next - at;
-                        // SAFETY: inside the mapping of the copy's CPU side, which
-                        // nothing else reads or writes there.
-                        let dst = unsafe { self.data.add(at - start) };
-                        match crate::host::diff_copy_mapped(dst, at as *const u8, len) {
-                            Some(None) => {
-                                ECHO[0].fetch_add(len as u64, Ordering::Relaxed);
-                            }
-                            Some(Some((lo, hi))) => {
-                                ECHO[1].fetch_add(len as u64, Ordering::Relaxed);
-                                self.changed(at - start + lo, at - start + hi);
-                                self.card_changed(at - start + lo, at - start + hi);
-                            }
-                            None => {
-                                fallback = true;
-                                break;
-                            }
-                        }
-                        at = next;
-                    }
-                    if !fallback {
-                        continue;
-                    }
-                    // Fall through for `[at, to)` if `diff_copy_mapped` couldn't handle a page.
-                    let rem_from = at;
-                    title.resize(to - rem_from, 0);
-                    crate::host::copy_mapped(title.as_mut_ptr(), rem_from as *const u8, to - rem_from, false);
-                    while at < to {
-                        let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
-                        let title = &title[at - rem_from..next - rem_from];
-                        // SAFETY: inside the mapping of the copy's CPU side.
-                        let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
-                        if title == held {
-                            ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
-                        } else {
-                            ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
-                            held.copy_from_slice(title);
-                            self.changed(at - start, next - start);
-                            self.card_changed(at - start, next - start);
-                        }
-                        at = next;
-                    }
-                    continue;
-                }
-                title.resize(to - from, 0);
-                // (Pages that are not there read as zeros.)
-                crate::host::copy_mapped(title.as_mut_ptr(), from as *const u8, to - from, false);
                 let mut at = from;
+                let mut fallback = false;
                 while at < to {
                     let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
-                    let title = &title[at - from..next - from];
+                    let len = next - at;
                     // SAFETY: inside the mapping of the copy's CPU side, which
-                    // nothing else reads or writes there: no shader's range
-                    // holds it, and the parts of a refresh lie apart.
+                    // nothing else reads or writes there.
+                    let dst = unsafe { self.data.add(at - start) };
+                    match crate::host::diff_copy_mapped(dst, at as *const u8, len) {
+                        Some(None) => {
+                            ECHO[0].fetch_add(len as u64, Ordering::Relaxed);
+                        }
+                        Some(Some((lo, hi))) => {
+                            ECHO[1].fetch_add(len as u64, Ordering::Relaxed);
+                            self.changed(at - start + lo, at - start + hi);
+                            self.card_changed(at - start + lo, at - start + hi);
+                        }
+                        None => {
+                            fallback = true;
+                            break;
+                        }
+                    }
+                    at = next;
+                }
+                if !fallback {
+                    continue;
+                }
+                // Fall through for `[at, to)` if `diff_copy_mapped` couldn't handle a page.
+                let rem_from = at;
+                title.resize(to - rem_from, 0);
+                crate::host::copy_mapped(title.as_mut_ptr(), rem_from as *const u8, to - rem_from, false);
+                while at < to {
+                    let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
+                    let title = &title[at - rem_from..next - rem_from];
+                    // SAFETY: inside the mapping of the copy's CPU side.
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
                     if title == held {
                         ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
