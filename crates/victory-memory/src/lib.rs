@@ -11,6 +11,7 @@ pub mod os;
 pub mod policy;
 pub mod replace;
 pub mod restore;
+pub mod scan;
 pub mod state;
 
 pub use ledger::{
