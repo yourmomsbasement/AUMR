@@ -876,6 +876,7 @@ pub(crate) fn stale_pages(most: usize, say: &mut dyn FnMut(&Shadow, usize, usize
 
 /// Copies of memory (from, to, bytes: apart), on several threads if they are
 /// many.
+#[allow(dead_code)]
 pub(crate) fn copy_all(copies: Vec<(usize, usize, usize)>) {
     let bytes: usize = copies.iter().map(|c| c.2).sum();
     if bytes > 4 << 20 {
@@ -6480,7 +6481,7 @@ fn reserve_by_address(len: u64, most: u64) -> bool {
 /// Adds `len` to `counter` if the sum stays within `most`; leaves it alone
 /// (and says no) if not.
 fn reserve_within(counter: &AtomicU64, len: u64, most: u64) -> bool {
-    counter.fetch_update(Ordering::Relaxed, Ordering::Relaxed, |used| used.checked_add(len).filter(|&n| n <= most)).is_ok()
+    counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |used| used.checked_add(len).filter(|&n| n <= most)).is_ok()
 }
 
 fn by_address_inner(start: Option<u64>, len: u64, direct: bool) -> Option<Arc<Shadow>> {

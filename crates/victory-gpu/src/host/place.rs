@@ -123,6 +123,7 @@ pub(super) struct Placed {
 impl Placed {
     /// Whether the list copies out of upload memory given the source's
     /// bytes at submission (not out of what shaders wrote).
+    #[allow(dead_code)]
     pub(super) fn from_upload(&self) -> bool {
         self.from.is_some()
     }

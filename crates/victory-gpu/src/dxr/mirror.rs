@@ -2115,6 +2115,7 @@ pub(crate) fn note_tlas_blases(addrs: &[u64]) {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn note_tlas_blas(addr: u64) {
     if !on() || !is_valid_blas_addr(addr) {
         return;

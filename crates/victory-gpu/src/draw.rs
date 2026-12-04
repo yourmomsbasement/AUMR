@@ -4963,7 +4963,6 @@ impl State {
                 }
             }
             let list_views = crate::descriptor::host::list_views();
-            let one_lookup = crate::toggled!("VICTORY_LIST_VIEWS_ONE_LOOKUP");
             let tabled_reread = crate::descriptor::host::tabled_reread();
             if self.recording == 0 {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -4982,75 +4981,30 @@ impl State {
                 if list_views
                     && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
                 {
-                    if one_lookup {
-                        let handled = host.make_listed_with(list, recording, words, index, |listed, view, cached_buf_copy| {
-                            mark.next(phase::E_LISTED);
-                            phase::count(phase::C_LISTED, 1);
-                            let kind = group
-                                .entry(k)
-                                .map(|u| u.kind)
-                                .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
-                            if let Some(kind) = kind {
-                                let tested = TESTED_DEPTH.get();
-                                if kind == ResourceType::Srv
-                                    && listed.ready.0 == list.epoch()
-                                    && listed.ready.1 == tested.0
-                                {
-                                    if listed.ready.2 {
-                                        TESTED_DEPTH.set((tested.0, true));
-                                    }
-                                } else {
-                                    let _ = crate::residency::take_staging_deferred();
-                                    TESTED_DEPTH.set((tested.0, false));
-                                    if crate::toggled!("VICTORY_CACHE_LIST_BUF_COPY") {
-                                        readable_listed(list, kind, view, listed.texture, cached_buf_copy);
-                                    } else {
-                                        readable(list, kind, view);
-                                    }
-                                    let depth = TESTED_DEPTH.get().1;
-                                    TESTED_DEPTH.set((tested.0, tested.1 || depth));
-                                    if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
-                                        listed.ready = (list.epoch(), tested.0, depth);
-                                    }
-                                }
-                            }
-                            mark.next(phase::E_READABLE);
-                            if let Some(title) = title_first
-                                && listed.texture
-                                && (listed.tabled != Some((title + k, kind.is_some()))
-                                    || (tabled_reread
-                                        && kind.is_some()
-                                        && host.texture_slot_queued(title + k)))
-                            {
-                                listed.tabled = Some((title + k, kind.is_some()));
-                                host.texture_slot_tabled(title + k, kind.is_some());
-                                if kind.is_some() {
-                                    host.mirror_after(list, title + k, table + u64::from(k) * 32);
-                                }
-                            }
-                            mark.next(phase::E_TABLED);
-                        });
-                        if handled {
-                            continue;
-                        }
-                    } else if let Some(mut listed) = host.make_listed(recording, words, index) {
+                    let handled = host.make_listed_with(list, recording, words, index, |listed, view, cached_buf_copy| {
                         mark.next(phase::E_LISTED);
                         phase::count(phase::C_LISTED, 1);
                         let kind = group
                             .entry(k)
                             .map(|u| u.kind)
                             .or_else(|| selected.binary_search(&k).ok().and(listed.kind));
-                        let was = (listed.ready, listed.tabled);
                         if let Some(kind) = kind {
                             let tested = TESTED_DEPTH.get();
-                            if kind == ResourceType::Srv && listed.ready.0 == list.epoch() && listed.ready.1 == tested.0 {
+                            if kind == ResourceType::Srv
+                                && listed.ready.0 == list.epoch()
+                                && listed.ready.1 == tested.0
+                            {
                                 if listed.ready.2 {
                                     TESTED_DEPTH.set((tested.0, true));
                                 }
-                            } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
+                            } else {
                                 let _ = crate::residency::take_staging_deferred();
                                 TESTED_DEPTH.set((tested.0, false));
-                                readable(list, kind, &view);
+                                if crate::toggled!("VICTORY_CACHE_LIST_BUF_COPY") {
+                                    readable_listed(list, kind, view, listed.texture, cached_buf_copy);
+                                } else {
+                                    readable(list, kind, view);
+                                }
                                 let depth = TESTED_DEPTH.get().1;
                                 TESTED_DEPTH.set((tested.0, tested.1 || depth));
                                 if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
@@ -5059,9 +5013,6 @@ impl State {
                             }
                         }
                         mark.next(phase::E_READABLE);
-                        // (Told once per record and recording; with
-                        // `VICTORY_TABLED_REREAD=1` also of a slot the queue
-                        // holds again since: written after its first read.)
                         if let Some(title) = title_first
                             && listed.texture
                             && (listed.tabled != Some((title + k, kind.is_some()))
@@ -5075,10 +5026,9 @@ impl State {
                                 host.mirror_after(list, title + k, table + u64::from(k) * 32);
                             }
                         }
-                        if was != (listed.ready, listed.tabled) {
-                            crate::descriptor::host::note_listed(recording, words, listed);
-                        }
                         mark.next(phase::E_TABLED);
+                    });
+                    if handled {
                         continue;
                     }
                 }
