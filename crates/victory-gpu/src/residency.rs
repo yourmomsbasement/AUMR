@@ -412,8 +412,16 @@ fn update_memory_ledger() {
             victory_memory::PressureLevel::Elevated => if extreme { 8_192 } else { 2_048 },
             victory_memory::PressureLevel::Normal => 4_096,    // proactive 256 MiB / tick in extreme-low-memory
         };
+        // Bound work, not just successful reclamations. Otherwise a tick that
+        // frees nothing scans every reservation on the submission thread.
+        const MAX_SCAN_PAGES: usize = 256;
+        static CURSOR: std::sync::Mutex<victory_memory::scan::ScanCursor> =
+            std::sync::Mutex::new(victory_memory::scan::ScanCursor::new());
+        let ranges = victory_memory::ledger().private_valloc_ranges();
+        let windows = CURSOR.lock().unwrap_or_else(|e| e.into_inner())
+            .windows(&ranges, MAX_SCAN_PAGES);
         let mut remaining = budget;
-        for (base, size) in victory_memory::ledger().private_valloc_ranges() {
+        for (base, size) in windows {
             if remaining == 0 {
                 break;
             }

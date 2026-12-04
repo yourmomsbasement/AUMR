@@ -86,9 +86,8 @@ pub(crate) struct TiledPool {
     heaps: Vec<HeapChunk>,
     phys_to_tile: HashMap<PhysPage, TileLoc>,
     section_pages: HashMap<usize, Vec<u64>>,
-    /// Per-physical-page last upload `(ask_epoch, sub_lo, sub_hi)` within the 64 KiB tile
-    /// for Phase 2 alias upload deduplication.
-    phys_last_upload: HashMap<PhysPage, (u64, u32, u32)>,
+    /// Exact uploaded intervals within each physical tile for the asking epoch.
+    phys_last_upload: HashMap<PhysPage, (u64, Vec<(u32, u32)>)>,
     /// Keyed by `va_base` (64 KiB aligned).
     buffers: BTreeMap<u64, ReservedBuffer>,
     /// Cumulative `UpdateTileMappings` calls issued by this pool instance.
@@ -335,33 +334,13 @@ impl TiledPool {
             let sub_lo = (seg_from - t_start) as u32;
             let sub_hi = (seg_to - t_start) as u32;
             if ask_epoch != 0 {
-                if let Some(&(prev_epoch, prev_lo, prev_hi)) = self.phys_last_upload.get(&phys)
-                    && prev_epoch == ask_epoch
-                    && prev_lo <= sub_lo
-                    && sub_hi <= prev_hi
-                {
+                let entry = self.phys_last_upload.entry(phys).or_default();
+                if !crate::upload_claims::claim(entry, ask_epoch, sub_lo, sub_hi) {
                     STATS[6].fetch_add(1, Ordering::Relaxed);
                     continue;
                 }
-                self.phys_last_upload
-                    .entry(phys)
-                    .and_modify(|e| {
-                        if e.0 == ask_epoch {
-                            e.1 = e.1.min(sub_lo);
-                            e.2 = e.2.max(sub_hi);
-                        } else {
-                            *e = (ask_epoch, sub_lo, sub_hi);
-                        }
-                    })
-                    .or_insert((ask_epoch, sub_lo, sub_hi));
             }
-            if let Some(last) = out.last_mut()
-                && seg_from <= last.1
-            {
-                last.1 = last.1.max(seg_to);
-            } else {
-                out.push((seg_from, seg_to));
-            }
+            crate::upload_claims::insert_run(out, seg_from, seg_to);
         }
     }
 

@@ -3,14 +3,17 @@
 //!
 //! All `unsafe` code is isolated to [`os`] under `#[cfg(windows)]`.
 
+pub mod activity;
 pub mod compress;
 pub mod dmc;
+pub mod fault;
 pub mod ledger;
 #[cfg(windows)]
 pub mod os;
 pub mod policy;
 pub mod replace;
 pub mod restore;
+pub mod scan;
 pub mod state;
 
 pub use ledger::{

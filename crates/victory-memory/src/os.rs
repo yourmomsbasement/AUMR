@@ -299,7 +299,7 @@ unsafe fn restore_claimed_page(page_addr: u64, claim: crate::restore::RestoreCla
 /// Returns `true` if the fault was resolved (caller should return
 /// `EXCEPTION_CONTINUE_EXECUTION`), or `false` if the address is not a Phase 5
 /// reclaimed page.
-pub fn try_handle_restore_fault(fault_addr: u64) -> bool {
+pub fn try_handle_restore_fault(fault_addr: u64, access: usize) -> bool {
     if !HAS_RECLAIMED.load(Ordering::Acquire) {
         return false;
     }
@@ -307,19 +307,12 @@ pub fn try_handle_restore_fault(fault_addr: u64) -> bool {
     let table = crate::restore::global_restore_table();
     match table.try_begin_restore(page_addr) {
         crate::restore::BeginRestore::NotFound => false,
-        crate::restore::BeginRestore::AlreadyRestored => {
-            use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
-            // SAFETY: verify the page is genuinely committed before retrying execution
-            // so a real invalid-memory fault on a freed address never loops.
-            let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-            let ok = unsafe { VirtualQuery(page_addr as *const _, &mut mbi, size_of_val(&mbi)) };
-            ok != 0 && mbi.State == MEM_COMMIT
-        }
+        crate::restore::BeginRestore::AlreadyRestored => restored_accessible(fault_addr, access),
         crate::restore::BeginRestore::WaitOtherThread => {
             while table.is_restoring(page_addr) {
                 std::hint::spin_loop();
             }
-            true
+            restored_accessible(fault_addr, access)
         }
         crate::restore::BeginRestore::Acquired(claim) => {
             let reentered = IN_RESTORE.with(|f| f.replace(true));
@@ -330,9 +323,20 @@ pub fn try_handle_restore_fault(fault_addr: u64) -> bool {
             // SAFETY: exclusive claim on `page_addr`.
             unsafe { restore_claimed_page(page_addr, claim) };
             IN_RESTORE.with(|f| f.set(false));
-            true
+            restored_accessible(fault_addr, access)
         }
     }
+}
+
+/// Query the faulting 4 KiB subpage, not the start of its 64 KiB restore page:
+/// protection changes can affect only the middle of a restored allocation.
+fn restored_accessible(fault_addr: u64, access: usize) -> bool {
+    use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+    // SAFETY: zero-initialized Win32 output record with its exact size.
+    let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: VirtualQuery inspects the address without accessing its contents.
+    let ok = unsafe { VirtualQuery(fault_addr as *const _, &mut mbi, size_of_val(&mbi)) };
+    ok != 0 && mbi.State == MEM_COMMIT && crate::fault::protection_allows(mbi.Protect, access)
 }
 
 unsafe extern "system" fn restore_veh_handler(info: *mut EXCEPTION_POINTERS) -> i32 {
@@ -344,7 +348,7 @@ unsafe extern "system" fn restore_veh_handler(info: *mut EXCEPTION_POINTERS) -> 
     if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.NumberParameters < 2 {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    if try_handle_restore_fault(record.ExceptionInformation[1] as u64) {
+    if try_handle_restore_fault(record.ExceptionInformation[1] as u64, record.ExceptionInformation[0]) {
         EXCEPTION_CONTINUE_EXECUTION
     } else {
         EXCEPTION_CONTINUE_SEARCH
@@ -410,6 +414,9 @@ pub enum ReclaimMode {
 /// `page_addr` must point to a valid, committed 64 KiB private virtual memory page
 /// belonging to this process.
 pub unsafe fn reclaim_private_page(page_addr: usize, orig_protect: u32, mode: ReclaimMode) -> bool {
+    // Covers snapshot, protection changes and decommit. KernelWrite holds the
+    // shared side before restoration and until the I/O operation finishes.
+    let Some(_exclusive) = crate::activity::try_reclaim() else { return false; };
     if !VEH_INSTALLED.load(Ordering::Acquire) {
         install_restore_veh();
     }
@@ -507,6 +514,18 @@ pub unsafe fn reclaim_cold_zero_pages_in_range(
 
 #[cfg(test)]
 mod tests {
+    // Reclamation is opportunistic: parallel I/O or another reclaim may own
+    // the exclusion. Tests expecting a reclaim retry that transient refusal.
+    unsafe fn reclaim_when_idle(at: usize, protection: u32, mode: super::ReclaimMode) -> bool {
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            // SAFETY: forwards the test caller's exclusive allocation ownership.
+            if unsafe { super::reclaim_private_page(at, protection, mode) } { return true; }
+            if std::time::Instant::now() >= until { return false; }
+            std::thread::yield_now();
+        }
+    }
+
     use super::*;
 
     #[test]
@@ -548,7 +567,7 @@ mod tests {
         for p in 0..4 {
             // SAFETY: valid private 64 KiB page.
             assert!(unsafe {
-                reclaim_private_page(ptr as usize + p * ps, PAGE_READWRITE, ReclaimMode::ZeroAndLz4)
+                reclaim_when_idle(ptr as usize + p * ps, PAGE_READWRITE, ReclaimMode::ZeroAndLz4)
             });
         }
 
@@ -580,7 +599,7 @@ mod tests {
         for p in 0..pages {
             // SAFETY: valid private 64 KiB zero page.
             assert!(unsafe {
-                reclaim_private_page(base_addr + p * ps, PAGE_READWRITE, ReclaimMode::ZeroOnly)
+                reclaim_when_idle(base_addr + p * ps, PAGE_READWRITE, ReclaimMode::ZeroOnly)
             });
         }
 
@@ -606,5 +625,39 @@ mod tests {
 
         // SAFETY: freeing test allocation after all threads joined.
         unsafe { VirtualFree(base, 0, MEM_RELEASE) };
+    }
+}
+
+#[cfg(test)]
+mod protection_regressions {
+    use super::*;
+    #[test]
+    fn restored_subpage_protection_is_respected() {
+        use windows_sys::Win32::System::Memory::{MEM_RESERVE, MEM_RELEASE, PAGE_NOACCESS};
+        // SAFETY: private test reservation retained until the end of the test.
+        let p = unsafe { VirtualAlloc(std::ptr::null(), 65536, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!p.is_null());
+        let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            // SAFETY: exclusive ownership of a committed 64 KiB private page.
+            // Reclamation may temporarily be excluded by parallel I/O tests.
+            if unsafe { reclaim_private_page(p as usize, PAGE_READWRITE, ReclaimMode::ZeroOnly) } { break; }
+            assert!(std::time::Instant::now() < until, "reclamation remained busy");
+            std::thread::yield_now();
+        }
+        assert!(try_handle_restore_fault(p as u64, 0));
+        let middle = p as usize + 4096;
+        let mut old = 0;
+        // SAFETY: changes only the second OS page of our live allocation.
+        assert_ne!(unsafe { VirtualProtect(middle as *const _, 4096, PAGE_READONLY, &mut old) }, 0);
+        assert!(try_handle_restore_fault(middle as u64, 0));
+        for _ in 0..10 { assert!(!try_handle_restore_fault(middle as u64, 1)); }
+        assert!(!try_handle_restore_fault(p as u64, 8));
+        // SAFETY: same live subpage as above.
+        assert_ne!(unsafe { VirtualProtect(middle as *const _, 4096, PAGE_NOACCESS, &mut old) }, 0);
+        assert!(!try_handle_restore_fault(middle as u64, 0));
+        purge_reclaimed_range(p as usize, 65536);
+        // SAFETY: test owns the reservation and no users remain.
+        assert_ne!(unsafe { VirtualFree(p, 0, MEM_RELEASE) }, 0);
     }
 }
