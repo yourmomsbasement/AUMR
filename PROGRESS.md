@@ -1,6 +1,6 @@
 # AUMR Progress Statement
 
-**Current HEAD:** `bd90078d` (branch `work/victory-memory` / `main`)  
+**Current HEAD:** `48f9aafd` (branch `work/victory-memory` / `main`)  
 **Reference Test Hardware:** AMD Ryzen 7 9800X3D (8 physical Zen 5 cores, SMT off) · NVIDIA GeForce RTX 5070 Ti (16 GB VRAM) · Windows 11  
 **Verification Standard:** Every kept change requires passing unit tests, paired A/B benchmarks, zero D3D12 device losses, and visual frame capture verification (`VICTORY_CAPTURE_WORLD=1`) confirming zero rendering artifacts.
 
@@ -36,9 +36,10 @@
 - **VEH stack frame, deterministic ordering, and tear-free restore:** Eliminated the 48 KiB stack frame on every process fault via zero-scratch `try_begin_restore()` + cold `#[inline(never)]` `restore_lz4_page()` (which decompresses off-page before committing); `KIND_ZERO` commits atomically with `target_protect` in one syscall; unified VEH dispatch inside `watch::on_write` in deterministic order (`soft.fault` → Phase 5 restore → write-guard → `safecopy` fail).
 - **Exact sub-range commit tracking & title-only working set:** Added disjoint interval tracking (`record_commit_range` / `record_decommit_range`) in `Ledger` keyed by containing reservation, and updated `XMemGetWorkingSetStatistics` to report title-only committed bytes (`7,184 MB / 7,776 MB` Series S) instead of whole-process `PagefileUsage` (~24–27 GiB).
 
-### 6. `victory-submit` Critical-Path Batching & Card-Memory Pipeline (`8a861408`, `bd90078d`)
+### 6. `victory-submit` Critical-Path Batching, Card-Memory & Lock-Free Write-Faults (`8a861408`, `bd90078d`, `48f9aafd`)
 - **`VICTORY_BATCH_GUARD_CLEAN`, `VICTORY_BATCH_TAKE_LANDED`, and zero-alloc `SoftViews::has_soft` (`8a861408`):** Batch-filtered clean guarded intervals under one `GUARDS.lock()` in `query_guarded_ranges`, batched per-run `has_soft` / `ECHO` / `card_changed_runs` in `Shadow::take_landed`, and added a zero-allocation `SoftViews::has_soft` overlap check for `diff_copy_mapped`. Paired A/B cut non-PGO in-game median `35.00 → 33.45 ms` (`-4.4%`) and `prep_med` `17.65 → 16.35 ms` (`-7.4%`).
-- **Landing-thread card list pre-reset & fast `send::take` (`bd90078d`):** Pre-reset finished `sync` and `check` D3D12 command lists on the background landing thread (`card_done`), added single-pass short-run extraction and a `< 128 KiB` inline fast path in `send::take`, skipped the redundant `SEND_COPIES` loop when `own.is_some()`, and batched `CARD_PASSES` atomics. Paired A/B cut `send_own_record` `-30.0%` (`0.667 → 0.467 ms`), `card_record_compare` `-26.0%` (`0.327 → 0.242 ms`), `send_copies` `-90.0%`, and hit a new non-PGO in-game best of **`25.20 ms` (`39.7 FPS`)**.
+- **Landing-thread card list pre-reset & fast `send::take` (`bd90078d`):** Pre-reset finished `sync` and `check` D3D12 command lists on the background landing thread (`card_done`), added single-pass short-run extraction and a `< 128 KiB` inline fast path in `send::take`, skipped the redundant `SEND_COPIES` loop when `own.is_some()`, and batched `CARD_PASSES` atomics. Paired A/B cut `send_own_record` `-30.0%` (`0.667 → 0.467 ms`), `card_record_compare` `-26.0%` (`0.327 → 0.242 ms`), `send_copies` `-90.0%`, and hit a non-PGO in-game best of `25.20 ms` (`39.7 FPS`).
+- **Lock-free write-fault opening & `protect_here` coalescing (`48f9aafd`):** Enabled `VICTORY_FAULT_UNLOCKED` by default (opening guarded write faults lock-free without contending on `GUARDS.lock()`) and coalesced contiguous non-soft page runs in `watch::protect_here()` into single `VirtualProtect` calls (`VICTORY_COALESCE_PROTECT_HERE`). Cut write-fault `GUARDS.lock()` waits by **`-99.4%`** (`432 / 38.15 ms → 2 / 0.23 ms`), cut `victory-submit` guard waits by **`-80%` to `-97%`** (`3.9–25.8 ms → 0.5–0.8 ms`), dropped `frame_ms_p99` **`-11.3%`** (`65.2 → 57.8 ms`), and set a new non-PGO best of **`25.10 ms` (`39.8 FPS`)** (plus `prep_med = 16.00 ms`, `copies_med = 5.20 ms` live on PGO-v17).
 
 ---
 
@@ -48,15 +49,15 @@
 
 ### Series S Profile (DLSS Quality)
 
-| Metric | PGO-v12 (`551b68c4`) | PGO-v14 (`92c9b251`) | PGO-v15 (`31a55d81`) | PGO-v16 (`8a861408`) | PGO-v17 (`bd90078d`) |
+| Metric | PGO-v14 (`92c9b251`) | PGO-v15 (`31a55d81`) | PGO-v16 (`8a861408`) | PGO-v17 (`bd90078d`) | PGO-v18 (`48f9aafd`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| Overall `frame_ms_p50` | `28.2 ms` | **`25.7 ms`** | `27.6 ms` | `28.1 ms` | `27.7 ms` |
-| In-game best | `27.7 ms` (`36.1 FPS`) | **`25.7 ms` (`38.9 FPS`)** | `26.0 ms` (`38.5 FPS`) | `26.7 ms` (`37.5 FPS`) | `26.5 ms` (`37.7 FPS`) |
-| In-game median | `35.7 ms` (`28.0 FPS`) | `36.1 ms` (`27.7 FPS`) | **`33.4 ms` (`29.9 FPS`)** | `34.0 ms` (`29.4 FPS`) | `36.15 ms` (`27.7 FPS`) |
-| `victory-submit` (`prep_med`) | `17.1 ms` | `17.95 ms` | `16.90 ms` | `17.35 ms` | **`16.40 ms`** |
-| `copies_med` | `6.0 ms` | `5.9 ms` | `6.05 ms` | `5.45 ms` | **`5.35 ms`** |
-| Compiler warnings | 22 | **`0`** | **`0`** | **`0`** | **`0`** |
-| Device losses | `0` | **`0`** | **`0`** | **`0`** | **`0`** |
+| Overall `frame_ms_p50` | **`25.7 ms`** | `27.6 ms` | `28.1 ms` | `27.7 ms` | `29.5 ms` |
+| In-game best | **`25.7 ms` (`38.9 FPS`)** | `26.0 ms` (`38.5 FPS`) | `26.7 ms` (`37.5 FPS`) | `26.5 ms` (`37.7 FPS`) | `28.1 ms` (`35.6 FPS`) |
+| In-game median | `36.1 ms` (`27.7 FPS`) | **`33.4 ms` (`29.9 FPS`)** | `34.0 ms` (`29.4 FPS`) | `36.15 ms` (`27.7 FPS`) | `36.0 ms` (`27.8 FPS`) |
+| `victory-submit` (`prep_med`) | `17.95 ms` | `16.90 ms` | `17.35 ms` | **`16.40 ms`** | `16.55 ms` |
+| `copies_med` | `5.9 ms` | `6.05 ms` | `5.45 ms` | **`5.35 ms`** | `5.40 ms` |
+| Compiler warnings | **`0`** | **`0`** | **`0`** | **`0`** | **`0`** |
+| Device losses | **`0`** | **`0`** | **`0`** | **`0`** | **`0`** |
 
 ### Series X Profile (1440p DLSS Performance)
 
@@ -69,11 +70,11 @@
 
 ---
 
-## Active Roadmap (Next Optimization Targets)
+## Active Architectural Roadmap
 
-1. **`watch_guarded_all` dirty intervals (`2.55 ms` wall clock on `victory-submit`):**
-   - Profile whether `VirtualProtect` or `VirtualQuery` (`uncommitted_end`) dominates dirty view guards in `watch::guard()` and coalesce/reduce kernel calls.
-2. **`sending the lists` (`1.8–2.1 ms` wall clock on `victory-submit`):**
-   - Profile D3D12 `ExecuteCommandLists`, prelude texture-state transitions, and post-send list recycling.
-3. **Working-set / VRAM footprint:**
-   - Leverage the now-active release-mode Phase 5 reclamation and title-only working-set accounting to trim peak commit while keeping streaming hitch-free.
+1. **DirectStorage → GPU Dirty Bus & Compute Texture Detiling:** Stamp exact 64 KiB page epochs from DirectStorage workers into `victory-memory` to replace full-texture CPU hashing on physical views, and offload RDNA2 texture detiling to a GPU compute kernel.
+2. **D3D12 `GPU_UPLOAD` (Resizable BAR) Tier for Write-Combined Guest Memory:** Route write-combined (`0x400`) dynamic guest buffers directly into `D3D12_HEAP_TYPE_GPU_UPLOAD` ReBAR VRAM heaps to eliminate `PAGE_GUARD` faults and `UPLOAD → DEFAULT` copies.
+3. **User-Space Commit Bitmap & Adaptive Guard Demotion (`watch_guarded_all`):** Replace `VirtualQuery` (`uncommitted_end`) in `watch::guard()` with a lock-free user-space commit bitmap in `victory-memory` and adaptively demote hot per-frame guarded views out of `PAGE_GUARD` VEH trapping.
+4. **True 2-Frame Pipelined `victory-submit` (`LATE_WAIT` v2) & Command-List Coalescing:** Overlap frame `N+1` CPU prep with frame `N` GPU execution using hazard-tracked write ranges and double-buffered upload slabs, and coalesce consecutive small host command lists sharing descriptor heaps.
+5. **Persistent Disk Cache for Specialized PSOs & Zero-RAM Shader Archive:** Persist `VICTORY_SPECIALIZE` keys to disk for dispatch-#1 hits (and extend to pixel shader root constants), and mmap/drop raw `Shader::container` heap vectors after translation.
+6. **D3D12 Tiled Resources (`UpdateTileMappings`) for the 64 KiB Physical Page Pool:** Back GPU-visible 64 KiB physical page pools with D3D12 Reserved Resources + `ID3D12Heap` and mirror `XMemMapPhysicalPages` via batched `UpdateTileMappings`.
