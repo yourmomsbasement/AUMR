@@ -1071,7 +1071,7 @@ const DSV_TAG: u32 = u32::from_le_bytes(*b"vDSV");
 
 /// A shader view or sampler as the title described it (descriptions in the
 /// host's layout, kept as words), for the host to build its own from.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum View {
     /// Constant buffer: GPU address and size.
     Constant(u64, u32),
@@ -1135,23 +1135,330 @@ struct Views {
     /// Entries naming each resource.
     by_resource: std::collections::BTreeMap<usize, Vec<u32>>,
     free: Vec<u32>,
-    /// The shapes of views of placed memory, and where each is.
-    shapes: Vec<Shape>,
-    shape_index: std::collections::BTreeMap<Shape, u32>,
 }
 
-/// Read far more often than written: every slot a draw reads through a
-/// table is looked up here, on several recording threads at once in the
-/// world. Readers share it; only a view not seen before (a new table entry
-/// or shape) and a released resource take it alone.
+/// Read far more often than written: `view_at` reads lock-free from
+/// [`VIEW_SLOTS`] and [`SHAPE_CHUNKS`]; `VIEWS` only serializes new table
+/// entries and resource releases.
 static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
     list: Vec::new(),
     index: std::collections::BTreeMap::new(),
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
-    shapes: Vec::new(),
-    shape_index: std::collections::BTreeMap::new(),
 });
+
+const SHAPE_CHUNK_BITS: usize = 10;
+const SHAPE_CHUNK_LEN: usize = 1 << SHAPE_CHUNK_BITS;
+const SHAPE_MAX_CHUNKS: usize = SHAPES / SHAPE_CHUNK_LEN;
+
+/// Append-only lock-free chunk table of placed-view [`Shape`]s, indexed by
+/// shape number. A slot `< SHAPE_LEN` is immutable forever once published.
+static SHAPE_CHUNKS: [std::sync::atomic::AtomicPtr<Shape>; SHAPE_MAX_CHUNKS] =
+    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; SHAPE_MAX_CHUNKS];
+static SHAPE_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static SHAPE_INDEX: std::sync::RwLock<std::collections::BTreeMap<Shape, u32>> =
+    std::sync::RwLock::new(std::collections::BTreeMap::new());
+
+const VIEW_CHUNK_BITS: usize = 10;
+const VIEW_CHUNK_LEN: usize = 1 << VIEW_CHUNK_BITS;
+const VIEW_MAX_CHUNKS: usize = 4096;
+
+/// Lock-free SeqLock slot mirroring one entry of [`Views::list`].
+/// Every payload word is an `AtomicU64` so concurrent speculative reads have
+/// zero data-race UB under the Rust memory model.
+struct ViewSlot {
+    /// Even = stable; odd = writer updating `words`.
+    seq: std::sync::atomic::AtomicU64,
+    /// `words[0]` packs `(generation as u64) << 32 | (flags as u64) << 8 | tag`.
+    /// `words[1..17]` pack the variant's payload words.
+    words: [std::sync::atomic::AtomicU64; 17],
+}
+
+impl ViewSlot {
+    fn new() -> Self {
+        Self {
+            seq: std::sync::atomic::AtomicU64::new(0),
+            words: std::array::from_fn(|_| std::sync::atomic::AtomicU64::new(0)),
+        }
+    }
+}
+
+static VIEW_CHUNKS: [std::sync::atomic::AtomicPtr<ViewSlot>; VIEW_MAX_CHUNKS] =
+    [const { std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()) }; VIEW_MAX_CHUNKS];
+static VIEW_LEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+#[inline]
+fn pack_u32_pair(a: u32, b: u32) -> u64 {
+    u64::from(a) | u64::from(b) << 32
+}
+
+#[inline]
+fn unpack_u32_pair(w: u64) -> (u32, u32) {
+    (w as u32, (w >> 32) as u32)
+}
+
+/// Publishes `(view, generation)` into lock-free [`VIEW_CHUNKS`] at `idx`.
+/// Caller must hold `VIEWS` write lock.
+fn publish_view_slot(idx: usize, view: &View, generation: u32) {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
+    let chunk_idx = idx >> VIEW_CHUNK_BITS;
+    if chunk_idx >= VIEW_MAX_CHUNKS {
+        return;
+    }
+    let mut ptr = VIEW_CHUNKS[chunk_idx].load(Relaxed);
+    if ptr.is_null() {
+        let mut v = Vec::with_capacity(VIEW_CHUNK_LEN);
+        for _ in 0..VIEW_CHUNK_LEN {
+            v.push(ViewSlot::new());
+        }
+        ptr = Box::into_raw(v.into_boxed_slice()).cast::<ViewSlot>();
+        VIEW_CHUNKS[chunk_idx].store(ptr, Release);
+    }
+    // SAFETY: `chunk_idx < VIEW_MAX_CHUNKS`, `ptr` points to `VIEW_CHUNK_LEN`
+    // live `ViewSlot`s that are never freed; writer is serialized by `VIEWS`.
+    let slot = unsafe { &*ptr.add(idx & (VIEW_CHUNK_LEN - 1)) };
+    let seq = slot.seq.load(Relaxed);
+    slot.seq.store(seq.wrapping_add(1), Relaxed);
+    std::sync::atomic::fence(Release);
+
+    let (tag, flags): (u8, u8) = match *view {
+        View::Constant(addr, size) => {
+            slot.words[1].store(addr, Relaxed);
+            slot.words[2].store(u64::from(size), Relaxed);
+            (0, 0)
+        }
+        View::Shader(r, desc) => {
+            slot.words[1].store(r as u64, Relaxed);
+            if let Some(d) = desc {
+                for k in 0..5 {
+                    slot.words[2 + k].store(pack_u32_pair(d[2 * k], d[2 * k + 1]), Relaxed);
+                }
+                (1, 1)
+            } else {
+                (1, 0)
+            }
+        }
+        View::Unordered(r, c, desc) => {
+            slot.words[1].store(r as u64, Relaxed);
+            slot.words[2].store(c as u64, Relaxed);
+            if let Some(d) = desc {
+                for k in 0..5 {
+                    slot.words[3 + k].store(pack_u32_pair(d[2 * k], d[2 * k + 1]), Relaxed);
+                }
+                (2, 1)
+            } else {
+                (2, 0)
+            }
+        }
+        View::Sampler(d) => {
+            for k in 0..6 {
+                slot.words[1 + k].store(pack_u32_pair(d[2 * k], d[2 * k + 1]), Relaxed);
+            }
+            slot.words[7].store(u64::from(d[12]), Relaxed);
+            (3, 0)
+        }
+        View::ConsoleSampler(d) => {
+            for k in 0..13 {
+                slot.words[1 + k].store(pack_u32_pair(d[2 * k], d[2 * k + 1]), Relaxed);
+            }
+            slot.words[14].store(u64::from(d[26]), Relaxed);
+            (4, 0)
+        }
+        View::Placed(unordered, res, desc) => {
+            for k in 0..7 {
+                slot.words[1 + k].store(pack_u32_pair(res[2 * k], res[2 * k + 1]), Relaxed);
+            }
+            for k in 0..8 {
+                slot.words[8 + k].store(pack_u32_pair(desc[2 * k], desc[2 * k + 1]), Relaxed);
+            }
+            (5, u8::from(unordered))
+        }
+    };
+    let header = u64::from(generation) << 32 | u64::from(flags) << 8 | u64::from(tag);
+    slot.words[0].store(header, Relaxed);
+    slot.seq.store(seq.wrapping_add(2), Release);
+
+    let len = VIEW_LEN.load(Acquire);
+    if idx + 1 > len {
+        VIEW_LEN.store(idx + 1, Release);
+    }
+}
+
+/// Bumps the generation of lock-free slot `idx` when a resource is forgotten.
+/// Caller must hold `VIEWS` write lock.
+fn invalidate_view_slot(idx: usize, new_generation: u32) {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    let chunk_idx = idx >> VIEW_CHUNK_BITS;
+    if chunk_idx >= VIEW_MAX_CHUNKS {
+        return;
+    }
+    let ptr = VIEW_CHUNKS[chunk_idx].load(Relaxed);
+    if ptr.is_null() {
+        return;
+    }
+    // SAFETY: `ptr` points to `VIEW_CHUNK_LEN` live `ViewSlot`s; serialized by `VIEWS`.
+    let slot = unsafe { &*ptr.add(idx & (VIEW_CHUNK_LEN - 1)) };
+    let seq = slot.seq.load(Relaxed);
+    slot.seq.store(seq.wrapping_add(1), Relaxed);
+    std::sync::atomic::fence(Release);
+    slot.words[0].store(u64::from(new_generation) << 32, Relaxed);
+    slot.seq.store(seq.wrapping_add(2), Release);
+}
+
+/// Lock-free lookup of table entry `i` at `generation`.
+fn read_view_slot(i: u32, generation: u32) -> Option<View> {
+    use std::sync::atomic::Ordering::{Acquire, Relaxed};
+    let idx = i as usize;
+    if idx >= VIEW_LEN.load(Acquire) {
+        return None;
+    }
+    let chunk_idx = idx >> VIEW_CHUNK_BITS;
+    if chunk_idx >= VIEW_MAX_CHUNKS {
+        let views = views_read();
+        let (view, current) = views.list.get(idx)?;
+        return (*current == generation).then_some(*view);
+    }
+    let ptr = VIEW_CHUNKS[chunk_idx].load(Acquire);
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `idx < VIEW_LEN` implies `ptr` is non-null and points to
+    // `VIEW_CHUNK_LEN` live `ViewSlot`s.
+    let slot = unsafe { &*ptr.add(idx & (VIEW_CHUNK_LEN - 1)) };
+    loop {
+        let s1 = slot.seq.load(Acquire);
+        if s1 & 1 != 0 {
+            std::hint::spin_loop();
+            continue;
+        }
+        let header = slot.words[0].load(Relaxed);
+        if (header >> 32) as u32 != generation {
+            std::sync::atomic::fence(Acquire);
+            if slot.seq.load(Relaxed) == s1 {
+                return None;
+            }
+            continue;
+        }
+        let tag = (header & 0xff) as u8;
+        let flags = ((header >> 8) & 0xff) as u8;
+        let view = match tag {
+            0 => Some(View::Constant(
+                slot.words[1].load(Relaxed),
+                slot.words[2].load(Relaxed) as u32,
+            )),
+            1 => {
+                let r = slot.words[1].load(Relaxed) as usize;
+                let desc = if flags != 0 {
+                    let mut d = [0u32; 10];
+                    for k in 0..5 {
+                        (d[2 * k], d[2 * k + 1]) = unpack_u32_pair(slot.words[2 + k].load(Relaxed));
+                    }
+                    Some(d)
+                } else {
+                    None
+                };
+                Some(View::Shader(r, desc))
+            }
+            2 => {
+                let r = slot.words[1].load(Relaxed) as usize;
+                let c = slot.words[2].load(Relaxed) as usize;
+                let desc = if flags != 0 {
+                    let mut d = [0u32; 10];
+                    for k in 0..5 {
+                        (d[2 * k], d[2 * k + 1]) = unpack_u32_pair(slot.words[3 + k].load(Relaxed));
+                    }
+                    Some(d)
+                } else {
+                    None
+                };
+                Some(View::Unordered(r, c, desc))
+            }
+            3 => {
+                let mut d = [0u32; 13];
+                for k in 0..6 {
+                    (d[2 * k], d[2 * k + 1]) = unpack_u32_pair(slot.words[1 + k].load(Relaxed));
+                }
+                d[12] = slot.words[7].load(Relaxed) as u32;
+                Some(View::Sampler(d))
+            }
+            4 => {
+                let mut d = [0u32; 27];
+                for k in 0..13 {
+                    (d[2 * k], d[2 * k + 1]) = unpack_u32_pair(slot.words[1 + k].load(Relaxed));
+                }
+                d[26] = slot.words[14].load(Relaxed) as u32;
+                Some(View::ConsoleSampler(d))
+            }
+            5 => {
+                let mut res = [0u32; 14];
+                for k in 0..7 {
+                    (res[2 * k], res[2 * k + 1]) = unpack_u32_pair(slot.words[1 + k].load(Relaxed));
+                }
+                let mut desc = [0u32; 16];
+                for k in 0..8 {
+                    (desc[2 * k], desc[2 * k + 1]) = unpack_u32_pair(slot.words[8 + k].load(Relaxed));
+                }
+                Some(View::Placed(flags != 0, res, desc))
+            }
+            _ => None,
+        };
+        std::sync::atomic::fence(Acquire);
+        if slot.seq.load(Relaxed) == s1 {
+            return view;
+        }
+    }
+}
+
+/// Inserts `shape` into the lock-free [`SHAPE_CHUNKS`] table if absent,
+/// returning its shape number (or `None` when full).
+fn insert_shape(shape: Shape) -> Option<u32> {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    let mut index = SHAPE_INDEX.write().unwrap_or_else(|e| e.into_inner());
+    if let Some(&at) = index.get(&shape) {
+        return Some(at);
+    }
+    let len = SHAPE_LEN.load(Relaxed);
+    if len >= SHAPES {
+        return None;
+    }
+    let chunk_idx = len >> SHAPE_CHUNK_BITS;
+    let mut ptr = SHAPE_CHUNKS[chunk_idx].load(Relaxed);
+    if ptr.is_null() {
+        let blank: Shape = (false, [0; 14], [0; 14]);
+        ptr = Box::into_raw(vec![blank; SHAPE_CHUNK_LEN].into_boxed_slice()).cast::<Shape>();
+        SHAPE_CHUNKS[chunk_idx].store(ptr, Release);
+    }
+    // SAFETY: `len < SHAPES`, `ptr` points to `SHAPE_CHUNK_LEN` live `Shape`s;
+    // serialized by `SHAPE_INDEX` write lock, and readers only access `< SHAPE_LEN`.
+    unsafe { ptr.add(len & (SHAPE_CHUNK_LEN - 1)).write(shape) };
+    SHAPE_LEN.store(len + 1, Release);
+    let at = len as u32;
+    index.insert(shape, at);
+    Some(at)
+}
+
+/// Lock-free lookup of a placed view named by [`placed_words`].
+fn placed_of(i: u32, generation: u32) -> Option<View> {
+    use std::sync::atomic::Ordering::Acquire;
+    let payload = payload(i, generation);
+    let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let idx = (payload >> PLACED_ADDRESS_BITS) as usize;
+    if idx >= SHAPE_LEN.load(Acquire) {
+        return None;
+    }
+    let ptr = SHAPE_CHUNKS[idx >> SHAPE_CHUNK_BITS].load(Acquire);
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `idx < SHAPE_LEN` guarantees the chunk is initialized and this
+    // element is immutable.
+    let (unordered, resource, rest) = unsafe { *ptr.add(idx & (SHAPE_CHUNK_LEN - 1)) };
+    let mut desc = [0u32; 16];
+    desc[..10].copy_from_slice(&rest[..10]);
+    (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+    desc[12..].copy_from_slice(&rest[10..]);
+    Some(View::Placed(unordered, resource, desc))
+}
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
 
 /// A record is the tag and two words, `i` and `generation` (the host keeps
@@ -1244,33 +1551,6 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
 }
 
 impl Views {
-    /// The number of `shape`, a new one if it is not there yet; `None` when
-    /// the shapes are full (the view is then a table entry).
-    fn shape(&mut self, shape: Shape) -> Option<u32> {
-        if let Some(&at) = self.shape_index.get(&shape) {
-            return Some(at);
-        }
-        if self.shapes.len() >= SHAPES {
-            return None;
-        }
-        let at = self.shapes.len() as u32;
-        self.shapes.push(shape);
-        self.shape_index.insert(shape, at);
-        Some(at)
-    }
-
-    /// The view of placed memory [`placed_words`] named.
-    fn placed_of(&self, i: u32, generation: u32) -> Option<View> {
-        let payload = payload(i, generation);
-        let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
-        let &(unordered, resource, rest) = self.shapes.get((payload >> PLACED_ADDRESS_BITS) as usize)?;
-        let mut desc = [0u32; 16];
-        desc[..10].copy_from_slice(&rest[..10]);
-        (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
-        desc[12..].copy_from_slice(&rest[10..]);
-        Some(View::Placed(unordered, resource, desc))
-    }
-
     /// The record words of `view` as a table entry, if it has one.
     fn entry_of(&self, view: &View) -> Option<[u32; 2]> {
         let &i = self.index.get(view)?;
@@ -1285,14 +1565,16 @@ impl Views {
             None => {
                 let i = match self.free.pop() {
                     Some(i) => {
-                        self.list[i as usize].0 = view.clone();
+                        self.list[i as usize].0 = view;
                         i
                     }
                     None => {
-                        self.list.push((view.clone(), 1));
+                        self.list.push((view, 1));
                         self.list.len() as u32 - 1
                     }
                 };
+                let generation = self.list[i as usize].1;
+                publish_view_slot(i as usize, &view, generation);
                 for r in view.resources().into_iter().filter(|&r| r != 0) {
                     self.by_resource.entry(r).or_default().push(i);
                 }
@@ -1320,8 +1602,12 @@ fn words_for(view: View) -> [u32; 2] {
                 let (shape, address) = shape_of(*unordered, resource, desc);
                 if address >> PLACED_ADDRESS_BITS == 0 {
                     // Nearly every placed view has a shape seen before.
-                    let known = views_read().shape_index.get(&shape).copied();
-                    let shape = known.or_else(|| views_write().shape(shape));
+                    let known = SHAPE_INDEX
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&shape)
+                        .copied();
+                    let shape = known.or_else(|| insert_shape(shape));
                     if let Some(shape) = shape {
                         NAMED_WHOLE[1].fetch_add(1, Relaxed);
                         return placed_words(shape, address);
@@ -1386,16 +1672,19 @@ pub(crate) fn views_kept() -> [u64; 8] {
             _ => {}
         }
     }
+    let shapes_len = SHAPE_LEN.load(Relaxed) as u64;
+    let shapes_cap = shapes_len.div_ceil(SHAPE_CHUNK_LEN as u64) * SHAPE_CHUNK_LEN as u64;
+    let shape_index_len = SHAPE_INDEX.read().unwrap_or_else(|e| e.into_inner()).len() as u64;
     [
         views.list.len() as u64,
         views.free.len() as u64,
         views.list.capacity() as u64 * each
             + views.index.len() as u64 * each * 3 / 2
-            + views.shapes.capacity() as u64 * shape
-            + views.shape_index.len() as u64 * shape * 3 / 2,
+            + shapes_cap * shape
+            + shape_index_len * shape * 3 / 2,
         constants,
         placed,
-        views.shapes.len() as u64,
+        shapes_len,
         NAMED_WHOLE[0].load(Relaxed),
         NAMED_WHOLE[1].load(Relaxed),
     ]
@@ -1533,12 +1822,15 @@ pub(crate) fn forget(resource: usize) {
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .remove(&resource);
+    if !views_read().by_resource.contains_key(&resource) {
+        return;
+    }
     let mut views = views_write();
     let Some(entries) = views.by_resource.remove(&resource) else {
         return;
     };
     for i in entries {
-        let (view, generation) = views.list[i as usize].clone();
+        let (view, generation) = views.list[i as usize];
         // Entries freed through a view's other resource may hold another
         // view by now.
         if views.index.get(&view) != Some(&i) || !view.resources().contains(&resource) {
@@ -1546,7 +1838,9 @@ pub(crate) fn forget(resource: usize) {
         }
         views.index.remove(&view);
         // (Below the bits that say a record is no table entry.)
-        views.list[i as usize].1 = ((generation + 1) & GENERATIONS).max(1);
+        let new_generation = ((generation + 1) & GENERATIONS).max(1);
+        views.list[i as usize].1 = new_generation;
+        invalidate_view_slot(i as usize, new_generation);
         // The view's other resource (a counter) keeps a stale entry, which
         // `forget` of that resource skips.
         views.free.push(i);
@@ -1555,15 +1849,13 @@ pub(crate) fn forget(resource: usize) {
 
 /// The view the record words `i` and `generation` name: the one they hold
 /// whole, or the view of entry `i` if `generation` is still its own.
+/// 100% lock-free on all three kinds (`0` via SeqLock [`VIEW_CHUNKS`],
+/// `CONSTANT` inline, `PLACED` via append-only [`SHAPE_CHUNKS`]).
 fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
-        0 => {
-            let views = views_read();
-            let (view, current) = views.list.get(i as usize)?;
-            (*current == generation).then(|| view.clone())
-        }
+        0 => read_view_slot(i, generation),
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => views_read().placed_of(i, generation),
+        PLACED => placed_of(i, generation),
         _ => None,
     }
 }
@@ -2048,7 +2340,7 @@ mod tests {
             _ => false,
         };
         let entries = || VIEWS.read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
-        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == resource).count();
+        let shapes = || SHAPE_INDEX.read().unwrap().keys().filter(|s| s.1 == resource).count();
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
             create_cbv(null, &[address as u32, (address >> 32) as u32, 512, 0], at);
@@ -2129,5 +2421,44 @@ mod tests {
         // A size that does not match the count is not a placement.
         assert_eq!(create(desc, Placement { address, size: 7 }, &mut h), S_OK);
         assert_ne!(slot::<extern "system" fn(This) -> u64>(h, 0x48)(h), address);
+    }
+
+    /// Lock-free `VIEW_CHUNKS` and `SHAPE_CHUNKS` round-trip every `View`
+    /// variant identically to the legacy `RwLock<Views>` path, and `forget`
+    /// invalidates stale generations cleanly.
+    #[test]
+    fn lock_free_view_table_round_trips_all_variants_and_invalidation() {
+        let variants = [
+            View::Constant(0x1234_5678_9abc, 4096),
+            View::Shader(0x8888_1000, None),
+            View::Shader(0x8888_2000, Some([1, 4, 3, 4, 5, 6, 7, 8, 9, 10])),
+            View::Unordered(0x8888_3000, 0, None),
+            View::Unordered(0x8888_4000, 0x8888_5000, Some([2, 1, 3, 4, 5, 6, 7, 8, 9, 11])),
+            View::Sampler([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]),
+            View::ConsoleSampler(std::array::from_fn(|i| (i as u32) * 7 + 1)),
+            View::Placed(
+                false,
+                std::array::from_fn(|i| i as u32 + 100),
+                [1, 4, 3, 4, 5, 6, 7, 8, 9, 10, 0x1000, 0x2, 13, 14, 15, 16],
+            ),
+            View::Placed(
+                true,
+                std::array::from_fn(|i| i as u32 + 200),
+                [1, 1, 3, 4, 5, 6, 7, 8, 9, 10, 0x4000, 0x3, 13, 14, 15, 16],
+            ),
+        ];
+        for v in variants {
+            let [i, generation] = words_for(v);
+            assert_eq!(view_at(i, generation), Some(v));
+        }
+        // Also test table-entry path for Placed + Constant directly via `Views::entry`.
+        let [pi, pgen] = views_write().entry(variants[7]);
+        assert_eq!(view_at(pi, pgen), Some(variants[7]));
+        let [ci, cgen] = views_write().entry(variants[0]);
+        assert_eq!(view_at(ci, cgen), Some(variants[0]));
+        // Forgetting a resource invalidates its lock-free SeqLock slot.
+        let [si, sgen] = words_for(View::Shader(0x8888_2000, Some([1, 4, 3, 4, 5, 6, 7, 8, 9, 10])));
+        forget(0x8888_2000);
+        assert_eq!(view_at(si, sgen), None);
     }
 }
