@@ -178,7 +178,6 @@ fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
 
 /// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
 pub(crate) fn refresh() {
-    #[cfg(feature = "diagnostics")]
     update_memory_ledger();
     let Some((physical, commit)) = victory_memory::os::effective_memory_headroom() else {
         return;
@@ -253,29 +252,35 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
     }
 }
 
-#[cfg(feature = "diagnostics")]
 fn update_memory_ledger() {
     use victory_memory::Category;
 
-    static SAMPLER_STARTED: OnceLock<()> = OnceLock::new();
-    SAMPLER_STARTED.get_or_init(|| {
-        let _ = std::thread::Builder::new()
-            .name("victory-mem-residency".into())
-            .spawn(|| {
-                loop {
-                    std::thread::sleep(std::time::Duration::from_secs(5));
-                    let ranges = victory_memory::ledger().live_ranges_for_residency();
-                    for (base, size) in ranges {
-                        let res = victory_memory::os::sample_residency_bytes(
-                            base as usize,
-                            size as usize,
-                            65_536,
-                        );
-                        victory_memory::ledger().update_resident(base, res);
+    static TRACE_PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    let trace_path = TRACE_PATH
+        .get_or_init(|| std::env::var_os("VICTORY_MEMORY_TRACE").map(std::path::PathBuf::from));
+    let record_timeline = cfg!(feature = "diagnostics") || trace_path.is_some();
+
+    if record_timeline {
+        static SAMPLER_STARTED: OnceLock<()> = OnceLock::new();
+        SAMPLER_STARTED.get_or_init(|| {
+            let _ = std::thread::Builder::new()
+                .name("victory-mem-residency".into())
+                .spawn(|| {
+                    loop {
+                        std::thread::sleep(std::time::Duration::from_secs(5));
+                        let ranges = victory_memory::ledger().live_ranges_for_residency();
+                        for (base, size) in ranges {
+                            let res = victory_memory::os::sample_residency_bytes(
+                                base as usize,
+                                size as usize,
+                                65_536,
+                            );
+                            victory_memory::ledger().update_resident(base, res);
+                        }
                     }
-                }
-            });
-    });
+                });
+        });
+    }
 
     let ledger = victory_memory::ledger();
     let cmd_alloc = crate::host::LISTS[2].load(Ordering::Relaxed);
@@ -283,9 +288,15 @@ fn update_memory_ledger() {
     let spare_scratch = crate::host::ALIVE[4].load(Ordering::Relaxed);
     let other_uploads = crate::host::ALIVE[7].load(Ordering::Relaxed);
     let active_uploads = scratch_total.saturating_sub(spare_scratch).saturating_add(other_uploads);
-    let [_win_count, win_bytes, ..] = crate::shadow::memory();
+    #[cfg(feature = "diagnostics")]
+    let win_bytes = crate::shadow::memory()[1];
+    #[cfg(not(feature = "diagnostics"))]
+    let win_bytes = 0u64;
     let shadows = crate::shadow::live_span_bytes().max(win_bytes);
+    #[cfg(feature = "diagnostics")]
     let [tex_pool_mib, staging_pool_mib] = crate::pool::memory();
+    #[cfg(not(feature = "diagnostics"))]
+    let [tex_pool_mib, staging_pool_mib] = [0u64; 2];
     let tex_staging = crate::texture::live_staging_bytes().max(staging_pool_mib << 20);
     let tex_cache = crate::resource::KINDS[1].load(Ordering::Relaxed).max(tex_pool_mib << 20);
 
@@ -296,21 +307,22 @@ fn update_memory_ledger() {
     ledger.set_layer_gauge(Category::TextureStaging, tex_staging, tex_staging, 0);
     ledger.set_layer_gauge(Category::TextureCache, tex_cache, tex_cache, 0);
 
-    let pm = victory_memory::os::query_process_memory().unwrap_or_default();
-    let [vram_budget, vram_used, _, _] = crate::host::host()
-        .and_then(|h| h.video_memory())
-        .unwrap_or_default();
-    let _snap = ledger.snapshot(
-        crate::frame::current(),
-        pm.private_bytes,
-        pm.working_set_bytes,
-        pm.peak_working_set_bytes,
-        vram_used,
-        vram_budget,
-        true,
-    );
+    if record_timeline {
+        let pm = victory_memory::os::query_process_memory().unwrap_or_default();
+        let [vram_budget, vram_used, _, _] = crate::host::host()
+            .and_then(|h| h.video_memory())
+            .unwrap_or_default();
+        let _snap = ledger.snapshot(
+            crate::frame::current(),
+            pm.private_bytes,
+            pm.working_set_bytes,
+            pm.peak_working_set_bytes,
+            vram_used,
+            vram_budget,
+            true,
+        );
+    }
 
-    static TRACE_PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
     static TICKS: AtomicU64 = AtomicU64::new(0);
     let tick = TICKS.fetch_add(1, Ordering::Relaxed);
     if tick.is_multiple_of(10) {
@@ -418,8 +430,7 @@ fn update_memory_ledger() {
         }
     }
     if tick.is_multiple_of(10)
-        && let Some(path) = TRACE_PATH
-            .get_or_init(|| std::env::var_os("VICTORY_MEMORY_TRACE").map(std::path::PathBuf::from))
+        && let Some(path) = trace_path
         && let Err(error) = ledger.write_trace_json(path, 128)
     {
         tracing::warn!(%error, path = %path.display(), "failed to write memory ledger trace");

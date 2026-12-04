@@ -190,21 +190,149 @@ thread_local! {
 }
 
 static VEH_INSTALLED: AtomicBool = AtomicBool::new(false);
+static EXTERNAL_VEH: AtomicBool = AtomicBool::new(false);
+static HAS_RECLAIMED: AtomicBool = AtomicBool::new(false);
+
+/// Inform `victory-memory` that the runtime's primary VEH handler (`watch::install`)
+/// will dispatch Phase 5 restore faults directly via [`try_handle_restore_fault`]
+/// in deterministic order, avoiding dual uncoordinated `AddVectoredExceptionHandler(1)`
+/// registrations.
+pub fn set_external_veh_dispatch() {
+    EXTERNAL_VEH.store(true, Ordering::Release);
+    VEH_INSTALLED.store(true, Ordering::Release);
+}
+
+/// Purge any Phase 5 reclaimed entries overlapping `[base, base + len)` before
+/// `VirtualFree(MEM_RELEASE | MEM_DECOMMIT)` releases or recycles the address range.
+#[inline]
+pub fn purge_reclaimed_range(base: usize, len: usize) {
+    if len == 0 || !HAS_RECLAIMED.load(Ordering::Acquire) {
+        return;
+    }
+    crate::restore::global_restore_table().purge_range(base as u64, len as u64);
+}
 
 /// Install the Phase 5 lock-free VEH restore handler (idempotent).
+/// If [`set_external_veh_dispatch`] was called by the GPU watch VEH, this only
+/// ensures the restore table is pre-allocated without registering a second VEH.
 pub fn install_restore_veh() {
     static INIT: OnceLock<()> = OnceLock::new();
     INIT.get_or_init(|| {
         // Ensure the global restore table + slab are pre-allocated BEFORE the
         // VEH handler can ever fire (no heap allocation in the handler!).
         let _ = crate::restore::global_restore_table();
-        // SAFETY: `restore_veh_handler` has the exact Win32 `PVECTORED_EXCEPTION_HANDLER`
-        // signature, uses zero heap allocation, zero mutexes, and aborts on re-entry.
-        unsafe {
-            AddVectoredExceptionHandler(1, Some(restore_veh_handler));
+        if !EXTERNAL_VEH.load(Ordering::Acquire) {
+            // SAFETY: `restore_veh_handler` has the exact Win32 `PVECTORED_EXCEPTION_HANDLER`
+            // signature, uses zero heap allocation, zero mutexes, and aborts on re-entry.
+            unsafe {
+                AddVectoredExceptionHandler(1, Some(restore_veh_handler));
+            }
         }
         VEH_INSTALLED.store(true, Ordering::Release);
     });
+}
+
+/// Cold non-inlined path for LZ4 page restoration so the hot VEH handler frame
+/// never allocates or zeroes 48 KiB + 64 KiB buffers on non-LZ4 faults.
+/// Decompresses into a stack buffer BEFORE committing the target VA to minimize
+/// visibility of uncommitted/partial bytes and guarantee decompression succeeds
+/// before the page becomes accessible.
+#[inline(never)]
+unsafe fn restore_lz4_page(page_addr: u64, claim: &crate::restore::RestoreClaim<'_>) {
+    let page_size = crate::state::PAGE_SIZE as usize;
+    let mut comp_scratch = [0u8; crate::restore::MAX_COMPRESSED_LEN];
+    let comp = claim.copy_compressed_into(&mut comp_scratch);
+    let mut plain = [0u8; 65_536];
+    if crate::compress::decompress_into(comp, &mut plain).is_err() {
+        std::process::abort();
+    }
+    // SAFETY: `page_addr` is a 64 KiB-aligned private virtual page previously
+    // decommitted by `reclaim_private_page`.
+    let committed = unsafe {
+        VirtualAlloc(page_addr as *mut _, page_size, MEM_COMMIT, PAGE_READWRITE)
+    };
+    if committed.is_null() {
+        std::process::abort();
+    }
+    // SAFETY: `committed` is a freshly committed, writable 64 KiB page; `plain` is 64 KiB.
+    unsafe {
+        std::ptr::copy_nonoverlapping(plain.as_ptr(), page_addr as *mut u8, page_size);
+    }
+    if claim.orig_protect != 0 && claim.orig_protect != PAGE_READWRITE {
+        let mut old = 0u32;
+        // SAFETY: restoring the page's original Win32 protection.
+        unsafe {
+            VirtualProtect(page_addr as *mut _, page_size, claim.orig_protect, &mut old);
+        }
+    }
+}
+
+/// Commit and populate a claimed Phase 5 reclaimed page.
+/// For `KIND_ZERO`, commits directly with the target protection in a single atomic
+/// kernel call (100% tear-free across concurrent threads).
+#[inline]
+unsafe fn restore_claimed_page(page_addr: u64, claim: crate::restore::RestoreClaim<'_>) {
+    let page_size = crate::state::PAGE_SIZE as usize;
+    if claim.kind == crate::restore::KIND_LZ4 {
+        // SAFETY: caller owns exclusive `RestoreClaim` for `page_addr`.
+        unsafe { restore_lz4_page(page_addr, &claim) };
+    } else {
+        let target_protect = if claim.orig_protect != 0 {
+            claim.orig_protect
+        } else {
+            PAGE_READWRITE
+        };
+        // SAFETY: `page_addr` is a 64 KiB-aligned private virtual page previously
+        // decommitted by `reclaim_private_page`; committing with `target_protect`
+        // atomically restores zero-filled PTEs in one syscall.
+        let committed = unsafe {
+            VirtualAlloc(page_addr as *mut _, page_size, MEM_COMMIT, target_protect)
+        };
+        if committed.is_null() {
+            std::process::abort();
+        }
+    }
+    claim.finish();
+}
+
+/// Lock-free, tiny-stack-frame check and restore for a faulting address.
+/// Returns `true` if the fault was resolved (caller should return
+/// `EXCEPTION_CONTINUE_EXECUTION`), or `false` if the address is not a Phase 5
+/// reclaimed page.
+pub fn try_handle_restore_fault(fault_addr: u64) -> bool {
+    if !HAS_RECLAIMED.load(Ordering::Acquire) {
+        return false;
+    }
+    let page_addr = fault_addr & !(crate::state::PAGE_SIZE - 1);
+    let table = crate::restore::global_restore_table();
+    match table.try_begin_restore(page_addr) {
+        crate::restore::BeginRestore::NotFound => false,
+        crate::restore::BeginRestore::AlreadyRestored => {
+            use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
+            // SAFETY: verify the page is genuinely committed before retrying execution
+            // so a real invalid-memory fault on a freed address never loops.
+            let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let ok = unsafe { VirtualQuery(page_addr as *const _, &mut mbi, size_of_val(&mbi)) };
+            ok != 0 && mbi.State == MEM_COMMIT
+        }
+        crate::restore::BeginRestore::WaitOtherThread => {
+            while table.is_restoring(page_addr) {
+                std::hint::spin_loop();
+            }
+            true
+        }
+        crate::restore::BeginRestore::Acquired(claim) => {
+            let reentered = IN_RESTORE.with(|f| f.replace(true));
+            if reentered {
+                // Forbidden recursion inside restore handler: abort immediately.
+                std::process::abort();
+            }
+            // SAFETY: exclusive claim on `page_addr`.
+            unsafe { restore_claimed_page(page_addr, claim) };
+            IN_RESTORE.with(|f| f.set(false));
+            true
+        }
+    }
 }
 
 unsafe extern "system" fn restore_veh_handler(info: *mut EXCEPTION_POINTERS) -> i32 {
@@ -216,79 +344,10 @@ unsafe extern "system" fn restore_veh_handler(info: *mut EXCEPTION_POINTERS) -> 
     if record.ExceptionCode != EXCEPTION_ACCESS_VIOLATION || record.NumberParameters < 2 {
         return EXCEPTION_CONTINUE_SEARCH;
     }
-    let fault_addr = record.ExceptionInformation[1] as u64;
-    let page_addr = fault_addr & !(crate::state::PAGE_SIZE - 1);
-
-    let table = crate::restore::global_restore_table();
-    let mut scratch = [0u8; crate::restore::MAX_COMPRESSED_LEN];
-    match table.try_begin_restore(page_addr, &mut scratch) {
-        crate::restore::BeginRestore::NotFound => EXCEPTION_CONTINUE_SEARCH,
-        crate::restore::BeginRestore::AlreadyRestored => {
-            use windows_sys::Win32::System::Memory::{MEMORY_BASIC_INFORMATION, VirtualQuery};
-            // SAFETY: verify the page is genuinely committed before retrying execution
-            // so a real invalid-memory fault on a freed address never loops.
-            let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-            let ok = unsafe { VirtualQuery(page_addr as *const _, &mut mbi, size_of_val(&mbi)) };
-            if ok != 0 && mbi.State == MEM_COMMIT {
-                EXCEPTION_CONTINUE_EXECUTION
-            } else {
-                EXCEPTION_CONTINUE_SEARCH
-            }
-        }
-        crate::restore::BeginRestore::WaitOtherThread => {
-            while table.is_restoring(page_addr) {
-                std::hint::spin_loop();
-            }
-            EXCEPTION_CONTINUE_EXECUTION
-        }
-        crate::restore::BeginRestore::Acquired(claim) => {
-            let reentered = IN_RESTORE.with(|f| f.replace(true));
-            if reentered {
-                // Forbidden recursion inside restore handler: abort immediately.
-                std::process::abort();
-            }
-            // SAFETY: `page_addr` is a 64 KiB-aligned private virtual page previously
-            // decommitted by `reclaim_private_page`; committing it back with `MEM_COMMIT`
-            // restores zero-filled backing at the exact virtual address.
-            let committed = unsafe {
-                VirtualAlloc(
-                    page_addr as *mut _,
-                    crate::state::PAGE_SIZE as usize,
-                    MEM_COMMIT,
-                    PAGE_READWRITE,
-                )
-            };
-            if committed.is_null() {
-                std::process::abort();
-            }
-            if claim.kind == crate::restore::KIND_LZ4 {
-                // SAFETY: `committed` is a freshly committed, writable 64 KiB page.
-                let dst = unsafe {
-                    std::slice::from_raw_parts_mut(
-                        page_addr as *mut u8,
-                        crate::state::PAGE_SIZE as usize,
-                    )
-                };
-                if crate::compress::decompress_into(claim.compressed, dst).is_err() {
-                    std::process::abort();
-                }
-            }
-            if claim.orig_protect != 0 && claim.orig_protect != PAGE_READWRITE {
-                let mut old = 0u32;
-                // SAFETY: restoring the page's original Win32 protection.
-                unsafe {
-                    VirtualProtect(
-                        page_addr as *mut _,
-                        crate::state::PAGE_SIZE as usize,
-                        claim.orig_protect,
-                        &mut old,
-                    );
-                }
-            }
-            claim.finish();
-            IN_RESTORE.with(|f| f.set(false));
-            EXCEPTION_CONTINUE_EXECUTION
-        }
+    if try_handle_restore_fault(record.ExceptionInformation[1] as u64) {
+        EXCEPTION_CONTINUE_EXECUTION
+    } else {
+        EXCEPTION_CONTINUE_SEARCH
     }
 }
 
@@ -297,21 +356,19 @@ unsafe extern "system" fn restore_veh_handler(info: *mut EXCEPTION_POINTERS) -> 
 /// in DirectStorage) writes into it, since kernel-mode I/O returns `ERROR_NOACCESS`
 /// (998) instead of dispatching a user-mode VEH fault.
 pub fn ensure_committed_if_reclaimed(base: usize, len: usize) {
-    if len == 0 {
+    if len == 0 || !HAS_RECLAIMED.load(Ordering::Acquire) {
         return;
     }
     let table = crate::restore::global_restore_table();
-    let (z, l, _, _) = table.stats.snapshot();
-    if z == 0 && l == 0 {
+    if !table.has_live_pages() {
         return;
     }
     let page_size = crate::state::PAGE_SIZE as usize;
     let start = base & !(page_size - 1);
     let end = base.saturating_add(len).div_ceil(page_size).saturating_mul(page_size);
-    let mut scratch = [0u8; crate::restore::MAX_COMPRESSED_LEN];
     let mut page_addr = start;
     while page_addr < end {
-        match table.try_begin_restore(page_addr as u64, &mut scratch) {
+        match table.try_begin_restore(page_addr as u64) {
             crate::restore::BeginRestore::NotFound
             | crate::restore::BeginRestore::AlreadyRestored => {}
             crate::restore::BeginRestore::WaitOtherThread => {
@@ -320,27 +377,8 @@ pub fn ensure_committed_if_reclaimed(base: usize, len: usize) {
                 }
             }
             crate::restore::BeginRestore::Acquired(claim) => {
-                // SAFETY: `page_addr` was decommitted by `reclaim_private_page`; re-committing
-                // restores the page at the exact virtual address before kernel I/O touches it.
-                let committed = unsafe {
-                    VirtualAlloc(page_addr as *mut _, page_size, MEM_COMMIT, PAGE_READWRITE)
-                };
-                if committed.is_null() {
-                    std::process::abort();
-                }
-                if claim.kind == crate::restore::KIND_LZ4 {
-                    let dst = unsafe { std::slice::from_raw_parts_mut(page_addr as *mut u8, page_size) };
-                    if crate::compress::decompress_into(claim.compressed, dst).is_err() {
-                        std::process::abort();
-                    }
-                }
-                if claim.orig_protect != 0 && claim.orig_protect != PAGE_READWRITE {
-                    let mut old = 0u32;
-                    unsafe {
-                        VirtualProtect(page_addr as *mut _, page_size, claim.orig_protect, &mut old);
-                    }
-                }
-                claim.finish();
+                // SAFETY: exclusive claim on `page_addr`.
+                unsafe { restore_claimed_page(page_addr as u64, claim) };
             }
         }
         page_addr = page_addr.saturating_add(page_size);
@@ -400,10 +438,16 @@ pub unsafe fn reclaim_private_page(page_addr: usize, orig_protect: u32, mode: Re
         unsafe { VirtualProtect(page_addr as *mut _, page_size, old, &mut old) };
         return false;
     }
+    HAS_RECLAIMED.store(true, Ordering::Release);
     // SAFETY: page is safely stored in the lock-free restore table; decommitting
     // releases its commit charge immediately and faults into `restore_veh_handler`.
     let freed = unsafe { VirtualFree(page_addr as *mut _, page_size, MEM_DECOMMIT) };
-    freed != 0
+    if freed == 0 {
+        crate::restore::global_restore_table().purge_range(page_addr as u64, page_size as u64);
+        unsafe { VirtualProtect(page_addr as *mut _, page_size, old, &mut old) };
+        return false;
+    }
+    true
 }
 
 /// Scan `[base, base + size)` for committed, private `PAGE_READWRITE` 64 KiB pages

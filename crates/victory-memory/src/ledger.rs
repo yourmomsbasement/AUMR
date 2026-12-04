@@ -183,6 +183,9 @@ pub struct MemoryTrace {
 struct LedgerInner {
     started: Instant,
     live: BTreeMap<u64, AllocationRecord>,
+    /// Disjoint committed `[start, end)` intervals per reservation base, so
+    /// sub-range `MEM_COMMIT`/`MEM_DECOMMIT` and idempotent re-commits stay exact.
+    committed_ranges: BTreeMap<u64, BTreeMap<u64, u64>>,
     /// Layer-level aggregate gauges fed directly from `victory-gpu` live counters
     /// (for subsystems whose individual OS allocations are pooled/driver-owned).
     gauges: BTreeMap<Category, (u64, u64, u64)>, // (reserved, committed, resident)
@@ -197,6 +200,7 @@ impl LedgerInner {
         Self {
             started: Instant::now(),
             live: BTreeMap::new(),
+            committed_ranges: BTreeMap::new(),
             gauges: BTreeMap::new(),
             snapshots: Vec::new(),
             freed_notable: Vec::new(),
@@ -206,6 +210,78 @@ impl LedgerInner {
     fn elapsed_ms(&self) -> u64 {
         self.started.elapsed().as_millis() as u64
     }
+
+    /// Find the reservation base whose `[base, base + reserved)` contains `addr`.
+    fn find_containing_base(&self, addr: u64) -> Option<u64> {
+        let (&base, rec) = self.live.range(..=addr).next_back()?;
+        let span = rec.reserved.max(rec.committed);
+        if addr < base.saturating_add(span) {
+            Some(base)
+        } else {
+            None
+        }
+    }
+}
+
+/// Insert `[start, end)` into a map of disjoint sorted `[s, e)` intervals,
+/// coalescing overlaps/adjacencies, and return the total covered bytes.
+fn insert_interval(ranges: &mut BTreeMap<u64, u64>, mut start: u64, mut end: u64) -> u64 {
+    if start >= end {
+        return ranges.iter().map(|(&s, &e)| e.saturating_sub(s)).sum();
+    }
+    let mut to_remove: Vec<u64> = Vec::new();
+    // Check an immediately preceding or overlapping interval.
+    if let Some((&ps, &pe)) = ranges.range(..=start).next_back()
+        && pe >= start
+    {
+        start = start.min(ps);
+        end = end.max(pe);
+        to_remove.push(ps);
+    }
+    // Check all subsequent overlapping or adjacent intervals.
+    for (&ns, &ne) in ranges.range(start..=end) {
+        end = end.max(ne);
+        to_remove.push(ns);
+    }
+    for k in to_remove {
+        ranges.remove(&k);
+    }
+    ranges.insert(start, end);
+    ranges.iter().map(|(&s, &e)| e.saturating_sub(s)).sum()
+}
+
+/// Subtract `[start, end)` from a map of disjoint sorted `[s, e)` intervals
+/// and return the remaining total covered bytes.
+fn remove_interval(ranges: &mut BTreeMap<u64, u64>, start: u64, end: u64) -> u64 {
+    if start >= end || ranges.is_empty() {
+        return ranges.iter().map(|(&s, &e)| e.saturating_sub(s)).sum();
+    }
+    let mut to_remove: Vec<u64> = Vec::new();
+    let mut to_insert: Vec<(u64, u64)> = Vec::new();
+    if let Some((&ps, &pe)) = ranges.range(..=start).next_back()
+        && pe > start
+    {
+        to_remove.push(ps);
+        if ps < start {
+            to_insert.push((ps, start));
+        }
+        if pe > end {
+            to_insert.push((end, pe));
+        }
+    }
+    for (&ns, &ne) in ranges.range(start..end) {
+        to_remove.push(ns);
+        if ne > end {
+            to_insert.push((end, ne));
+        }
+    }
+    for k in to_remove {
+        ranges.remove(&k);
+    }
+    for (s, e) in to_insert {
+        ranges.insert(s, e);
+    }
+    ranges.iter().map(|(&s, &e)| e.saturating_sub(s)).sum()
 }
 
 /// Thread-safe memory ledger tracking title + layer allocations.
@@ -249,20 +325,118 @@ impl Ledger {
             freed_ms: None,
         };
         inner.live.insert(base, rec);
+        if committed > 0 {
+            let mut ranges = BTreeMap::new();
+            let span = committed.min(reserved.max(committed));
+            ranges.insert(base, base.saturating_add(span));
+            inner.committed_ranges.insert(base, ranges);
+        } else {
+            inner.committed_ranges.remove(&base);
+        }
     }
 
-    /// Update committed bytes for an existing reservation (e.g. `MEM_COMMIT` / `MEM_DECOMMIT`).
-    pub fn update_commit(&self, base: u64, delta_committed: i64) {
+    /// Record a `MEM_COMMIT` of `[addr, addr + len)` inside an existing reservation
+    /// (including sub-ranges where `addr != reservation_base`). Idempotent on re-commits.
+    pub fn record_commit_range(&self, addr: u64, len: u64) {
+        if addr == 0 || len == 0 {
+            return;
+        }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(base) = inner.find_containing_base(addr) else {
+            return;
+        };
+        let limit_end = {
+            let rec = &inner.live[&base];
+            base.saturating_add(rec.reserved.max(rec.committed))
+        };
+        let start = addr.max(base);
+        let end = addr.saturating_add(len).min(limit_end);
+        if start >= end {
+            return;
+        }
+        let total = {
+            let ranges = inner.committed_ranges.entry(base).or_default();
+            insert_interval(ranges, start, end)
+        };
+        if let Some(rec) = inner.live.get_mut(&base) {
+            rec.committed = total.min(rec.reserved.max(total));
+            rec.peak_committed = rec.peak_committed.max(rec.committed);
+        }
+    }
+
+    /// Record a `MEM_DECOMMIT` of `[addr, addr + len)` inside an existing reservation
+    /// (including sub-ranges where `addr != reservation_base`, or `len == 0` for the whole reservation).
+    pub fn record_decommit_range(&self, addr: u64, len: u64) {
+        if addr == 0 {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(base) = inner.find_containing_base(addr) else {
+            return;
+        };
+        let limit_end = {
+            let rec = &inner.live[&base];
+            base.saturating_add(rec.reserved.max(rec.committed))
+        };
+        let start = addr.max(base);
+        let end = if len == 0 {
+            limit_end
+        } else {
+            addr.saturating_add(len).min(limit_end)
+        };
+        if start >= end {
+            return;
+        }
+        let total = if let Some(ranges) = inner.committed_ranges.get_mut(&base) {
+            remove_interval(ranges, start, end)
+        } else if let Some(rec) = inner.live.get(&base) {
+            rec.committed.saturating_sub(end - start)
+        } else {
+            0
+        };
+        if let Some(rec) = inner.live.get_mut(&base) {
+            rec.committed = total;
+            rec.resident = rec.resident.min(rec.committed);
+        }
+    }
+
+    /// Update committed bytes for an existing reservation (e.g. physical section
+    /// page-bitmap commits). Handles both exact reservation bases and sub-addresses.
+    pub fn update_commit(&self, addr: u64, delta_committed: i64) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(base) = inner.find_containing_base(addr) else {
+            return;
+        };
         if let Some(rec) = inner.live.get_mut(&base) {
             if delta_committed >= 0 {
-                rec.committed = rec.committed.saturating_add(delta_committed as u64);
+                let next = rec.committed.saturating_add(delta_committed as u64);
+                rec.committed = if rec.reserved > 0 { next.min(rec.reserved) } else { next };
                 rec.peak_committed = rec.peak_committed.max(rec.committed);
             } else {
                 rec.committed = rec.committed.saturating_sub(delta_committed.unsigned_abs());
                 rec.resident = rec.resident.min(rec.committed);
             }
         }
+    }
+
+    /// Return the reserved span (in bytes) of a live allocation containing `addr`.
+    pub fn reservation_size(&self, addr: u64) -> Option<u64> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let base = inner.find_containing_base(addr)?;
+        let rec = inner.live.get(&base)?;
+        Some(rec.reserved.max(rec.committed))
+    }
+
+    /// Return total committed bytes owned by the **title** (excluding host layer
+    /// allocations and excluding `TitlePhysicalView` aliases of `TitlePhysicalSection`).
+    pub fn title_committed_bytes(&self) -> u64 {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .live
+            .values()
+            .filter(|r| r.owner == Owner::Title && r.category != Category::TitlePhysicalView)
+            .map(|r| r.committed)
+            .sum()
     }
 
     /// Update the sampled resident bytes for an allocation (from `QueryWorkingSetEx`).
@@ -277,6 +451,7 @@ impl Ledger {
     pub fn record_free(&self, base: u64) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let now = inner.elapsed_ms();
+        inner.committed_ranges.remove(&base);
         if let Some(mut rec) = inner.live.remove(&base) {
             rec.freed_ms = Some(now);
             if rec.peak_committed >= (1 << 20) && inner.freed_notable.len() < 4096 {
@@ -702,5 +877,29 @@ mod tests {
             parsed.snapshots[0].categories[&Category::CommandListAllocators].committed,
             512 << 20
         );
+    }
+
+    #[test]
+    fn subrange_commit_decommit_is_idempotent_and_title_used_excludes_layer() {
+        let ledger = Ledger::new();
+        let base = 0x4000_0000u64;
+        let mib = 1u64 << 20;
+        ledger.record_alloc(base, Category::TitleVirtualAlloc, 64 * mib, 0, "title", None);
+        // Sub-range commits + overlapping re-commit must not double-count.
+        ledger.record_commit_range(base + 4 * mib, 8 * mib);
+        ledger.record_commit_range(base + 8 * mib, 8 * mib);
+        ledger.record_commit_range(base + 4 * mib, 8 * mib); // re-commit no-op
+        assert_eq!(ledger.title_committed_bytes(), 12 * mib);
+
+        // Sub-range decommit punches a hole cleanly.
+        ledger.record_decommit_range(base + 6 * mib, 4 * mib);
+        assert_eq!(ledger.title_committed_bytes(), 8 * mib);
+
+        // Layer gauges and aliased physical views must not inflate title_committed_bytes.
+        ledger.set_layer_gauge(Category::ShadowCopies, 512 * mib, 512 * mib, 512 * mib);
+        ledger.record_alloc(0x8000_0000, Category::TitlePhysicalSection, 32 * mib, 16 * mib, "sec", None);
+        ledger.record_alloc(0x9000_0000, Category::TitlePhysicalView, 16 * mib, 16 * mib, "view", Some(1));
+        assert_eq!(ledger.title_committed_bytes(), 24 * mib);
+        assert_eq!(ledger.reservation_size(base + 4 * mib), Some(64 * mib));
     }
 }

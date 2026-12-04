@@ -3301,6 +3301,9 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    // Re-commit any Phase 5 reclaimed pages before kernel-mode I/O (ReadFile / dstorage)
+    // writes into title memory (kernel I/O returns ERROR_NOACCESS instead of invoking VEH).
+    victory_memory::os::ensure_committed_if_reclaimed(at, len);
     // The kernel's write does not fault into the handler.
     materialize(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -3948,6 +3951,14 @@ pub(crate) fn install() {
         {
             return EXCEPTION_CONTINUE_EXECUTION;
         }
+        // Phase 5 cold-reclaimed private pages: restored lock-free in deterministic
+        // VEH order before write-guard or safecopy-fail handling.
+        if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
+            && r.NumberParameters >= 2
+            && victory_memory::os::try_handle_restore_fault(r.ExceptionInformation[1] as u64)
+        {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         if r.ExceptionCode != EXCEPTION_ACCESS_VIOLATION as NTSTATUS
             || r.NumberParameters < 2
             || r.ExceptionInformation[0] != WRITE
@@ -4043,8 +4054,9 @@ pub(crate) fn install() {
         }
     }
     static ONCE: std::sync::Once = std::sync::Once::new();
-    // SAFETY: the handler only touches our guard state and protections.
+    // SAFETY: the handler only touches our guard state, protections, and lock-free restore table.
     ONCE.call_once(|| unsafe {
+        victory_memory::os::set_external_veh_dispatch();
         AddVectoredExceptionHandler(1, Some(on_write));
     });
 }
