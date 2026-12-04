@@ -1,6 +1,6 @@
 # AUMR Progress Statement
 
-**Current HEAD:** `39ab87aa` (branch `work/victory-memory` / `main`)  
+**Current HEAD:** `92c9b251` (branch `work/victory-memory` / `main`)  
 **Reference Test Hardware:** AMD Ryzen 7 9800X3D (8 physical Zen 5 cores, SMT off) · NVIDIA GeForce RTX 5070 Ti (16 GB VRAM) · Windows 11  
 **Verification Standard:** Every kept change requires passing unit tests, paired A/B benchmarks, zero D3D12 device losses, and visual frame capture verification (`VICTORY_CAPTURE_WORLD=1`) confirming zero rendering artifacts.
 
@@ -25,6 +25,10 @@
 - **Direct-table view caching (`DirectReady`):** Cached resolved texture views across list epoch bumps and cached pure-buffer direct UAVs (while keeping texture UAVs on the full path), cutting `tables: direct entries` by **-16% to -27%** (`14.29–16.35 ms → 11.92 ms` on matched slices) and `tables: made before, entries looked at again` by **-8% to -10%**.
 - **Skip `ListViews` invalidation on idle eviction + probe-order hint (`39ab87aa`):** Marked `let_go_idle`-evicted textures (which already proved `Arc::strong_count == 1` and `references == 1`) so `HostTexture::drop` no longer nukes all 8,192 thread-local cached views across worker threads, added a `last_buf` probe-order hint in `make_listed_with`, and cached `kept_raw` on `ListView`. Cut `listed: lookup` by **-14.9%** (`26.07 → 22.44 ms` on matched slices) and pushed non-PGO in-game median to **`32.85 ms` (`30.4 FPS`)**.
 
+### 4. Warning-Free Workspace & Hot-Path Cleanup (`92c9b251`)
+- Fixed all 22 release warnings and 2 diagnostic-profile warnings (`fetch_update` → `try_update`, `drop` on `Copy`, and diagnostic-only dead-code annotations) across `victory-gpu` and `victory-hle` — workspace builds with **0 warnings**.
+- Pruned ~170 lines of superseded legacy fallback branches (`!fast_send` in `host/send.rs` and `!one_lookup` in `draw.rs` / `descriptor/host.rs`) to shrink hot-path code size and I-cache footprint.
+
 ---
 
 ## Measured PGO Progression
@@ -33,14 +37,15 @@
 
 ### Series S Profile (DLSS Quality)
 
-| Metric | PGO-v11 (`763bcb28`) | PGO-v12 (`551b68c4`) | PGO-v13 (`bf6b90bc`) |
-| :--- | :---: | :---: | :---: |
-| Overall `frame_ms_p50` | — | `28.2 ms` | **`27.5 ms`** |
-| Overall `frame_ms_p95` | — | `154.0 ms` | **`55.4 ms`** |
-| In-game best | `29.0 ms` (`34.5 FPS`) | `27.7 ms` (`36.1 FPS`) | **`26.8 ms` (`37.3 FPS`)** |
-| In-game median | `39.0 ms` (`25.6 FPS`) | **`35.7 ms` (`28.0 FPS`)** | `37.05 ms` (`27.0 FPS`, 12w) |
-| `victory-submit` (`prep_med`) | `21.5 ms` | **`17.1 ms`** (min `14.1 ms`) | `19.9 ms` (min `15.1 ms`) |
-| Device losses | `0` | `0` | `0` |
+| Metric | PGO-v11 (`763bcb28`) | PGO-v12 (`551b68c4`) | PGO-v13 (`bf6b90bc`) | PGO-v14 (`92c9b251`) |
+| :--- | :---: | :---: | :---: | :---: |
+| Overall `frame_ms_p50` | — | `28.2 ms` | `27.5 ms` | **`25.7 ms`** |
+| In-game best | `29.0 ms` (`34.5 FPS`) | `27.7 ms` (`36.1 FPS`) | `26.8 ms` (`37.3 FPS`) | **`25.7 ms` (`38.9 FPS`)** |
+| In-game median | `39.0 ms` (`25.6 FPS`) | **`35.7 ms` (`28.0 FPS`)** | `37.05 ms` (`27.0 FPS`) | `36.1 ms` (`27.7 FPS`) |
+| `victory-submit` (`prep_med`) | `21.5 ms` | **`17.1 ms`** (min `14.1 ms`) | `19.9 ms` (min `15.1 ms`) | `17.95 ms` (min `15.8 ms`) |
+| `copies_med` | — | `6.0 ms` | `7.1 ms` | **`5.9 ms`** |
+| Compiler warnings | 22 | 22 | 22 | **`0`** |
+| Device losses | `0` | `0` | `0` | **`0`** |
 
 ### Series X Profile (1440p DLSS Performance)
 
