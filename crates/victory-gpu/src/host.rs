@@ -1565,6 +1565,9 @@ pub(crate) struct HostList {
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
     prelude: OnceLock<Option<Prelude>>,
+    /// True when `prelude` was pre-reset on the background recycle thread
+    /// (`VICTORY_PRERESET_PRELUDE`) and is already open for recording.
+    prelude_open: std::sync::atomic::AtomicBool,
     /// The pipelines the list binds, for reports of slow submissions.
     pipelines: std::sync::Arc<Mutex<std::collections::BTreeSet<String>>>,
     /// What its indirect executions ran, for the report of a removed device.
@@ -5252,6 +5255,7 @@ impl Host {
                 states: Mutex::default(),
                 twins: Mutex::default(),
                 prelude,
+                prelude_open: std::sync::atomic::AtomicBool::new(false),
                 pipelines,
                 #[cfg(feature = "diagnostics")]
                 indirects,
@@ -7100,7 +7104,7 @@ impl Host {
             lists.push(Some(list.cmd_list.clone()));
         }
         if !pending_preludes.is_empty() {
-            if !prelude_has_dup && pending_preludes.len() >= 4 {
+            if !prelude_has_dup && pending_preludes.len() >= 2 {
                 struct SyncPlans(Vec<(usize, usize, PreludePlan)>);
                 // SAFETY: all `HostList` pointers in `SyncPlans` are distinct (checked by
                 // `!prelude_has_dup`), point to live elements of `runs` for the duration of
@@ -7955,6 +7959,22 @@ impl HostList {
                 fail(format_args!("a host command list did not reset ({e})"));
             }
         }
+        if crate::toggled!("VICTORY_PRERESET_PRELUDE")
+            && !self.prelude_open.load(Ordering::Relaxed)
+            && let Some(Some((allocator, list))) = self.prelude.get()
+        {
+            // SAFETY: the list's last submission finished; pre-resetting the
+            // prelude off `victory-submit` skips both Reset() calls at submit time.
+            let ok = unsafe {
+                allocator
+                    .Reset()
+                    .and_then(|()| list.Reset(allocator, None))
+                    .is_ok()
+            };
+            if ok {
+                self.prelude_open.store(true, Ordering::Release);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
     }
@@ -8412,9 +8432,14 @@ impl HostList {
             fail(format_args!("no host list for a state prelude"));
         };
         // SAFETY: the prelude is not executing; the textures are live.
+        let already_open = self.prelude_open.swap(false, Ordering::AcqRel);
         let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
-                list.Reset(allocator, None)?;
+            let opened = if already_open {
+                Ok(())
+            } else {
+                allocator.Reset().and_then(|()| list.Reset(allocator, None))
+            };
+            opened.and_then(|()| {
                 if !plan.aliasing.is_empty() {
                     list.ResourceBarrier(&plan.aliasing);
                 }
@@ -8550,9 +8575,14 @@ impl HostList {
         };
         // SAFETY: the prelude is not executing (every submission is waited
         // for); the textures are live.
+        let already_open = self.prelude_open.swap(false, Ordering::AcqRel);
         let recorded = unsafe {
-            allocator.Reset().and_then(|()| {
-                list.Reset(allocator, None)?;
+            let opened = if already_open {
+                Ok(())
+            } else {
+                allocator.Reset().and_then(|()| list.Reset(allocator, None))
+            };
+            opened.and_then(|()| {
                 if !aliasing.is_empty() {
                     list.ResourceBarrier(&aliasing);
                 }
