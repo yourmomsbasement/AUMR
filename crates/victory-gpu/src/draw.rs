@@ -4618,9 +4618,10 @@ impl State {
         if let Some(view) = host.mirror(index, handle, true) {
             TESTED_DEPTH.set((tested_before.0, false));
             let is_tex = crate::descriptor::host::is_texture_view(&view);
+            let pure_buf = crate::descriptor::host::is_pure_buffer_view(&view);
             let mut cached_bc: Option<Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>> = None;
             let mut buf_epoch = 0u64;
-            if cache_buf && !is_tex {
+            if cache_buf && pure_buf {
                 buf_epoch = crate::descriptor::host::buffer_views_epoch();
                 let bc = crate::descriptor::host::buffer_copy(&view);
                 readable_buffer(list, u.kind, bc.as_ref());
@@ -4799,11 +4800,11 @@ impl State {
                         entries_vec[k_idx].get_or_insert_with(|| match crate::descriptor::view(handle) {
                             Some(view) => {
                                 let vk = view_kind(&view);
-                                if crate::descriptor::host::is_texture_view(&view) {
-                                    FreshEntry::Texture(view, vk)
-                                } else {
+                                if crate::descriptor::host::is_pure_buffer_view(&view) {
                                     let bc = crate::descriptor::host::buffer_copy(&view);
                                     FreshEntry::Buffer(bc, vk)
+                                } else {
+                                    FreshEntry::Texture(view, vk)
                                 }
                             }
                             None => FreshEntry::Empty,
@@ -6164,7 +6165,7 @@ fn readable_listed(
     is_texture: bool,
     cached_buf_copy: &mut Option<Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>,
 ) {
-    if !is_texture {
+    if !is_texture && crate::descriptor::host::is_pure_buffer_view(view) {
         let entry = cached_buf_copy.get_or_insert_with(|| crate::descriptor::host::buffer_copy(view));
         readable_buffer(list, kind, entry.as_ref());
         return;

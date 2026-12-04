@@ -1609,6 +1609,20 @@ pub(crate) fn is_texture_view(view: &View) -> bool {
     }
 }
 
+/// Whether `view` is strictly a buffer view (never a texture SRV, placed
+/// texture, or texture UAV that requires `readable_texture`'s resource state
+/// transitions, depth-twin sync, or `texture_written` tracking).
+pub(crate) fn is_pure_buffer_view(view: &View) -> bool {
+    match view {
+        View::Constant(..) => true,
+        View::Placed(_, resource, _) => resource[0] == 1,
+        View::Shader(r, _) | View::Unordered(r, _, _) => {
+            crate::resource::buffer_bytes(*r as crate::object::This).is_some()
+        }
+        View::Sampler(_) | View::ConsoleSampler(_) => false,
+    }
+}
+
 /// FirstElement is a 64-bit dword index. Only NumElements can be shortened.
 #[derive(Clone, Copy)]
 struct RawRange {
