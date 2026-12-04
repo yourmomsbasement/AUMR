@@ -212,6 +212,15 @@ pub(crate) struct HostHeap {
     textures: Mutex<TextureQueue>,
     /// What `textures` holds, read without its lock ([`QueueMarks`]).
     marks: std::sync::Arc<QueueMarks>,
+    /// Shared monotonic write sequence counter for `TextureQueue` and
+    /// `pending_ops`, so fire-and-forget slot writes assign their final
+    /// `write` number and update `marks` without taking `textures`.
+    next_write: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Decoupled fire-and-forget queue mutations (`WRITE`, `TABLE`, `STALE`)
+    /// drained under `textures` on the next pass/reader lock.
+    pending_ops: Mutex<Vec<QueueOp>>,
+    /// Fast atomic flag indicating `pending_ops` is non-empty.
+    has_pending: std::sync::atomic::AtomicBool,
     /// Per title slot, the frame (plus one; 0: never) in which a draw last
     /// read it through a table, or made a table it lies in (with
     /// [`TABLED_READ`] set if the draw read it). The draw that
@@ -1094,6 +1103,19 @@ impl QueueMarks {
         }
     }
 
+    /// Clears slot `index`'s mark to 0 only if it still equals `expected`,
+    /// preserving any newer pending write that arrived concurrently.
+    fn clear_if(&self, index: u32, expected: u64) {
+        if let Some(mark) = self.0.get(index as usize) {
+            let _ = mark.compare_exchange(
+                expected,
+                0,
+                std::sync::atomic::Ordering::Release,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
+    }
+
     /// The write of slot `index`'s entry (0: none); `None`: not known here
     /// (past the marks), the queue knows.
     fn get(&self, index: u32) -> Option<u64> {
@@ -1194,6 +1216,22 @@ fn waiting_bucket(w: &Waiting) -> u8 {
     }
 }
 
+/// Fire-and-forget mutation buffered in [`HostHeap::pending_ops`] so recording
+/// and sync threads never block behind [`TextureQueue::due_and_census`] or the
+/// texture pass.
+#[derive(Clone, Copy)]
+enum QueueOp {
+    Written { index: u32, frame: u64, due: u64, write: u64, seen: bool },
+    Remove { index: u32 },
+}
+
+/// Whether `WRITE`/`TABLE`/`STALE` queue updates buffer through
+/// [`HostHeap::pending_ops`] instead of taking [`HostHeap::textures`]
+/// (`VICTORY_PENDING_QUEUE=0`: legacy direct locking).
+fn pending_queue_on() -> bool {
+    queue_marks() && crate::toggled!("VICTORY_PENDING_QUEUE")
+}
+
 /// The queue of title slots whose texture view waits to be brought up to
 /// date for shaders that pick textures by index: which are due, and in
 /// which order (no host heap needed, so it is tested without one).
@@ -1209,6 +1247,8 @@ pub(crate) struct TextureQueue {
     n_mapped: u64,
     n_again: u64,
     writes: u64,
+    /// Shared monotonic write sequence counter (same `Arc` as `HostHeap`).
+    next_write: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// Slots held back because the card had no room for the host copy
     /// they need ([`TextureQueue::hold`]), each with the write it was
     /// held as.
@@ -1219,9 +1259,19 @@ pub(crate) struct TextureQueue {
 }
 
 impl TextureQueue {
-    /// An empty queue whose marks are `marks`.
-    fn with_marks(marks: std::sync::Arc<QueueMarks>) -> Self {
-        TextureQueue { marks, ..Default::default() }
+    /// An empty queue whose marks are `marks` and write counter is `next_write`.
+    fn with_marks(
+        marks: std::sync::Arc<QueueMarks>,
+        next_write: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    ) -> Self {
+        TextureQueue { marks, next_write, ..Default::default() }
+    }
+
+    #[inline]
+    fn alloc_write(&mut self) -> u64 {
+        let w = self.next_write.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        self.writes = self.writes.max(w);
+        w
     }
 
     #[inline]
@@ -1246,7 +1296,13 @@ impl TextureQueue {
 
     /// Slot `index` holds `waiting` now.
     fn put(&mut self, index: u32, waiting: Waiting) {
-        self.marks.set(index, waiting.write);
+        self.put_inner(index, waiting, true);
+    }
+
+    fn put_inner(&mut self, index: u32, waiting: Waiting, update_mark: bool) {
+        if update_mark {
+            self.marks.set(index, waiting.write);
+        }
         let new_due = waiting.due;
         self.add_census(&waiting);
         if let Some(prev) = self.slots.insert(index, waiting) {
@@ -1262,10 +1318,16 @@ impl TextureQueue {
 
     /// Slot `index` leaves the queue; whether it was there.
     fn take_out(&mut self, index: u32) -> bool {
+        self.take_out_inner(index, true)
+    }
+
+    fn take_out_inner(&mut self, index: u32, update_mark: bool) -> bool {
         if let Some(prev) = self.slots.remove(&index) {
             self.sub_census(&prev);
             self.by_due.remove(&(prev.due, index));
-            self.marks.set(index, 0);
+            if update_mark {
+                self.marks.set(index, 0);
+            }
             true
         } else {
             false
@@ -1300,9 +1362,28 @@ impl TextureQueue {
         if seen && self.slots.contains_key(&index) {
             return;
         }
-        self.writes += 1;
-        let write = self.writes;
+        let write = self.alloc_write();
         self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
+    }
+
+    /// Applies a pre-numbered [`QueueOp::Written`] drained from `pending_ops`
+    /// without clobbering `marks` (which already carries `write` or a newer op).
+    fn apply_written(&mut self, index: u32, frame: u64, due: u64, write: u64, seen: bool) {
+        if seen && self.slots.contains_key(&index) {
+            return;
+        }
+        self.writes = self.writes.max(write);
+        self.put_inner(
+            index,
+            Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) },
+            false,
+        );
+    }
+
+    /// Applies a [`QueueOp::Remove`] drained from `pending_ops` without
+    /// clobbering `marks`.
+    fn apply_remove(&mut self, index: u32) {
+        self.take_out_inner(index, false);
     }
 
     fn remove(&mut self, index: u32) {
@@ -1443,15 +1524,15 @@ impl Due {
 }
 
 impl TextureQueue {
-    /// The entry of `index` if it is still the write the pass was handed.
-    fn same(&mut self, index: u32, write: u64) -> Option<&mut Waiting> {
-        self.slots.get_mut(&index).filter(|w| w.write == write)
-    }
-
     /// Slot `index` is up to date: out of the queue until written again.
     fn done(&mut self, index: u32, write: u64) {
-        if self.same(index, write).is_some() {
-            self.take_out(index);
+        if let Some(prev) = self.slots.get(&index)
+            && prev.write == write
+        {
+            let prev = self.slots.remove(&index).unwrap();
+            self.sub_census(&prev);
+            self.by_due.remove(&(prev.due, index));
+            self.marks.clear_if(index, write);
         }
     }
 
@@ -1524,8 +1605,7 @@ impl TextureQueue {
     /// written now, whatever was known of it (a pass at work on it does
     /// not take it out).
     fn changed(&mut self, index: u32, frame: u64, due: u64) {
-        self.writes += 1;
-        let write = self.writes;
+        let write = self.alloc_write();
         let due = self.slots.get(&index).map_or(due, |w| w.due.min(due));
         self.put(index, Waiting { due, written: frame, write, looks: 0, mapped: 0, checked: (0, 0, 0, 0, 0) });
     }
@@ -2160,6 +2240,7 @@ impl HostHeap {
             })
             .flatten();
         let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
+        let next_write = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
         let h = HostHeap {
             id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             buffer_sweep: Mutex::default(),
@@ -2188,8 +2269,11 @@ impl HostHeap {
             strides,
             buffers: Slots::new(count as usize),
             changed: Slots::new(count as usize),
-            textures: Mutex::new(TextureQueue::with_marks(marks.clone())),
+            textures: Mutex::new(TextureQueue::with_marks(marks.clone(), next_write.clone())),
             marks,
+            next_write,
+            pending_ops: Mutex::new(Vec::new()),
+            has_pending: std::sync::atomic::AtomicBool::new(false),
             tabled: (0..if sampler { 0 } else { count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
@@ -2325,7 +2409,7 @@ impl HostHeap {
     fn queue(&self, site: usize) -> QueueGuard<'_> {
         use super::queue_site::{DUE, MADE_DUE, STALE};
         use std::sync::atomic::Ordering::Relaxed;
-        let queue = match self.textures.try_lock() {
+        let mut queue = match self.textures.try_lock() {
             Ok(queue) => queue,
             Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
@@ -2335,9 +2419,74 @@ impl HostHeap {
                 queue
             }
         };
+        if self.has_pending.load(std::sync::atomic::Ordering::Acquire) {
+            self.drain_pending(&mut queue);
+        }
         super::QUEUE_LOCK[0][site].fetch_add(1, Relaxed);
         let held = matches!(site, DUE | MADE_DUE | STALE).then(|| (site, std::time::Instant::now()));
         QueueGuard { queue, held }
+    }
+
+    /// Drains buffered fire-and-forget ops from `pending_ops` into `textures`
+    /// while holding `textures` (swaps out the Vec under `pending_ops` in ~10 ns).
+    fn drain_pending(&self, textures: &mut TextureQueue) {
+        let ops = {
+            let mut pending = self.pending_ops.lock().unwrap_or_else(|e| e.into_inner());
+            self.has_pending.store(false, std::sync::atomic::Ordering::Release);
+            std::mem::take(&mut *pending)
+        };
+        for op in ops {
+            match op {
+                QueueOp::Written { index, frame, due, write, seen } => {
+                    textures.apply_written(index, frame, due, write, seen);
+                }
+                QueueOp::Remove { index } => {
+                    textures.apply_remove(index);
+                }
+            }
+        }
+    }
+
+    /// Enqueues a fire-and-forget `Written` op under the tiny `pending_ops` lock,
+    /// assigning its final `write` number and updating `marks` atomically.
+    fn enqueue_written(&self, index: u32, frame: u64, due: u64, seen: bool) {
+        let mut pending = self.pending_ops.lock().unwrap_or_else(|e| e.into_inner());
+        if seen && self.marks.get(index) != Some(0) {
+            return;
+        }
+        let write = self.next_write.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        self.marks.set(index, write);
+        pending.push(QueueOp::Written { index, frame, due, write, seen });
+        self.has_pending.store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Enqueues a fire-and-forget `Remove` op under the tiny `pending_ops` lock;
+    /// returns `true` if the slot was marked queued.
+    fn enqueue_remove(&self, index: u32) -> bool {
+        let mut pending = self.pending_ops.lock().unwrap_or_else(|e| e.into_inner());
+        if self.marks.get(index) == Some(0) {
+            return false;
+        }
+        self.marks.set(index, 0);
+        pending.push(QueueOp::Remove { index });
+        self.has_pending.store(true, std::sync::atomic::Ordering::Release);
+        true
+    }
+
+    /// Enqueues a batch of `Remove` ops under a single `pending_ops` lock.
+    fn enqueue_remove_batch(&self, slots: &[u32]) {
+        let mut pending = self.pending_ops.lock().unwrap_or_else(|e| e.into_inner());
+        let mut any = false;
+        for &slot in slots {
+            if self.marks.get(slot) != Some(0) {
+                self.marks.set(slot, 0);
+                pending.push(QueueOp::Remove { index: slot });
+                any = true;
+            }
+        }
+        if any {
+            self.has_pending.store(true, std::sync::atomic::Ordering::Release);
+        }
     }
 
     /// Whether the queue holds title slot `index`, by its marks
@@ -2487,7 +2636,11 @@ impl HostHeap {
     /// A number that changes when a slot is written or made due anew, and
     /// whether memory was noted since a pass last took the notes.
     pub(crate) fn texture_news(&self) -> (u64, bool) {
-        let writes = self.queue(super::queue_site::OTHER).writes;
+        let writes = if pending_queue_on() {
+            self.next_write.load(std::sync::atomic::Ordering::Relaxed)
+        } else {
+            self.queue(super::queue_site::OTHER).writes
+        };
         let noted = |ranges: &Mutex<Vec<(u64, u64)>>| !ranges.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
         (writes, noted(&REMAPPED) || noted(&PAGE_WRITTEN) || noted(&BAKE_PAGE_WRITTEN))
     }
@@ -3310,9 +3463,15 @@ impl HostHeap {
                     not_taken(super::queue_site::TABLE);
                     return;
                 }
-                let mut textures = self.queue(super::queue_site::TABLE);
-                if textures.take_out(index) {
-                    TABLED_WRITES[1].fetch_add(1, Relaxed);
+                if pending_queue_on() && (index as usize) < self.marks.0.len() {
+                    if self.enqueue_remove(index) {
+                        TABLED_WRITES[1].fetch_add(1, Relaxed);
+                    }
+                } else {
+                    let mut textures = self.queue(super::queue_site::TABLE);
+                    if textures.take_out(index) {
+                        TABLED_WRITES[1].fetch_add(1, Relaxed);
+                    }
                 }
             }
         } else if tabled_out() && reread && self.queued(index) == Some(true) {
@@ -3320,8 +3479,13 @@ impl HostHeap {
             // that read (the title wrote it again, due `TABLED_GRACE` frames
             // on): this draw brought it up to date too. Asked by the marks
             // alone (without them, every read would take the lock).
-            let mut textures = self.queue(super::queue_site::TABLE);
-            if textures.take_out(index) {
+            let removed = if pending_queue_on() && (index as usize) < self.marks.0.len() {
+                self.enqueue_remove(index)
+            } else {
+                let mut textures = self.queue(super::queue_site::TABLE);
+                textures.take_out(index)
+            };
+            if removed {
                 TABLED_WRITES[1].fetch_add(1, Relaxed);
                 TABLED_WRITES[2].fetch_add(1, Relaxed);
             }
@@ -3374,6 +3538,20 @@ impl HostHeap {
         };
         if unchanged_if_queued.is_some() && self.queued(index) == unchanged_if_queued {
             not_taken(super::queue_site::WRITE);
+            return;
+        }
+        if pending_queue_on() && (index as usize) < self.marks.0.len() {
+            if keeps {
+                let due = if lately && !seen {
+                    TABLED_WRITES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    frame + TABLED_GRACE
+                } else {
+                    0
+                };
+                self.enqueue_written(index, frame, due, seen);
+            } else {
+                self.enqueue_remove(index);
+            }
             return;
         }
         let mut textures = self.queue(super::queue_site::WRITE);
@@ -3506,6 +3684,8 @@ impl HostHeap {
             let queued: Vec<u32> = stale.iter().map(|&(slot, _)| slot).filter(|&slot| self.queued(slot) != Some(false)).collect();
             if queued.is_empty() {
                 not_taken(super::queue_site::STALE);
+            } else if pending_queue_on() && queued.iter().all(|&s| (s as usize) < self.marks.0.len()) {
+                self.enqueue_remove_batch(&queued);
             } else {
                 let mut textures = self.queue(super::queue_site::STALE);
                 for slot in queued {
@@ -7466,7 +7646,7 @@ mod tests {
     #[test]
     fn the_texture_queue_marks_what_it_holds() {
         let marks = std::sync::Arc::new(QueueMarks::new(32));
-        let mut q = TextureQueue::with_marks(marks.clone());
+        let mut q = TextureQueue::with_marks(marks.clone(), std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)));
         let write = |q: &TextureQueue, index: u32| q.due(u64::MAX, 100).iter().find(|d| d.0 == index).unwrap().1;
         q.written(1, 1, 0, false);
         q.written(2, 1, 0, false);
