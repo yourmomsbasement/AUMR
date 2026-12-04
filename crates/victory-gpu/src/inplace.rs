@@ -440,6 +440,7 @@ fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> { victory_memory::
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
 pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
     let mut v = views_mut();
+    victory_memory::os::audit::reject_mapping();
     v.sections.retain(|s| s.0 != section);
     // A handle's number given out again: the view was of the section that
     // had it before (it stays mapped: someone may be writing through it).
@@ -452,6 +453,7 @@ pub fn title_memory_section(section: usize, bytes: u64, committed: bool) {
 pub fn title_memory_section_gone(section: usize) {
     let whole = {
         let mut v = views_mut();
+        victory_memory::os::audit::reject_mapping();
         let at = v.whole.iter().position(|w| w.0 == section);
         at.map(|i| v.whole.swap_remove(i).1)
     };
@@ -694,6 +696,7 @@ pub(crate) fn beside(at: usize, len: usize) -> Option<usize> {
     let base = match v.whole.iter().find(|w| w.0 == section) {
         Some(w) => w.1,
         None => {
+            victory_memory::os::audit::reject_mapping();
             let &(_, bytes, _) = v.sections.iter().find(|s| s.0 == section)?;
             // SAFETY: the whole of a section the runtime made; a view the
             // title sees is of it, so its handle is open.

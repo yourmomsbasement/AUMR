@@ -3178,6 +3178,8 @@ struct Deferred {
     /// Buffer ranges refreshed since the last title copy (host copy,
     /// address, bytes): refreshing them again would find the same bytes.
     refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// Diagnostic traps are armed after CPU preparation, before queue execution.
+    gpu_only_audit: std::collections::BTreeSet<(usize, usize)>,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -3250,6 +3252,7 @@ impl Deferred {
         self.kept_resources.clear();
         self.kept_shadows.clear();
         self.kept_shadow_ptrs.clear();
+        self.gpu_only_audit.clear();
         self.bound.clear();
         self.refreshed.clear();
         self.gpu_written.clear();
@@ -7139,6 +7142,10 @@ impl Host {
         split.part(15);
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
+        if victory_memory::dmc::strict_audit() {
+            let ranges: Vec<_> = runs.iter().flat_map(|run| run.deferred().gpu_only_audit.iter().copied().collect::<Vec<_>>()).collect();
+            crate::watch::arm_gpu_only_audit(&ranges);
+        }
         // When it runs on the card, for the timeline.
         #[cfg(feature = "diagnostics")]
         let stamp = stamps::take();
@@ -8723,6 +8730,13 @@ impl HostList {
             deferred
                 .copies
                 .push(Step::Refresh(shadow.clone(), address, len));
+        }
+    }
+
+    /// Keep diagnostic guards across title-write dedup resets and list replays.
+    pub(crate) fn defer_gpu_only_audit(&self, address: usize, len: usize) {
+        if victory_memory::dmc::strict_audit() && len != 0 {
+            self.deferred().gpu_only_audit.insert((address, len));
         }
     }
 
@@ -13758,5 +13772,20 @@ mod upload_tests {
         u.reset();
         u.reset();
         assert!(u.buffer.is_none(), "let go after a recording without uploads");
+    }
+}
+
+#[cfg(test)]
+mod strict_audit_deferred_tests {
+    use super::Deferred;
+
+    #[test]
+    fn strict_audit_ranges_survive_title_writes_until_list_reset() {
+        let mut deferred = Deferred::default();
+        deferred.gpu_only_audit.insert((65536, 65536));
+        deferred.title_written();
+        assert_eq!(deferred.gpu_only_audit.len(), 1);
+        deferred.clear_reuse();
+        assert!(deferred.gpu_only_audit.is_empty());
     }
 }

@@ -22,7 +22,9 @@ is not implemented.
 ## One exception router
 
 Production installs only `victory-gpu::watch::on_write`. Its ordering is:
-safe-copy exit check, `try_handle_restore_fault`, soft/lazy mapping, write guard.
+strict DMC audit, safe-copy exit check, `try_handle_restore_fault`, soft/lazy
+mapping, write guard. The audit runs even before fault profiling and cannot
+return through the safe-copy failure path.
 The test-only router in `os::tests` is not compiled into production.
 
 `try_handle_restore_fault` requires a valid Windows exception record, passed
@@ -36,6 +38,28 @@ A recently restored address is retried only when `VirtualQuery` confirms that
 its current protection permits the actual read/write/execute operation. Mere
 `MEM_COMMIT` status is insufficient: retrying a real protection violation would
 loop forever.
+
+## Strict GPU-only audit
+
+`os::audit::arm` requires mapping, topology activity and watch-protection
+exclusion. The submission path acquires these before expanding aliases and
+changing protections, after CPU preparation and before command queue execution.
+The append-only registry publishes complete immutable ranges with Release/Acquire
+ordering before protection changes. Fault lookup neither initializes the registry
+nor allocates or takes a lock. Failure to register/protect terminates the process;
+a partial arming attempt never proceeds to queue execution.
+
+The handler writes a fixed stack diagnostic and terminates the process. It does
+not restore, rearm, decode/emulate stores or wait for GPU readback. Guarded pages
+remain inaccessible for process lifetime. Watch protection changes skip them;
+the unlocked opening optimization is disabled for strict mode. Kernel-write and
+allocation/protection hooks check under topology activity exclusion. Physical
+remapping is rejected under mapping exclusion once any guard is live; new GPU
+whole-section aliases are rejected under the topology view lock. This conservative
+lifecycle is intentional: there is no safe demand-readback/disarm protocol yet.
+The 64 KiB protection boundary can trap accesses outside the exact GPU byte range.
+See the validation document for diagnostic operation codes and remaining Windows
+execution requirements.
 
 ## Reclaim transaction
 

@@ -3634,13 +3634,6 @@ impl Shadow {
             }
             return;
         }
-        // Strict audit uses the mediated eager lifecycle: no title CPU access
-        // may observe GPU-only data. Experimental skips are bypassed together.
-        if victory_memory::dmc::strict_audit() {
-            self.written.store(true, Ordering::Relaxed);
-            list.defer_gpu_write(self, address as usize, len.min(self.left(address)) as usize);
-            return;
-        }
         let props = self.memory_props();
         if xmem_hints() {
             // Console GPU page tables forbid writes to PAGE_GRAPHICS_READONLY
@@ -3655,6 +3648,7 @@ impl Shadow {
                 && props & (memory_props::GPU_COHERENT | memory_props::GPU_NOCACHE) == 0
             {
                 self.written.store(true, Ordering::Relaxed);
+                list.defer_gpu_only_audit(address as usize, len.min(self.left(address)) as usize);
                 XMEM_SKIPPED[1].fetch_add(len.min(self.left(address)), Ordering::Relaxed);
                 return;
             }
@@ -3682,6 +3676,7 @@ impl Shadow {
             if lazy_wc || (self.card.is_some() && wc_no_back() && self.len >= min_eff) || (self.mapped && !self.window) {
                 self.written.store(true, Ordering::Relaxed);
                 let bytes = len.min(self.left(address));
+                list.defer_gpu_only_audit(address as usize, bytes as usize);
                 if lazy_wc {
                     self.changes_only.store(true, Ordering::Release);
                     LAZY_READBACK_STATS[0].fetch_add(1, Ordering::Relaxed);
@@ -3719,6 +3714,7 @@ impl Shadow {
             self.written.store(true, Ordering::Relaxed);
             let bytes = len.min(self.left(address));
             self.changes_only.store(true, Ordering::Release);
+            list.defer_gpu_only_audit(address as usize, bytes as usize);
             GPU_PATCH_MERGE_STATS[0].fetch_add(1, Ordering::Relaxed);
             GPU_PATCH_MERGE_STATS[1].fetch_add(bytes, Ordering::Relaxed);
             {

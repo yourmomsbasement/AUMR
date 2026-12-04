@@ -36,6 +36,8 @@ were applied to the current AUMR checkout instead.
   pages or dwords. This uses the existing copy prelude instead of a second
   compute dispatch system. Unchanged GPU bytes are preserved, including bytes
   in the same dword as a CPU edit.
+- Strict GPU-only diagnostic read traps, with persistent alias protection,
+  fail-stop VEH precedence and command-list reset/replay tracking.
 - Compiled masked signatures, feature masks, allocation-free replacement guard
   evaluation, and structured trace v2 reports/candidate cost ranking. V1 JSON
   remains readable; `.log` candidates keep the historical parser.
@@ -48,8 +50,9 @@ were applied to the current AUMR checkout instead.
 
 ## Checks executed in this workspace
 
-- 28 portable `victory-memory` tests passed, including concurrent ledger/restore/
-  relay tests, v1/v2 JSON compatibility and partial-byte preservation.
+- 32 portable `victory-memory` tests passed, including concurrent ledger/restore/
+  relay and audit publication tests, alias guard expansion, v1/v2 JSON
+  compatibility and partial-byte preservation.
 - 16 tests against the actual async implementation passed under AddressSanitizer.
   The cancellation use-after-free reproduced on the original source and no
   longer reproduces on the branch. Queue wait/composite isolation regressions pass.
@@ -70,12 +73,39 @@ observational comparison as `shadow`; active skips remain disabled until zero
 mismatches are demonstrated on the game. `VICTORY_REPLACE=0`, lazy readback and
 GPU patch merge remain off by default. Live LZ4 reclamation stays unavailable.
 
-`VICTORY_DMC_STRICT_AUDIT=1` forces mediated eager readback, bypassing experimental
-GPU-only skips. It is a conservative correctness mode, **not** the plan's proposed
-trap for detecting every unmediated guest read. That trap and promotion of active
-skips require a separate Windows validation pass. Optional diff-based patches
-cannot distinguish a CPU store of the same value as its previous snapshot;
-workloads needing that distinction must retain eager coherency.
+`VICTORY_DMC_STRICT_AUDIT=1` now exercises the real GPU-only skip paths and
+arms persistent `PAGE_NOACCESS` guards after submission-time CPU preparation,
+before queue execution. It catches CPU reads (including safe-copy assembly),
+writes and execution through registered title aliases and GPU whole-section
+aliases. It is a fail-stop diagnostic, not an eager-readback reference mode.
+The guard granularity is 64 KiB; adjacent bytes in the same page are also trapped.
+`=0` disables audit recording/protection and preserves the normal runtime paths.
+
+A violation writes `DMC STRICT AUDIT` to stderr and the Windows debug output,
+with address, instruction pointer and operation, then exits with `0xE0444D43`.
+Operations 0/1/8 mean read/write/execute. Operations 16/17/18 identify unsupported
+mapping/protection changes, kernel destinations, and guard setup failures.
+Windows has no write-only protection: CPU writes deliberately stop too. Guards
+persist until process exit; free/protect/commit of guarded pages and subsequent
+physical remapping stop rather than exposing stale bytes. Creating a new GPU
+whole-section alias also stops once guards are active. Busy mapping/kernel-I/O
+exclusion, registry exhaustion or OS protection failure stops before submission.
+These diagnostic stops are not evidence of an unmediated guest read; only a
+read fault with a guest instruction address establishes that finding. Host reads
+may also fault and must be distinguished by their instruction addresses.
+
+Portable tests cover range boundaries/overflow, bounded registry capacity,
+concurrent publication and partial/soft/whole alias expansion. Windows subprocess
+tests cover reads, writes, safe-copy precedence, kernel preflight, remapping,
+protection rejection, failed arming and preservation of guards by write-watch.
+Those subprocess tests are cross-compiled here but have **not run on Windows**.
+On Windows, run `cargo test -p victory-gpu strict_audit_ -- --nocapture` before
+the game audit. Run the game separately with strict mode plus either
+`VICTORY_LAZY_READBACK=1` or `VICTORY_GPU_PATCH_MERGE=1`, recording the first stop.
+Use strict mode off and eager coherency for the visual/performance reference.
+Optional diff-based patches cannot distinguish a CPU store of the same value
+as its previous snapshot; workloads needing that distinction must retain eager
+coherency.
 
 The flat backing directory retains allocated metadata for process lifetime.
 The recycled compressed payload does not exhaust after repeated restores, but
@@ -148,5 +178,5 @@ D3D12 device losses, restore recursion aborts, kernel-read `ERROR_NOACCESS` loop
 and page-state mismatches. Review at least 200 world captures for flashes,
 blowouts, ghosting and tile artifacts. Compare paired median frame time and
 private/working-set peaks; the plan's 25.7 ms and 18–20 GiB figures are targets,
-not results from this branch. Validate lazy/patch paths separately, with strict
-mode as the reference, before using them for normal gameplay.
+not results from this branch. Validate lazy/patch paths separately, with eager
+coherency as the reference, before using them for normal gameplay.

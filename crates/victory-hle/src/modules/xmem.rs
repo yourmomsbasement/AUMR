@@ -95,6 +95,7 @@ pub extern "system" fn XMemVirtualAlloc(
         materialize_for(base as usize, size, Touch::TitleCall);
     }
     let _activity = victory_memory::topology::global().activity();
+    victory_memory::os::audit::reject_access(base as usize, size, 16);
     let (lowest, highest) = address_range(flags);
     let mut requirements = MEM_ADDRESS_REQUIREMENTS {
         LowestStartingAddress: lowest as *mut c_void,
@@ -2713,6 +2714,7 @@ fn materialize_for(at: usize, len: usize, touch: Touch) -> bool {
     if !maybe_lazy(at, len.max(1)) {
         return false;
     }
+    victory_memory::os::audit::reject_access(at, len.max(1), 16);
     let end = at.saturating_add(len.max(1));
     let overlapping = |lazy: &BTreeMap<usize, (usize, Slice)>| -> Vec<usize> {
         lazy.range(..end).rev().take_while(|&(&base, view)| base + view.0 > at).map(|(&base, _)| base).collect()
@@ -2845,6 +2847,8 @@ extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u
     materialize_for(address as usize, size, Touch::TitleCall);
     let _activity = victory_memory::topology::global().activity();
     let len = if size == 0 { victory_memory::ledger().reservation_len(address as u64).unwrap_or(0) as usize } else { size };
+    if size == 0 && len == 0 { victory_memory::os::audit::reject_mapping(); }
+    victory_memory::os::audit::reject_access(address as usize, len.max(1), 16);
     // Restore first so a failed OS free leaves the original logical allocation
     // usable. The exclusion token prevents reclamation until the call returns.
     victory_memory::os::ensure_committed_if_reclaimed(address as usize, len);
@@ -2880,6 +2884,7 @@ extern "system" fn title_virtual_query(address: *const c_void, out: *mut MEMORY_
 /// The title's own `VirtualProtect`, as [`title_virtual_query`].
 extern "system" fn title_virtual_protect(address: *const c_void, size: usize, protect: u32, old: *mut u32) -> BOOL {
     let _activity = victory_memory::topology::global().activity();
+    victory_memory::os::audit::reject_access(address as usize, size, 16);
     victory_memory::os::ensure_committed_if_reclaimed(address as usize, size);
     use windows_sys::Win32::System::Memory::VirtualProtect;
     materialize_for(address as usize, size, Touch::TitleCall);
@@ -2908,7 +2913,7 @@ pub(crate) fn module() -> HleModule {
     HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
-        exports: soft.then_some(asks).into_iter().flatten().chain([
+        exports: (soft || victory_memory::dmc::strict_audit()).then_some(asks).into_iter().flatten().chain([
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),

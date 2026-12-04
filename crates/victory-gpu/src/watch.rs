@@ -1938,6 +1938,9 @@ static FAULTS: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::A
 /// again (another thread is opening it, every view is to be opened, or its
 /// protection could not be changed).
 fn open_unlocked(block: usize) -> bool {
+    // Strict guards share GUARDS with all protection changes. Never briefly
+    // open a PAGE_NOACCESS page in this lock-free optimization.
+    if victory_memory::dmc::strict_audit() { return false; }
     use std::sync::atomic::Ordering::{Relaxed, SeqCst};
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     #[cfg(feature = "diagnostics")]
@@ -3040,6 +3043,7 @@ fn cover(g: &mut Guards, from: usize, to: usize) -> bool {
 /// One that is clean stays so: had the page been written since its copies
 /// took it, [`open`] would have opened it. Whether it is read-only now.
 fn protect_alias(g: &mut Guards, block: usize) -> bool {
+    if victory_memory::audit::find(block * BLOCK, BLOCK).is_some() { return false; }
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     g.alias(block);
     // (After its `ALIASED` bit: a fault that did not see that one is seen
@@ -3101,6 +3105,7 @@ fn protect_alias(g: &mut Guards, block: usize) -> bool {
 fn protect_here(g: &mut Guards, from: usize, to: usize) {
     use windows_sys::Win32::System::Memory::{PAGE_READONLY, PAGE_READWRITE, VirtualProtect};
     let set = |from: usize, to: usize| {
+        if victory_memory::audit::find(from * BLOCK, (to - from) * BLOCK).is_some() { return false; }
         let mut old = 0;
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
@@ -3239,6 +3244,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
         PUBLISHED.clear(block);
     }
     for &block in blocks {
+        if victory_memory::audit::find(block * BLOCK, BLOCK).is_some() { continue; }
         let mut old = 0;
         // SAFETY: a block we made read-only.
         unsafe {
@@ -3294,8 +3300,10 @@ pub struct KernelWrite(usize, usize, #[allow(dead_code)] std::sync::RwLockReadGu
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     // The kernel's write does not fault into the handler.
+    victory_memory::os::audit::reject_access(at, len, 17);
     materialize(at, len);
     let lease = victory_memory::topology::global().activity();
+    victory_memory::os::audit::reject_access(at, len, 17);
     victory_memory::global_page_table().acquire_lease(at as u64, len as u64);
     victory_memory::os::ensure_committed_if_reclaimed(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -3636,6 +3644,7 @@ pub fn title_memory_remapping() -> Remapping {
         }
     }
     let changing = MAPPING.write().unwrap_or_else(|e| e.into_inner());
+    victory_memory::os::audit::reject_mapping();
     CHANGES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     CHANGING.set((true, false));
     Remapping(changing)
@@ -3907,6 +3916,25 @@ pub fn title_memory_made_real(at: usize, len: usize) {
     open(&mut g, at, at.saturating_add(len));
 }
 
+/// Arm only after the submission's CPU refreshes/snapshots and before its
+/// first GPU-only write. Failure to acquire an exclusion is diagnostic failure,
+/// never permission to submit an unguarded range.
+pub(crate) fn arm_gpu_only_audit(ranges: &[(usize, usize)]) {
+    if ranges.is_empty() { return; }
+    install();
+    let _mapping = MAPPING.try_read().unwrap_or_else(|_| victory_memory::os::audit::stop(0, 0, 18));
+    let topology = victory_memory::topology::global();
+    let _activity = topology.try_reclaim().unwrap_or_else(|| victory_memory::os::audit::stop(0, 0, 18));
+    let _guards = guards_timed();
+    let views = topology.views();
+    for &(at, len) in ranges {
+        let range = victory_memory::audit::Range::pages(at, len).unwrap_or_else(|| victory_memory::os::audit::stop(at, 0, 18));
+        for alias in victory_memory::audit::aliases(range, &views) {
+            victory_memory::os::audit::arm(alias);
+        }
+    }
+}
+
 /// Registers the handler that takes writes to guarded blocks, once, ahead
 /// of the crash reporter's.
 pub(crate) fn install() {
@@ -3916,6 +3944,9 @@ pub(crate) fn install() {
         EXCEPTION_POINTERS,
     };
     unsafe extern "system" fn on_write(info: *mut EXCEPTION_POINTERS) -> i32 {
+        // SAFETY: Windows supplied these live exception records. Strict audit
+        // must win over every recovery path, including our safe-copy assembly.
+        unsafe { victory_memory::os::audit::fault(info) };
         let _fault = crate::timeline::span("a fault looked at");
         // SAFETY: the system passes the exception being dispatched.
         let r = unsafe { &*(*info).ExceptionRecord };
@@ -6256,5 +6287,79 @@ mod reclaim_io_tests {
         title_memory_freed(base as usize, bytes);
         // SAFETY: this test's allocation has no remaining users.
         assert_ne!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 0);
+    }
+}
+
+#[cfg(test)]
+mod strict_audit_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{VirtualAlloc, MEM_RESERVE, MEM_COMMIT, PAGE_READWRITE, VirtualQuery, MEMORY_BASIC_INFORMATION, PAGE_NOACCESS};
+
+    // Each case runs in a fresh process: guards deliberately persist, and an
+    // access must terminate instead of unwinding through VEH or returning false.
+    #[test]
+    fn strict_audit_child() {
+        let Ok(case) = std::env::var("VICTORY_TEST_STRICT_CHILD") else { return; };
+        install();
+        if case == "arm_failure" {
+            victory_memory::os::audit::arm(victory_memory::audit::Range::pages(0, BLOCK).unwrap());
+            panic!("arming inaccessible/unallocated memory must stop");
+        }
+        // SAFETY: process-local test allocation; the subprocess owns its lifetime.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), BLOCK, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as *mut u8;
+        assert!(!base.is_null());
+        title_memory_allocated(base as usize, BLOCK);
+        let _busy = (case == "busy").then(|| victory_memory::topology::global().activity());
+        arm_gpu_only_audit(&[(base as usize, BLOCK)]);
+        if case == "watch" {
+            let mut g = guards_timed();
+            protect_here(&mut g, base as usize / BLOCK, base as usize / BLOCK + 1);
+            unguard(&mut g, &[base as usize / BLOCK]);
+            assert!(!open_unlocked(base as usize / BLOCK));
+            // SAFETY: initialized output record and live test allocation.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: query writes only the supplied output record.
+            assert_ne!(unsafe { VirtualQuery(base.cast(), &mut info, size_of_val(&info)) }, 0);
+            assert_eq!(info.Protect, PAGE_NOACCESS);
+            return;
+        }
+        match case.as_str() {
+            "read" => {
+                // SAFETY: intentional access to our guarded allocation exercises VEH.
+                std::hint::black_box(unsafe { base.read_volatile() });
+            }
+            "write" => {
+                // SAFETY: intentional write to our guarded allocation exercises VEH.
+                unsafe { base.write_volatile(1) };
+            }
+            "safe_copy" => {
+                let mut dst = 0u8;
+                // SAFETY: valid one-byte buffers; the production router must stop
+                // before the safe-copy fallback can swallow this audit failure.
+                unsafe { crate::safecopy::copy(&mut dst, base, 1) };
+            }
+            "kernel" => { let _write = kernel_writing(base as usize, 1); }
+            "remap" => { let _mapping = title_memory_remapping(); }
+            "protect" => victory_memory::os::audit::reject_access(base as usize, 1, 16),
+            _ => panic!("unknown test case"),
+        }
+        panic!("strict audit failed to stop {case}");
+    }
+
+    #[test]
+    fn strict_audit_stops_accesses_and_preserves_watch_protection() {
+        for (case, operation) in [("read", Some(0)), ("write", Some(1)), ("safe_copy", Some(0)), ("kernel", Some(17)), ("remap", Some(16)), ("protect", Some(16)), ("arm_failure", Some(18)), ("busy", Some(18)), ("watch", None)] {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "watch::strict_audit_tests::strict_audit_child", "--nocapture"])
+                .env("VICTORY_DMC_STRICT_AUDIT", "1")
+                .env("VICTORY_SAFE_COPY", "1")
+                .env("VICTORY_TEST_STRICT_CHILD", case)
+                .output().unwrap();
+            if let Some(operation) = operation {
+                assert_eq!(output.status.code().map(|c| c as u32), Some(victory_memory::os::audit::EXIT_CODE), "case {case}: {output:?}");
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(stderr.contains(&format!("access={operation} ")), "case {case}: {stderr}");
+            } else { assert!(output.status.success(), "case {case}: {output:?}"); }
+        }
     }
 }
