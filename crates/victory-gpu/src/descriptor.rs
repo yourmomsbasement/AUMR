@@ -467,7 +467,10 @@ pub(crate) fn sync_heaps() {
                         if host.copied_tabled(index, frame) {
                             of_tables.fetch_add(1, Relaxed);
                         } else {
-                            host.mirror(index, start + u64::from(index) * step, false);
+                            let handle = start + u64::from(index) * step;
+                            if host.quick_key_at(index, handle).is_none() {
+                                host.mirror(index, handle, false);
+                            }
                         }
                     }
                 };
@@ -631,7 +634,10 @@ pub(crate) fn sync_heaps() {
                 let chunk = make.chunks(records_a_job).nth(n).unwrap_or_default();
                 let run = || {
                     for &index in chunk {
-                        host.mirror(index, start + u64::from(index) * step, false);
+                        let handle = start + u64::from(index) * step;
+                        if host.quick_key_at(index, handle).is_none() {
+                            host.mirror(index, handle, false);
+                        }
                     }
                 };
                 if batch_sync {
