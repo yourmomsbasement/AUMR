@@ -152,15 +152,8 @@ impl Counters {
 /// The process's memory in bytes: in physical memory, and committed
 /// (private bytes).
 fn process_memory() -> (u64, u64) {
-    use windows_sys::Win32::System::ProcessStatus::{K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
-    let mut c = PROCESS_MEMORY_COUNTERS {
-        cb: size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
-        ..Default::default()
-    };
-    // SAFETY: our own process and a sized structure.
-    unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut c, c.cb) };
-    (c.WorkingSetSize as u64, c.PagefileUsage as u64)
+    let snapshot = victory_memory::os::host_snapshot();
+    (snapshot.working_set_bytes, snapshot.private_bytes)
 }
 
 /// The frame generation line: `per` frames shown for each one rendered.
@@ -175,7 +168,6 @@ fn generated(fps: f64, per: u32) -> String {
 static PAGE: AtomicU8 = AtomicU8::new(0);
 
 /// The MEM page text (Phase 1 ledger top categories: committed / reserved / resident).
-#[cfg(feature = "diagnostics")]
 fn mem_text(host: &Host) -> Vec<String> {
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
     let mb = |bytes: u64| bytes as f64 / (1u64 << 20) as f64;
@@ -330,7 +322,7 @@ impl Panel {
             if !shown().load(Ordering::Relaxed) {
                 PAGE.store(0, Ordering::Relaxed);
                 shown().store(true, Ordering::Relaxed);
-            } else if cfg!(feature = "diagnostics") && PAGE.load(Ordering::Relaxed) == 0 {
+            } else if PAGE.load(Ordering::Relaxed) == 0 {
                 PAGE.store(1, Ordering::Relaxed);
                 self.frames = 0;
             } else {
@@ -361,17 +353,12 @@ impl Panel {
         let c = counters.since(self.before, frames);
         self.before = counters;
         let cost = self.cost.as_secs_f64() * 1e6 / frames;
-        #[cfg(feature = "diagnostics")]
         {
             self.lines = if PAGE.load(Ordering::Relaxed) == 1 {
                 mem_text(host)
             } else {
                 text(&c, elapsed.as_secs_f64() * 1e3 / frames, self.worst, cost, host)
             };
-        }
-        #[cfg(not(feature = "diagnostics"))]
-        {
-            self.lines = text(&c, elapsed.as_secs_f64() * 1e3 / frames, self.worst, cost, host);
         }
         self.changed = true;
         (self.since, self.frames, self.worst) = (now, 0, 0.0);

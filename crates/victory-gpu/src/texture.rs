@@ -296,6 +296,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     if !first && before.is_none() {
         return true;
     }
+    let _audit = victory_memory::dmc::TransferSpan::new(victory_memory::dmc::TransferReason::GpuResourceAliasing,
+        crate::resource::texture_memory(source).map_or(0, |(at, _)| at as u64),
+        through.parts.iter().map(|(f, _)| f.Footprint.RowPitch as u64 * f.Footprint.Height as u64 * f.Footprint.Depth as u64).sum(),
+        (through.parts.len() * 2) as u64, false, false);
     card_writes(list, placed, to, None);
     crate::list::ensure_state(list, placed, COPY_DEST);
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
@@ -1128,6 +1132,7 @@ impl PreludeUpload {
     /// Records the copy of the staging buffer into the host texture on
     /// `list` (the prelude), the host texture in the copy destination state.
     pub(crate) fn record(&self, list: &ID3D12GraphicsCommandList) {
+        let _audit = victory_memory::dmc::TransferSpan::new(victory_memory::dmc::TransferReason::GpuResourceConversion, self.staging.memory as u64, self.staging.bytes, self.staging.footprints.len() as u64, false, false);
         let texture = &self.copy.texture;
         // The staging buffer lives as long as `self.staging`, which the
         // list's steps hold until it is reset.
@@ -1168,6 +1173,7 @@ fn record_upload(
     use std::sync::atomic::Ordering::Relaxed;
     const COPY_DEST: u32 = 0x400;
     use crate::draw::phase;
+    let _audit = victory_memory::dmc::TransferSpan::new(victory_memory::dmc::TransferReason::GpuResourceConversion, staging.memory as u64, staging.bytes, staging.footprints.len() as u64, false, false);
     let from_copy = phase::on() && phase::COPY.get();
     let _timing = from_copy.then(|| phase::span(phase::COPY_RECORD_UPLOAD));
     if from_copy {

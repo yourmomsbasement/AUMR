@@ -129,13 +129,8 @@ pub(crate) fn long_ago(moment: u64, ms: u64, frames: u64) -> bool {
 
 /// Available physical RAM on the host in bytes, from `GlobalMemoryStatusEx`.
 pub(crate) fn available_physical_ram() -> Option<u64> {
-    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
-    // SAFETY: plain data the call fills in.
-    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    // SAFETY: a sized structure.
-    let ok = unsafe { GlobalMemoryStatusEx(&mut m) } != 0;
-    ok.then_some(m.ullAvailPhys)
+    let free = victory_memory::os::host_snapshot().avail_phys;
+    (free != u64::MAX).then_some(free)
 }
 
 /// How long host copies of textures the title fills must have been idle to
@@ -653,9 +648,7 @@ fn sweep() {
     #[cfg(feature = "diagnostics")]
     crate::book::check();
     crate::residency::refresh();
-    if crate::residency::pressured() || alloc_pool_bounded() {
-        trim_spare_chunks();
-    }
+    if alloc_pool_bounded() || crate::residency::pressured() { trim_spare_chunks(); }
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
@@ -727,11 +720,9 @@ pub(crate) fn retire_resources(objects: &mut Vec<ID3D12Resource>) {
 /// in particular. Objects let go while nothing runs wait as well: lists
 /// recorded and not yet sent may name them. `VICTORY_BURY_LAG=0`: not.
 fn bury_lag() -> u64 {
-    static LAG: OnceLock<u64> = OnceLock::new();
-    *LAG.get_or_init(|| {
-        let default = if crate::residency::limited_host_ram() { 16 } else { 64 };
-        std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok()).unwrap_or(default)
-    })
+    static LAG: OnceLock<Option<u64>> = OnceLock::new();
+    LAG.get_or_init(|| std::env::var("VICTORY_BURY_LAG").ok().and_then(|v| v.parse().ok()))
+        .unwrap_or_else(|| crate::residency::policy().budgets().bury_lag_submissions)
 }
 
 /// Settles any in-flight GPU work and immediately drops landed lists and
@@ -2534,7 +2525,7 @@ fn give_uploads(uploads: Vec<(Chunk, u64)>) {
     {
         let mut spare = UPLOAD_SPARE.lock().unwrap_or_else(|e| e.into_inner());
         for (chunk, class) in uploads {
-            freed.extend(spare.give_newest(chunk, class, UPLOAD_SPARE_MOST));
+            freed.extend(spare.give_newest(chunk, class, if crate::residency::policy() == victory_memory::MemoryPolicy::Compatibility { UPLOAD_SPARE_MOST } else { crate::residency::policy().budgets().upload_pool_cap }));
         }
     }
     UPLOAD_STATS[2].fetch_add(freed.len() as u64, Ordering::Relaxed);
@@ -2641,7 +2632,8 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
                 freed.push(chunk);
                 continue;
             }
-            let limit = if keep_freed() && !crate::residency::limited_host_ram() { SPARE_KEPT } else { SPARE_MOST };
+            let limit = if crate::residency::policy() != victory_memory::MemoryPolicy::Compatibility { crate::residency::policy().budgets().spare_scratch_cap }
+                else if keep_freed() && !crate::residency::limited_host_ram() { SPARE_KEPT } else { SPARE_MOST };
             // Kept; past the cap the chunks kept longest go instead (what
             // lists give back now is what they ask for next).
             ALIVE[3].fetch_add(1, Ordering::Relaxed);
@@ -2669,10 +2661,10 @@ fn give_chunks(chunks: Vec<(Chunk, u64)>) {
 /// pressured. Freeing all of them each second (as before) had lists make
 /// some 60 new chunks a second, each waited for, for as long as the
 /// pressure lasted (run listpool-run2, 2026-11-28: the whole session).
-const SPARE_PRESSED: u64 = 64 << 20;
+
 
 /// Drops spare scratch chunks (and lists' uploads) kept idle when host
-/// memory is pressured, down to [`SPARE_PRESSED`]: those not taken for
+/// memory is pressured, down to the active policy budget: those not taken for
 /// [`SPARE_IDLE`] (the ones given last stay), or all of them when the commit
 /// is nearly gone.
 ///
@@ -2681,10 +2673,14 @@ const SPARE_PRESSED: u64 = 64 << 20;
 /// 7 a frame and some 600 waits in 5 s, the translating threads' longest
 /// wait, run retire-batch 2026-11-29.)
 fn trim_spare_chunks() {
+    if crate::residency::policy() == victory_memory::MemoryPolicy::Compatibility { return; }
     let critical = crate::residency::critical_commit();
-    let (floor, idle) = if critical { (0, std::time::Duration::ZERO) } else { (SPARE_PRESSED, SPARE_IDLE) };
+    let budgets = crate::residency::policy().budgets();
+    let idle = if critical { std::time::Duration::ZERO } else { SPARE_IDLE };
+    let upload_floor = if critical { 0 } else { budgets.upload_pool_cap };
+    let floor = if critical { 0 } else { budgets.spare_scratch_cap };
     {
-        let gone = trim_spare(&mut UPLOAD_SPARE.lock().unwrap_or_else(|e| e.into_inner()), floor, idle);
+        let gone = trim_spare(&mut UPLOAD_SPARE.lock().unwrap_or_else(|e| e.into_inner()), upload_floor, idle);
         UPLOAD_STATS[2].fetch_add(gone.len() as u64, Ordering::Relaxed);
         drop(gone);
     }
@@ -4352,6 +4348,7 @@ pub(crate) fn settle_for_present() {
     settle_now(WHY_SYNC);
 }
 pub(crate) fn settle_for_fence() {
+    let _audit = victory_memory::dmc::TransferSpan::new(victory_memory::dmc::TransferReason::ExplicitGuestSynchronization, 0, 0, 0, true, false);
     settle_now(WHY_FENCE);
 }
 
@@ -6022,39 +6019,14 @@ impl Host {
             }
         }
         land::spent(land::stat::CARD, merging);
-        #[cfg(feature = "diagnostics")]
-        {
-            use victory_memory::dmc::{BackingKey, TransferReason, global_relay_audit};
-            let first_backing = pieces.first().map(|(shadow, lo, _, _)| {
-                let addr = shadow.span().0 as usize + *lo;
-                match crate::inplace::cover(addr, 4) {
-                    crate::inplace::Cover::Run(sec, off) => BackingKey { backing_id: sec as u64, offset: off as u64 },
-                    _ => BackingKey { backing_id: 0, offset: (addr & !0xFFFF) as u64 },
-                }
-            });
-            let wc_any = pieces
-                .first()
-                .is_some_and(|(shadow, lo, hi, _)| crate::shadow::is_write_combined_range(shadow.span().0 + *lo as u64, (*hi - *lo) as u64));
-            let merge_ns = merging.elapsed().as_nanos() as u64;
-            let total_ns = gathering.elapsed().as_nanos() as u64;
-            global_relay_audit().record(
-                TransferReason::HostRelayCopy,
-                total,
-                total_ns.saturating_sub(merge_ns),
-                pieces.len() as u64,
-                0,
-                wc_any,
-                first_backing,
-            );
-            global_relay_audit().record(
-                TransferReason::HostMerge,
-                written,
-                merge_ns,
-                0,
-                0,
-                wc_any,
-                first_backing,
-            );
+        for (shadow, lo, hi, _) in &pieces {
+            let addr = shadow.span().0 + *lo as u64;
+            let bytes = (hi - lo) as u64;
+            let transfer_ns = gathering.elapsed().as_nanos().saturating_sub(merging.elapsed().as_nanos());
+            victory_memory::dmc::global_relay_audit().record(
+                victory_memory::dmc::TransferReason::HostRelayCopy, bytes,
+                (transfer_ns * bytes as u128 / total.max(1) as u128).min(u64::MAX as u128) as u64,
+                1, 0, false, Some(victory_memory::topology::global().backing_page(addr)));
         }
         COPY_BACK[1].fetch_add(written, Ordering::Relaxed);
         if let Some(f) = fetch.as_mut() {

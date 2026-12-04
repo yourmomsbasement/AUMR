@@ -45,76 +45,12 @@ fn build() -> [u8; 32] {
     // The view heap's null slot differs by host GPU: a translation cached
     // without the clamp must not be served (`host_settings` below).
     crate::descriptor::host::probe_view_limit();
+    // The translator enumerates its switches at build time. A handwritten list
+    // missed FAST_EXCHANGE and LDS_ORDER, silently reusing incompatible code.
     static FIXED: OnceLock<Vec<u8>> = OnceLock::new();
-    let fixed = FIXED.get_or_init(|| {
-        let limit = victory_shader::emit::loop_limit();
-        if limit != victory_shader::emit::DEFAULT_LOOP_LIMIT {
-            tracing::warn!(
-                limit,
-                "VICTORY_SHADER_LOOP_LIMIT: translated loops stop sooner"
-            );
-        }
-        let mut bytes = env!("VICTORY_TRANSLATOR").as_bytes().to_vec();
-        bytes.extend_from_slice(&limit.to_le_bytes());
-        // Which group barriers wait is part of the translation too.
-        bytes.push(victory_shader::emit::group_sync());
-        // So are the switches that pick the form of a wave64 program:
-        // without them here a run with `VICTORY_WAVE_WIDE=0` was
-        // served the translations an earlier run of the same
-        // executable had cached with the switch unset.
-        for name in [
-            "VICTORY_WAVE_WIDE",
-            "VICTORY_WAVE_DEEP_SKIPS",
-            "VICTORY_WAVE_OWN_BITS",
-            "VICTORY_WAVE_LOCAL",
-            "VICTORY_F16_NEAREST",
-            "VICTORY_FILTER_3D",
-            "VICTORY_HELPER_OWN",
-            "VICTORY_FIRSTLANE_OWN",
-            "VICTORY_FIRST_HALF",
-            "VICTORY_STRICT_JOINS",
-            "VICTORY_MESH_OUTPUT_STRICT",
-            "VICTORY_BVH_FENCES",
-            "VICTORY_BVH_BOUNDS",
-            "VICTORY_THREAD_TICKET",
-            "VICTORY_SHADER_FAST_BITS",
-            "VICTORY_MESH_LAUNCH",
-            "VICTORY_BVH_FAST_MATH",
-        ] {
-            bytes.extend_from_slice(name.as_bytes());
-            bytes.push(b'=');
-            if let Some(value) = std::env::var_os(name) {
-                bytes.extend_from_slice(value.as_encoded_bytes());
-            }
-            bytes.push(0);
-        }
-        // So is whether pixel programs keep the console's early depth test
-        // (`VICTORY_EARLY_DEPTH=1`): only while it is on, so that the
-        // translations cached without it are still served without it.
-        if victory_shader::emit::early_depth() {
-            tracing::info!(
-                "VICTORY_EARLY_DEPTH=1: pixel programs whose console code tests depth before them get the host's early depth-stencil test"
-            );
-            bytes.extend_from_slice(b"VICTORY_EARLY_DEPTH=1");
-            bytes.push(0);
-        }
-        if victory_shader::emit::rayquery::dxr_trace_enabled() {
-            tracing::info!(
-                "VICTORY_DXR_TRACE=1: canonical RDNA2 BVH trace loops lower to hardware DXR 1.1 RayQuery"
-            );
-            bytes.extend_from_slice(b"VICTORY_DXR_TRACE=1");
-            bytes.push(0);
-            if let Some(v) = std::env::var_os("VICTORY_DXR_TRACE_CLOSEST") {
-                bytes.extend_from_slice(b"VICTORY_DXR_TRACE_CLOSEST=");
-                bytes.extend_from_slice(v.as_encoded_bytes());
-                bytes.push(0);
-            }
-        }
-        // And which clean-up passes ran over the translated code.
-        bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
-        bytes
-    });
+    let fixed = FIXED.get_or_init(victory_shader::emit::translation_fingerprint);
     let mut hash = blake3::Hasher::new();
+    hash.update(env!("VICTORY_TRANSLATOR").as_bytes());
     hash.update(fixed);
     for value in victory_shader::emit::host_settings() {
         hash.update(&value.to_le_bytes());

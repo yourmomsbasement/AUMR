@@ -3,6 +3,9 @@
 //!
 //! All `unsafe` code is isolated to [`os`] under `#[cfg(windows)]`.
 
+#![deny(unsafe_op_in_unsafe_fn)]
+#![deny(clippy::undocumented_unsafe_blocks)]
+
 pub mod compress;
 pub mod dmc;
 pub mod ledger;
@@ -12,6 +15,7 @@ pub mod policy;
 pub mod replace;
 pub mod restore;
 pub mod state;
+pub mod topology;
 
 pub use ledger::{
     AllocationRecord, Category, CategorySummary, Ledger, LedgerSnapshot, MemoryTrace, Owner,
@@ -20,6 +24,6 @@ pub use ledger::{
 pub use policy::{MemoryPolicy, PressureLevel, PressureTracker};
 pub use restore::{RestoreStats, RestoreTable, global_restore_table};
 pub use state::{
-    PageEntry, PageState, PageStateMode, PageStateStats, PageTable, ReclaimRejection,
-    ShardedPageTable, global_page_table,
+    FlatPageTable, PageEntry, PageState, PageStateMode, PageStateStats, PageTable,
+    ReclaimRejection, ShardedPageTable, global_page_table,
 };

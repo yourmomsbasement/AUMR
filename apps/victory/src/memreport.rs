@@ -27,7 +27,9 @@ pub(crate) fn run(
             "Phase 7 replacement mode (VICTORY_REPLACE): {}",
             victory_memory::replace::ReplaceMode::from_env().as_str()
         );
-        println!("Registered title replacements: 0 (no real-title entries enabled yet; Phase 7h/7i gated)");
+        println!(
+            "Registered title replacements: 0 (no real-title entries enabled yet; Phase 7h/7i gated)"
+        );
     }
 
     if candidates {
@@ -47,6 +49,28 @@ pub(crate) fn run(
         trace.alias_groups.len()
     );
 
+    if trace.version >= 2 {
+        println!("Restore: {:?}", trace.restore);
+        println!("Page state: {:?}", trace.page_state);
+        for row in &trace.relay {
+            println!(
+                "  {}: {} calls, {}, {} us CPU, {} us waits",
+                row.reason.as_str(),
+                row.calls,
+                fmt_mib(row.bytes),
+                row.cpu_ns / 1000,
+                row.fence_wait_ns / 1000
+            );
+        }
+        if trace.relay_overflow.calls != 0 {
+            println!(
+                "Backing table overflow: {} calls, {} (included in reason totals)",
+                trace.relay_overflow.calls,
+                fmt_mib(trace.relay_overflow.bytes)
+            );
+        }
+    }
+
     if let Some(latest) = trace.snapshots.last() {
         let peak_priv = trace
             .snapshots
@@ -57,7 +81,10 @@ pub(crate) fn run(
         let peak_ws = trace
             .snapshots
             .iter()
-            .map(|s| s.process_peak_working_set_bytes.max(s.process_working_set_bytes))
+            .map(|s| {
+                s.process_peak_working_set_bytes
+                    .max(s.process_working_set_bytes)
+            })
             .max()
             .unwrap_or(0);
 
@@ -101,7 +128,10 @@ pub(crate) fn run(
 
     if !trace.top_allocations.is_empty() {
         println!();
-        println!("Top {} allocations by peak committed:", top.min(trace.top_allocations.len()));
+        println!(
+            "Top {} allocations by peak committed:",
+            top.min(trace.top_allocations.len())
+        );
         println!(
             "{:<18} {:<15} {:>11} {:>11} {:>11} {:>9}  Caller",
             "Base", "Category", "Reserved", "PeakComm", "Resident", "Life(ms)"
@@ -138,7 +168,11 @@ pub(crate) fn run(
                     preview.join(", ")
                 );
             } else {
-                println!("  section {group:#x}: {} views [{}]", bases.len(), preview.join(", "));
+                println!(
+                    "  section {group:#x}: {} views [{}]",
+                    bases.len(),
+                    preview.join(", ")
+                );
             }
         }
     }
@@ -175,6 +209,31 @@ fn run_candidates(log_path: &Path, top: usize) -> Result<()> {
 
     let raw = std::fs::read_to_string(log_path)
         .with_context(|| format!("reading runtime log {}", log_path.display()))?;
+    if log_path.extension().is_none_or(|ext| ext != "log") {
+        let trace = MemoryTrace::from_json(&raw)
+            .map_err(|e| anyhow::anyhow!("parsing {}: {e}", log_path.display()))?;
+        println!(
+            "Structured transfer candidates from {} (totals since process start)",
+            log_path.display()
+        );
+        println!("Backing                  Calls       Bytes        CPU(ms)");
+        let mut backings = trace.top_backings;
+        backings.sort_by_key(|(_, row)| std::cmp::Reverse((row.cpu_ns, row.bytes)));
+        for (key, row) in backings.iter().take(top) {
+            println!(
+                "{:#x}+{:#x}  {:>10}  {:>12}  {:>10.2}",
+                key.backing_id,
+                key.offset,
+                row.calls,
+                fmt_mib(row.bytes),
+                row.cpu_ns as f64 / 1_000_000.0
+            );
+        }
+        println!(
+            "Observed transfer cost only; GPU ownership and replacement safety require review."
+        );
+        return Ok(());
+    }
     let mut by_range: BTreeMap<String, (u64, u32)> = BTreeMap::new();
 
     for line in raw.lines() {
@@ -207,16 +266,18 @@ fn run_candidates(log_path: &Path, top: usize) -> Result<()> {
 
     let mut list: Vec<ReadbackCandidate> = by_range
         .into_iter()
-        .map(|(location, (bytes_per_frame, syncs_per_frame))| ReadbackCandidate {
-            location,
-            bytes_per_frame,
-            syncs_per_frame,
-            input_in_vram: true,
-            output_gpu_only: false, // conservative until Phase 7b confirms consumer
-            small_cpu_return: bytes_per_frame <= 64 * 1024,
-            has_os_or_locks: false,
-            complex_pointers_or_float_sensitive: false,
-        })
+        .map(
+            |(location, (bytes_per_frame, syncs_per_frame))| ReadbackCandidate {
+                location,
+                bytes_per_frame,
+                syncs_per_frame,
+                input_in_vram: true,
+                output_gpu_only: false, // conservative until Phase 7b confirms consumer
+                small_cpu_return: bytes_per_frame <= 64 * 1024,
+                has_os_or_locks: false,
+                complex_pointers_or_float_sensitive: false,
+            },
+        )
         .collect();
     rank_candidates(&mut list);
 

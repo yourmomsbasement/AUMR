@@ -129,6 +129,7 @@ struct Slab {
     start: u64,
     end: u64,
     heap: ID3D12Heap,
+    _reclaim_pin: victory_memory::topology::ReclaimPin,
 }
 
 // SAFETY: D3D12 heaps are free-threaded.
@@ -187,6 +188,7 @@ pub(crate) struct Placed {
     pub(crate) gpu: u64,
     /// Bytes from the buffer's first byte to the title memory's first.
     pub(crate) bias: u64,
+    pub(crate) reclaim_pin: victory_memory::topology::ReclaimPin,
 }
 
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
@@ -199,11 +201,12 @@ pub(crate) fn place_part(device: &ID3D12Device, start: u64, len: u64) -> Result<
     if !private_whole(at as usize, bytes as usize) {
         return Err(None);
     }
+    let reclaim_pin = victory_memory::topology::pin_range(at, bytes);
     let heap = open(device, From::Part(at as usize, bytes as usize)).map_err(Some)?;
     let buffer = place(device, &heap, 0, bytes).map_err(Some)?;
     // SAFETY: a live buffer.
     let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-    Ok(Placed { buffer, heap, gpu, bias: start - at })
+    Ok(Placed { buffer, heap, gpu, bias: start - at, reclaim_pin })
 }
 
 /// Opens the 64 KiB pages that hold title memory `[start, start + len)`
@@ -214,6 +217,7 @@ pub(crate) fn place_in_slab(device: &ID3D12Device, start: u64, len: u64) -> Resu
     let at = start & !(K64 as u64 - 1);
     let end = (start + len.max(1)).next_multiple_of(K64 as u64);
     let bytes = end - at;
+    let reclaim_pin = victory_memory::topology::pin_range(at, bytes);
     let dev_key = device.as_raw() as usize;
     // Try shared 4 MiB slab when the aligned span fits inside one aligned slab.
     let slab_lo = at & !(SLAB_BYTES - 1);
@@ -227,7 +231,7 @@ pub(crate) fn place_in_slab(device: &ID3D12Device, start: u64, len: u64) -> Resu
             let buffer = place(device, &heap, offset, bytes).map_err(Some)?;
             // SAFETY: a live buffer.
             let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-            return Ok(Placed { buffer, heap, gpu, bias: start - at });
+            return Ok(Placed { buffer, heap, gpu, bias: start - at, reclaim_pin });
         }
         let Some((reg_base, reg_end)) = private_region_bounds(at as usize, bytes as usize) else {
             return Err(None);
@@ -237,17 +241,18 @@ pub(crate) fn place_in_slab(device: &ID3D12Device, start: u64, len: u64) -> Resu
         if clamped_lo <= at && end <= clamped_hi {
             let slab_len = clamped_hi - clamped_lo;
             if SLAB_STATS[1].load(Ordering::Relaxed) + slab_len <= most() {
+                let slab_pin = victory_memory::topology::pin_range(clamped_lo, slab_len);
                 let heap = open(device, From::Part(clamped_lo as usize, slab_len as usize)).map_err(Some)?;
                 let offset = at - clamped_lo;
                 let buffer = place(device, &heap, offset, bytes).map_err(Some)?;
-                slabs.push(Slab { device: dev_key, start: clamped_lo, end: clamped_hi, heap: heap.clone() });
+                slabs.push(Slab { _reclaim_pin: slab_pin, device: dev_key, start: clamped_lo, end: clamped_hi, heap: heap.clone() });
                 SLAB_STATS[0].fetch_add(1, Ordering::Relaxed);
                 SLAB_STATS[1].fetch_add(slab_len, Ordering::Relaxed);
                 update_slab_bounds(&slabs);
                 drop(slabs);
                 // SAFETY: a live buffer.
                 let gpu = unsafe { buffer.GetGPUVirtualAddress() } + (start - at);
-                return Ok(Placed { buffer, heap, gpu, bias: start - at });
+                return Ok(Placed { buffer, heap, gpu, bias: start - at, reclaim_pin });
             }
         }
         drop(slabs);
@@ -427,40 +432,9 @@ pub(crate) fn place(device: &ID3D12Device, heap: &ID3D12Heap, offset: u64, size:
 // census needs them to say which view memory is one run of a section (one
 // placed buffer could show it) and which is scattered pages.
 
-struct Views {
-    /// By address: bytes, the section's handle, the offset in it.
-    views: BTreeMap<usize, (usize, usize, u64)>,
-    /// By section and byte offset of a 64 KiB page: the address of that
-    /// page in every view that shows it. A write through one view of a
-    /// page is a write of the bytes every other view shows
-    /// (`crate::watch` guards them all).
-    pages: BTreeMap<(usize, u64), Vec<usize>>,
-    /// Of those, how many are shown more than once.
-    pages_twice: usize,
-    /// Sections by handle: bytes, and whether made committed.
-    sections: Vec<(usize, u64, bool)>,
-    /// Our own view of a whole section, by its handle (0: the host gave
-    /// none), made when first asked for ([`beside`]) and kept.
-    whole: Vec<(usize, usize)>,
-}
-
-/// Read by many threads at once (write faults, landings), changed when the
-/// runtime maps or unmaps.
-static VIEWS: std::sync::RwLock<Views> = std::sync::RwLock::new(Views {
-    views: BTreeMap::new(),
-    pages: BTreeMap::new(),
-    pages_twice: 0,
-    sections: Vec::new(),
-    whole: Vec::new(),
-});
-
-fn views() -> std::sync::RwLockReadGuard<'static, Views> {
-    VIEWS.read().unwrap_or_else(|e| e.into_inner())
-}
-
-fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> {
-    VIEWS.write().unwrap_or_else(|e| e.into_inner())
-}
+type Views = victory_memory::topology::SectionViewMap;
+fn views() -> std::sync::RwLockReadGuard<'static, Views> { victory_memory::topology::global().views() }
+fn views_mut() -> std::sync::RwLockWriteGuard<'static, Views> { victory_memory::topology::global().views_mut() }
 
 /// The runtime made a section of `bytes` for physical pages; `committed`
 /// if with `SEC_COMMIT` (only such a section can be opened as a heap).
@@ -492,16 +466,10 @@ pub fn title_memory_section_gone(section: usize) {
 /// The runtime mapped `[at, at + len)` as a view of `section` from
 /// `offset` on. Call after [`crate::title_memory_remapped`] of the range.
 pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
-    {
-        let mut v = views_mut();
-        v.views.insert(at, (len, section, offset));
-        for k in 0..len.div_ceil(K64) {
-            let shown = v.pages.entry((section, offset + (k * K64) as u64)).or_default();
-            shown.push(at + k * K64);
-            let twice = shown.len() == 2;
-            v.pages_twice += usize::from(twice);
-        }
-    }
+    victory_memory::topology::global().map(at as u64, victory_memory::topology::ViewMapping {
+        len: len as u64, backing_id: section as u64, offset, is_soft: crate::watch::soft().is_some(),
+    });
+    victory_memory::global_page_table().map_alias(at as u64, len as u64, section as u64, offset);
     // This view is writable from now on: a guard over the same bytes at
     // another view must look at them again, and the pages are noted written
     // there (`crate::watch`).
@@ -512,31 +480,8 @@ pub fn title_memory_view(at: usize, len: usize, section: usize, offset: u64) {
 /// the views that touch it are forgotten (the runtime tells again those it
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
-    let mut v = views_mut();
-    if v.views.is_empty() {
-        return;
-    }
-    let end = at.saturating_add(len);
-    let first = v.views.range(..=at).next_back().filter(|(base, view)| *base + view.0 > at).map(|(base, _)| *base);
-    let gone: Vec<usize> = first.into_iter().chain(v.views.range(at.saturating_add(1)..end).map(|(base, _)| *base)).collect();
-    for base in gone {
-        let Some((bytes, section, offset)) = v.views.remove(&base) else {
-            continue;
-        };
-        for k in 0..bytes.div_ceil(K64) {
-            let key = (section, offset + (k * K64) as u64);
-            if let Some(pages) = v.pages.get_mut(&key) {
-                let page = base + k * K64;
-                let before = pages.len();
-                pages.retain(|&shown| shown != page);
-                let after = pages.len();
-                if after == 0 {
-                    v.pages.remove(&key);
-                }
-                v.pages_twice = v.pages_twice.saturating_sub(usize::from(before >= 2 && after < 2));
-            }
-        }
-    }
+    victory_memory::topology::global().unmap(at as u64, len as u64);
+    victory_memory::global_page_table().unregister_range(at as u64, len as u64);
 }
 
 /// The 64 KiB pages of `[start, end)` that the title shows at other

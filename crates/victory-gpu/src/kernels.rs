@@ -3,12 +3,12 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-pub(crate) const REDUCE_ANY_U32_DXIL: &[u8] = include_bytes!("../kernels/reduce_any_u32.dxil");
-pub(crate) const REDUCE_SUM_U32_DXIL: &[u8] = include_bytes!("../kernels/reduce_sum_u32.dxil");
+pub(crate) const REDUCE_ANY_U32_DXIL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/reduce_any_u32.dxil"));
+pub(crate) const REDUCE_SUM_U32_DXIL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/reduce_sum_u32.dxil"));
 pub(crate) const COMPACT_VISIBILITY_DXIL: &[u8] =
-    include_bytes!("../kernels/compact_visibility.dxil");
+    include_bytes!(concat!(env!("OUT_DIR"), "/compact_visibility.dxil"));
 pub(crate) const APPLY_PATCHES_DXIL: &[u8] =
-    include_bytes!("../kernels/apply_patches.dxil");
+    include_bytes!(concat!(env!("OUT_DIR"), "/apply_patches.dxil"));
 
 /// Maximum workgroups per dimension allowed by D3D12 (prevents dispatch truncation).
 pub(crate) const MAX_GROUPS_X: u32 = 65_535;

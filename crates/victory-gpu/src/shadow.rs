@@ -129,7 +129,7 @@ pub(crate) struct Shadow {
     /// as with [`send_changed`] ([`by_address`]).
     changes_only: std::sync::atomic::AtomicBool,
     /// Cached console memory properties ([`memory_props`]) and the
-    /// [`PROPS_GEN`] value when they were read (`0`: not cached yet).
+    /// topology epoch value when they were read (`0`: not cached yet).
     props: AtomicU8,
     props_gen: AtomicU64,
     /// Whether the one-time `VICTORY_WC_NO_BACK` log line was emitted for this copy.
@@ -168,6 +168,7 @@ pub(crate) struct Shadow {
     /// Bytes of [`BY_ADDRESS_CARD_BYTES`] this copy's card side holds (a copy
     /// [`by_address`] put in the card's own memory), given back when it goes.
     by_address_card: u64,
+    _reclaim_pin: victory_memory::topology::ReclaimPin,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -1460,14 +1461,14 @@ pub(crate) fn shadow_elim_on() -> bool {
 }
 
 fn give_back(v: Vec<u8>) {
-    let cap_limit: usize = if shadow_elim_on() { 32 << 20 } else { 512 << 20 };
+    let cap_limit: usize = if shadow_elim_on() { 32 << 20 } else { crate::residency::policy().budgets().snapshot_pool_cap as usize };
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
     let (mut kept, mut total) = (0, 0usize);
     for v in pool.iter().take(snapshots_kept()) {
         total = total.saturating_add(v.capacity());
-        if kept > 0 && total > cap_limit {
+        if total > cap_limit {
             break;
         }
         kept += 1;
@@ -1915,6 +1916,7 @@ fn find_pieces(scans: Vec<(usize, usize, usize, usize, usize)>) -> Vec<Vec<(usiz
         jobs.push(Box::new(move || {
             let mut mine: Found = Vec::with_capacity(group.len());
             for (data, before, start, from, to, which, place) in group {
+                let _audit = victory_memory::dmc::TransferSpan::new(victory_memory::dmc::TransferReason::HostShadowComparison, (start + from) as u64, to.saturating_sub(from) as u64, 0, false, false);
                 let mut pieces = Vec::new();
                 let mut at = from;
                 while at < to {
@@ -2245,159 +2247,23 @@ pub(crate) static ECHO: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// Console memory properties forwarded from `XMemVirtualAlloc` (`xmem.h`
 /// allocation flags and Xbox page protection bits).
-pub mod memory_props {
-    /// `PAGE_WRITECOMBINE` (`0x400`): CPU writes, does not read.
-    pub const WRITE_COMBINED: u8 = 1 << 0;
-    /// `PAGE_GRAPHICS_READONLY` (`0x800`) without `PAGE_GRAPHICS_READWRITE`
-    /// (`0x2000`): console GPU page tables forbid shader/GPU writes.
-    pub const GPU_READONLY: u8 = 1 << 1;
-    /// Committed non-placeholder `PAGE_NOACCESS` (`0x01`): CPU cannot read or
-    /// write until `VirtualProtect` grants access.
-    pub const CPU_NOACCESS: u8 = 1 << 2;
-    /// `XMEM_GPU_OPTIMAL_BANDWIDTH_REQUIRED` (`0x280`) or `_PREFERRED` (`0x380`):
-    /// high-bandwidth GPU-optimal VRAM bank on Xbox Series X|S.
-    pub const GPU_OPTIMAL: u8 = 1 << 3;
-    /// `PAGE_GRAPHICS_COHERENT` (`0x20000`): CPU+GPU coherent memory; GPU
-    /// readbacks must never be skipped.
-    pub const GPU_COHERENT: u8 = 1 << 4;
-    /// `PAGE_GRAPHICS_NOCACHE` (`0x40000`): GPU bypasses L2 so CPU observes
-    /// GPU writes; GPU readbacks must never be skipped.
-    pub const GPU_NOCACHE: u8 = 1 << 5;
-    /// `PAGE_GRAPHICS_READWRITE` (`0x2000`): explicit GPU write permission,
-    /// overriding any enclosing `GPU_READONLY` reservation.
-    pub const GPU_RW: u8 = 1 << 6;
-}
+pub use victory_memory::topology::memory_props;
 
-/// Title memory regions tagged with [`memory_props`], as `(start, end, props)`.
-static MEMORY_PROPS: RwLock<Vec<(u64, u64, u8)>> = RwLock::new(Vec::new());
-
-/// Monotonic generation bumped whenever [`MEMORY_PROPS`] changes so every
-/// [`Shadow`] refreshes its cached `props` lock-free on next access.
-static PROPS_GEN: AtomicU64 = AtomicU64::new(1);
-
-/// Records console memory properties (`memory_props::*`) for `[at, at + len)`.
 pub fn title_memory_properties(at: usize, len: usize, props: u8) {
-    if len == 0 || props == 0 {
-        return;
-    }
-    let (start, end) = (at as u64, at.saturating_add(len) as u64);
-    let mut all = MEMORY_PROPS.write().unwrap_or_else(|e| e.into_inner());
-    // Replace exact-match re-commits or append sub-ranges.
-    if let Some(existing) = all.iter_mut().find(|e| e.0 == start && e.1 == end) {
-        existing.2 |= props;
-        if props & memory_props::GPU_RW != 0 {
-            existing.2 &= !memory_props::GPU_READONLY;
-        }
-    } else {
-        all.push((start, end, props));
-    }
-    PROPS_GEN.fetch_add(1, Ordering::Release);
+    victory_memory::topology::global().set_props(at as u64, len as u64, props);
 }
-
-/// The title asked for `[at, at + len)` write-combined: its CPU writes the
-/// memory and does not read it (reads of such memory are uncached on the
-/// console, the GDK's read-back memory is cacheable).
 pub fn title_memory_write_combined(at: usize, len: usize) {
     title_memory_properties(at, len, memory_props::WRITE_COMBINED);
 }
-
-/// The title changed host/console page protection on `[at, at + len)` via
-/// `VirtualProtect`: downgrade any restriction flags that no longer hold and
-/// propagate any new safety flags so cached `Shadow` properties stay sound.
 pub fn title_memory_protect_changed(at: usize, len: usize, new_protect: u32) {
-    if len == 0 {
-        return;
-    }
-    let (start, end) = (at as u64, at.saturating_add(len) as u64);
-    let mut all = MEMORY_PROPS.write().unwrap_or_else(|e| e.into_inner());
-    let mut changed = false;
-    let host_prot = new_protect & 0xff;
-    let cpu_access_granted = host_prot != 0x01; // != PAGE_NOACCESS
-    let gpu_rw = new_protect & 0x2000 != 0;
-    let gpu_coherent = new_protect & 0x20000 != 0;
-    let gpu_nocache = new_protect & 0x40000 != 0;
-    for entry in all.iter_mut() {
-        if entry.1 <= start || entry.0 >= end {
-            continue;
-        }
-        let before = entry.2;
-        if cpu_access_granted {
-            entry.2 &= !memory_props::CPU_NOACCESS;
-        }
-        if gpu_rw {
-            entry.2 &= !memory_props::GPU_READONLY;
-            entry.2 |= memory_props::GPU_RW;
-        }
-        if gpu_coherent {
-            entry.2 |= memory_props::GPU_COHERENT;
-        }
-        if gpu_nocache {
-            entry.2 |= memory_props::GPU_NOCACHE;
-        }
-        if entry.2 != before {
-            changed = true;
-        }
-    }
-    if changed {
-        PROPS_GEN.fetch_add(1, Ordering::Release);
-    }
+    victory_memory::topology::global().protect_changed(at as u64, len as u64, new_protect);
 }
-
-/// The title let go of `[at, at + len)` (`len` 0: of the allocation at `at`):
-/// tagged console memory regions in it are forgotten.
 pub(crate) fn write_combined_freed(at: usize, len: usize) {
-    let (at, end) = (at as u64, at.saturating_add(len) as u64);
-    let mut all = MEMORY_PROPS.write().unwrap_or_else(|e| e.into_inner());
-    let before = all.len();
-    all.retain(|&(from, to, _)| {
-        if len == 0 {
-            from != at
-        } else {
-            to <= at || from >= end
-        }
-    });
-    if all.len() != before {
-        PROPS_GEN.fetch_add(1, Ordering::Release);
-    }
+    let len = if len == 0 { victory_memory::ledger().reservation_len(at as u64).unwrap_or(0) } else { len as u64 };
+    victory_memory::topology::global().set_props(at as u64, len, 0);
 }
-
-/// Resolves console [`memory_props`] for `[start, start + len)`:
-/// - Restriction/skip bits (`WRITE_COMBINED`, `GPU_READONLY`, `CPU_NOACCESS`,
-///   `GPU_OPTIMAL`) hold only when a region fully encloses `[start, end)`.
-/// - Safety/must-sync bits (`GPU_COHERENT`, `GPU_NOCACHE`, `GPU_RW`) hold
-///   whenever *any* overlapping region sets them, and `GPU_RW` clears
-///   `GPU_READONLY`.
 fn memory_props_of(start: u64, len: u64) -> u8 {
-    let end = start.saturating_add(len);
-    let all = MEMORY_PROPS.read().unwrap_or_else(|e| e.into_inner());
-    let mut enclosing = 0u8;
-    let mut safety = 0u8;
-    for &(from, to, props) in all.iter() {
-        if to <= start || from >= end {
-            continue;
-        }
-        if from <= start && end <= to {
-            enclosing |= props
-                & (memory_props::WRITE_COMBINED
-                    | memory_props::GPU_READONLY
-                    | memory_props::CPU_NOACCESS
-                    | memory_props::GPU_OPTIMAL);
-        }
-        safety |= props & (memory_props::GPU_COHERENT | memory_props::GPU_NOCACHE | memory_props::GPU_RW);
-    }
-    let mut out = enclosing | safety;
-    if out & memory_props::GPU_RW != 0 {
-        out &= !memory_props::GPU_READONLY;
-    }
-    out
-}
-
-/// Whether all of `[start, start + len)` lies in write-combined title memory
-/// that is NOT coherent or GPU-uncached (`PAGE_GRAPHICS_COHERENT` /
-/// `PAGE_GRAPHICS_NOCACHE`).
-#[cfg(feature = "diagnostics")]
-pub(crate) fn is_write_combined_range(start: u64, len: u64) -> bool {
-    is_write_combined(start, len)
+    victory_memory::topology::global().props(start, len)
 }
 
 fn is_write_combined(start: u64, len: u64) -> bool {
@@ -3506,7 +3372,8 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+        let mut idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram())
+            .min(crate::residency::policy().budgets().loose_window_idle_ms);
         if crate::residency::reclaim_on() {
             let cap_ms = match crate::residency::pressure_level() {
                 victory_memory::PressureLevel::Normal => 5_000,
@@ -3655,6 +3522,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.place = Some((placed.heap, placed.bias));
+        shadow._reclaim_pin = placed.reclaim_pin;
         shadow.track_inplace_writes = track_writes;
         shadow
     }
@@ -3685,6 +3553,7 @@ impl Shadow {
         LIVE[1].fetch_add(len, Ordering::Relaxed);
         crate::descriptor::host::invalidate_buffer_list_views();
         Shadow {
+            _reclaim_pin: victory_memory::topology::pin_range(start, len),
             landings: Mutex::default(),
             landing: Default::default(),
             width: Default::default(),
@@ -3765,6 +3634,13 @@ impl Shadow {
             }
             return;
         }
+        // Strict audit uses the mediated eager lifecycle: no title CPU access
+        // may observe GPU-only data. Experimental skips are bypassed together.
+        if victory_memory::dmc::strict_audit() {
+            self.written.store(true, Ordering::Relaxed);
+            list.defer_gpu_write(self, address as usize, len.min(self.left(address)) as usize);
+            return;
+        }
         let props = self.memory_props();
         if xmem_hints() {
             // Console GPU page tables forbid writes to PAGE_GRAPHICS_READONLY
@@ -3807,10 +3683,11 @@ impl Shadow {
                 self.written.store(true, Ordering::Relaxed);
                 let bytes = len.min(self.left(address));
                 if lazy_wc {
+                    self.changes_only.store(true, Ordering::Release);
                     LAZY_READBACK_STATS[0].fetch_add(1, Ordering::Relaxed);
                     LAZY_READBACK_STATS[1].fetch_add(bytes, Ordering::Relaxed);
-                    if victory_memory::PageStateMode::from_env().is_enabled() {
-                        victory_memory::global_page_table().on_gpu_upload(address, bytes);
+                    {
+                        victory_memory::global_page_table().on_gpu_authoritative(address, bytes);
                     }
                     return;
                 }
@@ -3841,10 +3718,11 @@ impl Shadow {
         {
             self.written.store(true, Ordering::Relaxed);
             let bytes = len.min(self.left(address));
+            self.changes_only.store(true, Ordering::Release);
             GPU_PATCH_MERGE_STATS[0].fetch_add(1, Ordering::Relaxed);
             GPU_PATCH_MERGE_STATS[1].fetch_add(bytes, Ordering::Relaxed);
-            if victory_memory::PageStateMode::from_env().is_enabled() {
-                victory_memory::global_page_table().on_gpu_upload(address, bytes);
+            {
+                victory_memory::global_page_table().on_gpu_authoritative(address, bytes);
             }
             return;
         }
@@ -3855,9 +3733,9 @@ impl Shadow {
 
     /// Cached console [`memory_props`] for this copy, automatically refreshed
     /// lock-free whenever `XMemVirtualAlloc` / `VirtualProtect` / `VirtualFree`
-    /// mutates [`MEMORY_PROPS`].
+    /// mutates the address topology.
     pub(crate) fn memory_props(&self) -> u8 {
-        let epoch = PROPS_GEN.load(Ordering::Acquire);
+        let epoch = victory_memory::topology::global().props_epoch.load(Ordering::Acquire);
         if self.props_gen.load(Ordering::Acquire) == epoch {
             return self.props.load(Ordering::Relaxed);
         }
@@ -4097,7 +3975,6 @@ impl Shadow {
     /// never see each other half done. `now` and `title` are scratch
     /// memory. Returns the bytes written to title memory.
     pub(crate) fn relay_merge(&self, at: usize, n: usize, now: &mut Vec<u8>, title: &mut Vec<u8>) -> usize {
-        #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         let start = self.start as usize;
         if self.card.is_some() || n == 0 || at + n > self.len as usize {
@@ -4122,15 +3999,14 @@ impl Shadow {
         // without the lock held here.
         let held = unsafe { std::slice::from_raw_parts_mut(before.as_mut_ptr().add(at), n) };
         let Some(first) = first_difference(now, held) else {
-            #[cfg(feature = "diagnostics")]
-            victory_memory::dmc::global_relay_audit().record(
+                victory_memory::dmc::global_relay_audit().record(
                 victory_memory::dmc::TransferReason::HostShadowComparison,
                 n as u64,
                 started.elapsed().as_nanos() as u64,
                 0,
                 0,
                 is_write_combined((start + at) as u64, n as u64),
-                None,
+                Some(victory_memory::topology::global().backing_page((start + at) as u64)),
             );
             return 0;
         };
@@ -4149,12 +4025,8 @@ impl Shadow {
             return 0;
         }
         let put = put_changed(start + at, &was, title);
-        #[cfg(feature = "diagnostics")]
         {
-            let backing = match crate::inplace::cover(start + at, 4) {
-                crate::inplace::Cover::Run(sec, off) => victory_memory::dmc::BackingKey { backing_id: sec as u64, offset: off as u64 },
-                _ => victory_memory::dmc::BackingKey { backing_id: 0, offset: ((start + at) & !0xFFFF) as u64 },
-            };
+            let backing = victory_memory::topology::global().backing_page((start + at) as u64);
             victory_memory::dmc::global_relay_audit().record(
                 victory_memory::dmc::TransferReason::HostMerge,
                 put as u64,
@@ -4385,6 +4257,7 @@ impl Shadow {
     }
 
     pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
+        let _audit = victory_memory::dmc::TransferSpan::new(victory_memory::dmc::TransferReason::HostMerge, address as u64, len as u64, 0, false, is_write_combined(address as u64, len as u64));
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -5136,7 +5009,14 @@ impl Shadow {
                 // refresh lie apart.
                 let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), n) };
                 let was = crate::host::upcheck::on().then(|| held.to_vec());
-                let runs = if whole { vec![(0, n)] } else { dword_runs(at, held, title, 0) };
+                let runs = if whole { vec![(0, n)] }
+                else if self.changes_only.load(Ordering::Acquire) {
+                    // CopyBufferRegion accepts byte ranges. The upload prelude
+                    // dispatches these exact descriptors without widening them.
+                    victory_memory::dmc::changed_patches(held, title,
+                        victory_memory::topology::global().backing_page(at as u64).backing_id, 0, 0)
+                        .into_iter().map(|p| (p.data_offset as usize, p.length as usize)).collect()
+                } else { dword_runs(at, held, title, 0) };
                 for &(a, len) in &runs {
                     held[a..a + len].copy_from_slice(&title[a..a + len]);
                     self.changed(at - start + a, at - start + a + len);
@@ -5630,6 +5510,7 @@ impl Shadow {
             if lo >= hi || hi > self.len as usize {
                 continue;
             }
+            let _audit = victory_memory::dmc::TransferSpan::new(victory_memory::dmc::TransferReason::HostMerge, (base + lo) as u64, (hi - lo) as u64, 0, false, is_write_combined((base + lo) as u64, (hi - lo) as u64));
             let waiting = std::time::Instant::now();
             let _merging = self.lock_merging_read(base + lo, base + hi);
             crate::land::spent(crate::land::stat::LOCK, waiting);

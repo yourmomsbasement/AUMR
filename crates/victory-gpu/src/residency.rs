@@ -1,27 +1,14 @@
 ﻿//! Host-memory admission for speculative texture work and reusable upload storage.
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 const MIB: u64 = 1 << 20;
 const GIB: u64 = 1 << 30;
-static PRESSURED: AtomicBool = AtomicBool::new(false);
-static HEADROOM: AtomicU64 = AtomicU64::new(u64::MAX);
-
-fn memory_status() -> Option<MEMORYSTATUSEX> {
-    // SAFETY: the API initializes the fields of a correctly sized structure.
-    let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
-    status.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
-    (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status)
-}
-
-// The texture sweep may run for seconds inside a single submitted frame.
-static NEXT_COMMIT_SAMPLE: AtomicU64 = AtomicU64::new(0);
-static AVAILABLE_COMMIT: AtomicU64 = AtomicU64::new(u64::MAX);
 static RETRY_UPLOAD_AT: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn allocation_error(error: &windows::core::Error) {
     if error.code() == windows::Win32::Foundation::E_OUTOFMEMORY {
+        victory_memory::policy::controller().allocation_failed();
         RETRY_UPLOAD_AT.fetch_max(crate::host::coarse_ms().saturating_add(500), Ordering::Relaxed);
     }
 }
@@ -42,18 +29,7 @@ pub(crate) fn upload_refused() -> bool {
     crate::host::coarse_ms() < RETRY_UPLOAD_AT.load(Ordering::Relaxed)
 }
 
-fn sample_commit(now: u64) -> u64 {
-    let next = NEXT_COMMIT_SAMPLE.load(Ordering::Relaxed);
-    if now >= next
-        && NEXT_COMMIT_SAMPLE
-            .compare_exchange(next, now.saturating_add(32), Ordering::Relaxed, Ordering::Relaxed)
-            .is_ok()
-        && let Some((_, commit)) = victory_memory::os::effective_memory_headroom()
-    {
-        AVAILABLE_COMMIT.store(commit, Ordering::Relaxed);
-    }
-    AVAILABLE_COMMIT.load(Ordering::Relaxed)
-}
+fn sample_commit(_now: u64) -> u64 { victory_memory::os::host_snapshot().avail_commit }
 
 fn has_upload_reserve(commit: u64, bake: bool) -> bool {
     // Keep a protective floor against Rust/game OOM aborts without starving
@@ -91,53 +67,12 @@ pub(crate) fn allow_staging_growth(bake: bool) -> bool {
 }
 
 pub(crate) fn limited_host_ram() -> bool {
-    static LIMITED: OnceLock<bool> = OnceLock::new();
-    *LIMITED.get_or_init(|| {
-        let sys_limited = memory_status().is_some_and(|s| s.ullTotalPhys <= 32 * GIB);
-        let job_limited = victory_memory::os::query_job_commit_limit().is_some_and(|cap| cap <= 32 * GIB);
-        sys_limited || job_limited
-    })
+    let snapshot = victory_memory::os::host_snapshot();
+    snapshot.total_phys.min(snapshot.job_limit) <= 32 * GIB
 }
-
-fn encode_policy(p: victory_memory::MemoryPolicy) -> u8 {
-    match p {
-        victory_memory::MemoryPolicy::Performance => 1,
-        victory_memory::MemoryPolicy::Balanced => 2,
-        victory_memory::MemoryPolicy::LowMemory => 3,
-        victory_memory::MemoryPolicy::ExtremeLowMemory => 4,
-        victory_memory::MemoryPolicy::Compatibility => 5,
-    }
-}
-
-fn decode_policy(raw: u8) -> victory_memory::MemoryPolicy {
-    match raw {
-        1 => victory_memory::MemoryPolicy::Performance,
-        3 => victory_memory::MemoryPolicy::LowMemory,
-        4 => victory_memory::MemoryPolicy::ExtremeLowMemory,
-        5 => victory_memory::MemoryPolicy::Compatibility,
-        _ => victory_memory::MemoryPolicy::Balanced,
-    }
-}
-
-static POLICY_RAW: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-/// Phase 5/6 policy (`VICTORY_MEM_POLICY`), updatable live from the F1 menu.
-pub(crate) fn policy() -> victory_memory::MemoryPolicy {
-    let raw = POLICY_RAW.load(Ordering::Relaxed);
-    if raw != 0 {
-        return decode_policy(raw);
-    }
-    let init = victory_memory::MemoryPolicy::from_env();
-    let enc = encode_policy(init);
-    let _ = POLICY_RAW.compare_exchange(0, enc, Ordering::Relaxed, Ordering::Relaxed);
-    decode_policy(POLICY_RAW.load(Ordering::Relaxed))
-}
-
-/// Updates the active memory policy live (called from the F1 settings menu).
+pub(crate) fn policy() -> victory_memory::MemoryPolicy { victory_memory::policy::controller().policy() }
 pub(crate) fn set_policy_str(value: &str) {
-    let pol = victory_memory::MemoryPolicy::parse(value);
-    POLICY_RAW.store(encode_policy(pol), Ordering::Relaxed);
-    tracing::info!(policy = pol.as_str(), "memory policy updated live");
+    victory_memory::policy::controller().set_policy(victory_memory::MemoryPolicy::parse(value));
 }
 
 /// Phase 5/6 reclamation switch (`VICTORY_RECLAIM=1`, default on under `low-memory`
@@ -157,82 +92,19 @@ pub(crate) fn reclaim_on() -> bool {
     }
 }
 
-static PRESSURE_LEVEL: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-pub(crate) fn pressure_level() -> victory_memory::PressureLevel {
-    match PRESSURE_LEVEL.load(Ordering::Relaxed) {
-        1 => victory_memory::PressureLevel::Elevated,
-        2 => victory_memory::PressureLevel::High,
-        3 => victory_memory::PressureLevel::Critical,
-        _ => victory_memory::PressureLevel::Normal,
-    }
-}
-
-fn next_pressure(was: bool, physical: u64, commit: u64) -> bool {
-    if was {
-        physical < 5 * GIB || commit < 6 * GIB
-    } else {
-        physical <= 3 * GIB || commit <= 4 * GIB
-    }
-}
-
-/// Called by the once-per-second submission sweep. A failed sample keeps the last good state.
+pub(crate) fn pressure_level() -> victory_memory::PressureLevel { victory_memory::policy::controller().level() }
 pub(crate) fn refresh() {
-    #[cfg(feature = "diagnostics")]
-    update_memory_ledger();
-    let Some((physical, commit)) = victory_memory::os::effective_memory_headroom() else {
-        return;
-    };
-    let vram = crate::host::host()
-        .and_then(|h| h.video_memory())
-        .map(|[budget, used, ..]| (used, budget));
-    {
-        static TRACKER: OnceLock<std::sync::Mutex<victory_memory::PressureTracker>> = OnceLock::new();
-        let mut t = TRACKER
-            .get_or_init(|| std::sync::Mutex::new(victory_memory::PressureTracker::new(policy())))
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        t.set_policy(policy());
-        let lvl = t.update(physical, commit, vram, std::time::Instant::now());
-        let code = match lvl {
-            victory_memory::PressureLevel::Normal => 0,
-            victory_memory::PressureLevel::Elevated => 1,
-            victory_memory::PressureLevel::High => 2,
-            victory_memory::PressureLevel::Critical => 3,
-        };
-        PRESSURE_LEVEL.store(code, Ordering::Relaxed);
-    }
-    HEADROOM.store(physical.min(commit), Ordering::Relaxed);
-    let was = pressured();
-    let pressure = next_pressure(was, physical, commit);
-    if pressure != was {
-        PRESSURED.store(pressure, Ordering::Relaxed);
-        if pressure {
-            tracing::warn!(
-                pid = std::process::id(),
-                frame = crate::frame::current(),
-                physical_free_mib = physical >> 20,
-                available_commit_mib = commit >> 20,
-                buffer_mirror_span_mib = crate::shadow::live_span_bytes() >> 20,
-                texture_staging_mib = crate::texture::live_staging_bytes() >> 20,
-                spare_scratch_mib = crate::host::ALIVE[4].load(Ordering::Relaxed) >> 20,
-                game_filled_gpu_texture_mib = crate::resource::KINDS[1].load(Ordering::Relaxed) >> 20,
-                "host memory pressure: limiting texture prefetch and idle upload storage"
-            );
-        } else {
-            tracing::info!(physical_free_mib = physical >> 20, available_commit_mib = commit >> 20, "host memory pressure cleared");
-        }
-    }
+    let _ = victory_memory::os::host_snapshot();
+    let vram = crate::host::host().and_then(|h| h.video_memory()).map(|[budget, used, ..]| (used, budget));
+    victory_memory::policy::controller().update_pressure(vram);
+    tick_memory_runtime();
 }
-
 pub(crate) fn headroom() -> Option<u64> {
-    let bytes = HEADROOM.load(Ordering::Relaxed);
-    (bytes != u64::MAX).then_some(bytes)
+    let snapshot = victory_memory::os::host_snapshot();
+    let free = snapshot.avail_phys.min(snapshot.avail_commit);
+    (free != u64::MAX).then_some(free)
 }
-
-pub(crate) fn pressured() -> bool {
-    PRESSURED.load(Ordering::Relaxed)
-}
+pub(crate) fn pressured() -> bool { pressure_level() >= victory_memory::PressureLevel::High }
 
 /// True when OS commit headroom is critically low (< 1.5 GiB) or an allocation
 /// just failed with `E_OUTOFMEMORY`, requiring emergency throttling.
@@ -253,29 +125,11 @@ pub(crate) fn prefetch_limit(bytes: u64, pressure: bool, critical: bool, limited
     }
 }
 
-#[cfg(feature = "diagnostics")]
-fn update_memory_ledger() {
+fn tick_memory_runtime() {
     use victory_memory::Category;
 
-    static SAMPLER_STARTED: OnceLock<()> = OnceLock::new();
-    SAMPLER_STARTED.get_or_init(|| {
-        let _ = std::thread::Builder::new()
-            .name("victory-mem-residency".into())
-            .spawn(|| {
-                loop {
-                    std::thread::sleep(std::time::Duration::from_secs(5));
-                    let ranges = victory_memory::ledger().live_ranges_for_residency();
-                    for (base, size) in ranges {
-                        let res = victory_memory::os::sample_residency_bytes(
-                            base as usize,
-                            size as usize,
-                            65_536,
-                        );
-                        victory_memory::ledger().update_resident(base, res);
-                    }
-                }
-            });
-    });
+    #[cfg(feature = "diagnostics")]
+    tick_diagnostics_sampler();
 
     let ledger = victory_memory::ledger();
     let cmd_alloc = crate::host::LISTS[2].load(Ordering::Relaxed);
@@ -283,8 +137,7 @@ fn update_memory_ledger() {
     let spare_scratch = crate::host::ALIVE[4].load(Ordering::Relaxed);
     let other_uploads = crate::host::ALIVE[7].load(Ordering::Relaxed);
     let active_uploads = scratch_total.saturating_sub(spare_scratch).saturating_add(other_uploads);
-    let [_win_count, win_bytes, ..] = crate::shadow::memory();
-    let shadows = crate::shadow::live_span_bytes().max(win_bytes);
+    let shadows = crate::shadow::live_span_bytes();
     let [tex_pool_mib, staging_pool_mib] = crate::pool::memory();
     let tex_staging = crate::texture::live_staging_bytes().max(staging_pool_mib << 20);
     let tex_cache = crate::resource::KINDS[1].load(Ordering::Relaxed).max(tex_pool_mib << 20);
@@ -296,7 +149,7 @@ fn update_memory_ledger() {
     ledger.set_layer_gauge(Category::TextureStaging, tex_staging, tex_staging, 0);
     ledger.set_layer_gauge(Category::TextureCache, tex_cache, tex_cache, 0);
 
-    let pm = victory_memory::os::query_process_memory().unwrap_or_default();
+    let pm = victory_memory::os::host_snapshot();
     let [vram_budget, vram_used, _, _] = crate::host::host()
         .and_then(|h| h.video_memory())
         .unwrap_or_default();
@@ -313,7 +166,7 @@ fn update_memory_ledger() {
     static TRACE_PATH: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
     static TICKS: AtomicU64 = AtomicU64::new(0);
     let tick = TICKS.fetch_add(1, Ordering::Relaxed);
-    if tick.is_multiple_of(10) {
+    if cfg!(feature = "diagnostics") && tick.is_multiple_of(10) {
         let mode = victory_memory::PageStateMode::from_env();
         if mode.is_enabled() {
             let (events, checks, matches, mismatches, fast_skips) =
@@ -329,7 +182,7 @@ fn update_memory_ledger() {
             );
         }
     }
-    if tick.is_multiple_of(10) && crate::shadow::gpu_patch_merge_on() {
+    if cfg!(feature = "diagnostics") && tick.is_multiple_of(10) && crate::shadow::gpu_patch_merge_on() {
         let ranges = crate::shadow::GPU_PATCH_MERGE_STATS[0].load(Ordering::Relaxed);
         let bytes = crate::shadow::GPU_PATCH_MERGE_STATS[1].load(Ordering::Relaxed);
         tracing::info!(
@@ -338,7 +191,7 @@ fn update_memory_ledger() {
             "Phase 4 DMC GPU patch-merge telemetry"
         );
     }
-    if tick.is_multiple_of(10) && crate::shadow::lazy_readback_on() {
+    if cfg!(feature = "diagnostics") && tick.is_multiple_of(10) && crate::shadow::lazy_readback_on() {
         let ranges = crate::shadow::LAZY_READBACK_STATS[0].load(Ordering::Relaxed);
         let bytes = crate::shadow::LAZY_READBACK_STATS[1].load(Ordering::Relaxed);
         tracing::info!(
@@ -347,7 +200,7 @@ fn update_memory_ledger() {
             "Phase 4 lazy readback telemetry"
         );
     }
-    if tick.is_multiple_of(10) {
+    if cfg!(feature = "diagnostics") && tick.is_multiple_of(10) {
         let rows = victory_memory::dmc::global_relay_audit().snapshot_ranked();
         if !rows.is_empty() {
             for r in rows.iter().take(4) {
@@ -375,7 +228,7 @@ fn update_memory_ledger() {
             }
         }
     }
-    if tick.is_multiple_of(10) && reclaim_on() {
+    if cfg!(feature = "diagnostics") && tick.is_multiple_of(10) && reclaim_on() {
         let (zero_p, lz4_p, restored_p, saved_bytes) =
             victory_memory::global_restore_table().stats.snapshot();
         if zero_p > 0 || lz4_p > 0 || restored_p > 0 {
@@ -446,16 +299,6 @@ mod tests {
     }
 
     #[test]
-    fn either_constraint_enters_pressure_and_both_must_recover() {
-        assert!(next_pressure(false, 12 * GIB, 4 * GIB));
-        assert!(next_pressure(false, 3 * GIB, 16 * GIB));
-        assert!(next_pressure(true, 4 * GIB, 7 * GIB));
-        assert!(next_pressure(true, 6 * GIB, 5 * GIB));
-        assert!(!next_pressure(true, 5 * GIB, 6 * GIB));
-        assert!(!next_pressure(false, 4 * GIB, 5 * GIB));
-    }
-
-    #[test]
     fn prefetch_respects_existing_budgets_and_resumes_after_recovery() {
         assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB), 64 << 20);
         assert_eq!(prefetch_limit(512 << 20, false, false, true, GIB - 1), 512 << 20);
@@ -466,4 +309,28 @@ mod tests {
         assert_eq!(prefetch_limit(512 << 20, true, true, false, 0), 16 << 20);
         assert_eq!(prefetch_limit(192 << 20, false, false, false, 0), 192 << 20);
     }
+}
+
+#[cfg(feature = "diagnostics")]
+fn tick_diagnostics_sampler() {
+    static SAMPLER_STARTED: OnceLock<()> = OnceLock::new();
+    SAMPLER_STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("victory-mem-residency".into())
+            .spawn(|| {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(5));
+                    let ranges = victory_memory::ledger().live_ranges_for_residency();
+                    for (base, size) in ranges {
+                        let res = victory_memory::os::sample_residency_bytes(
+                            base as usize,
+                            size as usize,
+                            65_536,
+                        );
+                        victory_memory::ledger().update_resident(base, res);
+                    }
+                }
+            });
+    });
+
 }

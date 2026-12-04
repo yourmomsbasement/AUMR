@@ -1518,6 +1518,7 @@ mod dump {
             for &(n, _) in &self.arenas {
                 let buffer = &self.copies[n].buffer;
                 let Some((to, data)) = host.shared_buffer(ARENA) else { break };
+                let _audit = victory_memory::dmc::TransferSpan::new(victory_memory::dmc::TransferReason::GpuResourceAliasing, self.copies[n].span().0, ARENA, 1, false, false);
                 // SAFETY: an open list; live buffers of those sizes. The list
                 // has not used the arena yet.
                 unsafe {

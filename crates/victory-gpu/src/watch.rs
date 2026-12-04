@@ -382,7 +382,7 @@ impl Journal {
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
         PAGE_MAX_WRITE[page & PAGE_MAX_MASK].fetch_max(now, std::sync::atomic::Ordering::Release);
         GLOBAL_MAX_WRITE.fetch_max(now, std::sync::atomic::Ordering::Release);
-        if victory_memory::PageStateMode::from_env().is_enabled() {
+        {
             victory_memory::global_page_table().on_cpu_write_page(
                 page as u64,
                 now,
@@ -1426,17 +1426,9 @@ pub(crate) fn writes(start: usize, end: usize, guarded: bool) -> Option<(u64, Ve
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     let of = |j: &Journal| -> Vec<(usize, u64)> {
         let mode = victory_memory::PageStateMode::from_env();
-        if mode == victory_memory::PageStateMode::Active
-            && !victory_memory::global_page_table().any_written_since(first as u64, last as u64, 0)
-        {
-            victory_memory::global_page_table()
-                .stats
-                .fast_skips
-                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            return Vec::new();
-        }
+        // Active mode remains observational until the Windows visual gate passes.
         let out: Vec<(usize, u64)> = j.written_range(first, last);
-        if mode == victory_memory::PageStateMode::Shadow {
+        if mode.is_enabled() {
             victory_memory::global_page_table().shadow_check(
                 first as u64,
                 last as u64,
@@ -2213,7 +2205,7 @@ fn placeholder(block: usize) -> bool {
 /// The runtime gave the title memory at `[at, at + len)`, allocated or
 /// committed: what was known of holes there is asked again.
 pub fn title_memory_allocated(at: usize, len: usize) {
-    if len != 0 && victory_memory::PageStateMode::from_env().is_enabled() {
+    if len != 0 {
         victory_memory::global_page_table().register_range(at as u64, len as u64, false);
     }
     if len == 0 || !known_holes() {
@@ -3292,7 +3284,7 @@ pub fn writing(at: usize, len: usize) {
 
 /// The kernel writes title memory `[at, at + len)` until what this returns
 /// is dropped ([`kernel_writing`]).
-pub struct KernelWrite(usize, usize);
+pub struct KernelWrite(usize, usize, #[allow(dead_code)] std::sync::RwLockReadGuard<'static, ()>);
 
 /// The runtime is about to have the kernel write title memory
 /// `[at, at + len)` (a file read): its guarded blocks are opened, as by
@@ -3303,6 +3295,9 @@ pub struct KernelWrite(usize, usize);
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
     // The kernel's write does not fault into the handler.
     materialize(at, len);
+    let lease = victory_memory::topology::global().activity();
+    victory_memory::global_page_table().acquire_lease(at as u64, len as u64);
+    victory_memory::os::ensure_committed_if_reclaimed(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
     {
         let mut g = guards_timed();
@@ -3320,11 +3315,12 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
         }
     }
     crate::descriptor::host::remapped(at, len);
-    KernelWrite(first, if len == 0 { first } else { last })
+    KernelWrite(first, if len == 0 { first } else { last }, lease)
 }
 
 impl Drop for KernelWrite {
     fn drop(&mut self) {
+        victory_memory::global_page_table().release_lease((self.0 * BLOCK) as u64, ((self.1 - self.0) * BLOCK) as u64);
         if self.0 == self.1 {
             return;
         }
@@ -3935,6 +3931,11 @@ pub(crate) fn install() {
             unsafe { (*context).Rip = exit as u64 };
             EXCEPTION_CONTINUE_EXECUTION
         };
+        // SAFETY: the system supplies valid exception records. Restore precedes
+        // soft views and write guards; this is the only registered memory router.
+        if unsafe { victory_memory::os::try_handle_restore_fault(info) } == EXCEPTION_CONTINUE_EXECUTION {
+            return EXCEPTION_CONTINUE_EXECUTION;
+        }
         // Memory the runtime mapped lazily: mapped now, and the access is
         // made again (any access, the title's or ours).
         if r.ExceptionCode == EXCEPTION_ACCESS_VIOLATION as NTSTATUS
@@ -5970,7 +5971,7 @@ mod many_askers_tests {
         super::title_memory_allocated(at, PAGE);
         assert!(!super::published(at, end));
         let (_, all) = ask(fifth);
-        assert_eq!(all, []);
+        assert!(all.is_empty());
         // A reservation of the ordinary kind is no placeholder.
         let plain = unsafe { VirtualAlloc(std::ptr::null(), PAGE, MEM_RESERVE, PAGE_NOACCESS) } as usize;
         assert!(!super::placeholder(plain / PAGE));
@@ -6216,5 +6217,44 @@ mod many_askers_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod reclaim_io_tests {
+    use super::*;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, MEM_RELEASE, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualQuery, MEMORY_BASIC_INFORMATION};
+
+    #[test]
+    fn kernel_destination_is_restored_and_excluded_until_guard_drops() {
+        install();
+        let bytes = 65536;
+        // SAFETY: creates a private test allocation, released below after all users finish.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!base.is_null());
+        title_memory_allocated(base as usize, bytes);
+        {
+            let topology = victory_memory::topology::global();
+            let exclusive = loop {
+                if let Some(g) = topology.try_reclaim() { break g; }
+                std::thread::yield_now();
+            };
+            // SAFETY: complete private zero page, exclusively owned; router installed.
+            assert!(unsafe { victory_memory::os::reclaim_private_page(base as usize, PAGE_READWRITE, victory_memory::os::ReclaimMode::ZeroOnly) });
+            drop(exclusive);
+        }
+        {
+            let _destination = kernel_writing(base as usize, bytes);
+            assert!(victory_memory::topology::global().try_reclaim().is_none());
+            // SAFETY: sized, valid output; this verifies commit without causing a user-mode fault.
+            let mut info: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            // SAFETY: VirtualQuery only inspects the address and writes to our output.
+            assert_ne!(unsafe { VirtualQuery(base, &mut info, size_of_val(&info)) }, 0);
+            assert_eq!(info.State, MEM_COMMIT);
+        }
+        victory_memory::global_restore_table().forget_range(base as u64, bytes as u64);
+        title_memory_freed(base as usize, bytes);
+        // SAFETY: this test's allocation has no remaining users.
+        assert_ne!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 0);
     }
 }

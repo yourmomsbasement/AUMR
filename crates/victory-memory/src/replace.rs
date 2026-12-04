@@ -7,7 +7,6 @@
 
 #![forbid(unsafe_code)]
 
-use std::collections::BTreeSet;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -28,16 +27,18 @@ pub enum ReplaceMode {
 impl ReplaceMode {
     pub fn from_env() -> Self {
         static MODE: OnceLock<ReplaceMode> = OnceLock::new();
-        *MODE.get_or_init(|| match std::env::var("VICTORY_REPLACE")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "strict" => Self::Strict,
-            "diff" | "differential" => Self::Differential,
-            "1" | "on" | "perf" | "performance" => Self::Performance,
-            _ => Self::Reference,
+        *MODE.get_or_init(|| {
+            match std::env::var("VICTORY_REPLACE")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "strict" => Self::Strict,
+                "diff" | "differential" => Self::Differential,
+                "1" | "on" | "perf" | "performance" => Self::Performance,
+                _ => Self::Reference,
+            }
         })
     }
 
@@ -74,11 +75,11 @@ pub struct ReplacementEntry {
     pub build: String,
     pub rva: u64,
     /// Optional masked hex prologue bytes (`"48 89 5C 24 ?? 57"`).
-    pub signature: Option<String>,
+    pub signature: Option<CompiledSignature>,
     pub kind: ReplacementKind,
     pub min_elements: u32,
     /// Required host D3D12 capabilities (e.g. `ExecuteIndirectCount`).
-    pub requires: Vec<String>,
+    pub requires: HostFeatureMask,
     pub completion: CompletionMode,
     pub enabled: bool,
     pub validation_version: u32,
@@ -93,7 +94,7 @@ pub struct CallGuardContext<'a> {
     pub build: &'a str,
     pub rva: u64,
     pub prologue_bytes: &'a [u8],
-    pub supported_features: &'a BTreeSet<String>,
+    pub supported_features: HostFeatureMask,
     pub elements: u32,
 }
 
@@ -106,36 +107,85 @@ pub enum GuardFailure {
     ModuleMismatch,
     RvaMismatch,
     SignatureMismatch,
-    MissingFeature(String),
+    MissingFeature(HostFeatureMask),
     BelowMinElements { elements: u32, min: u32 },
     UnmodelledSideEffects,
     GpuOnlyDisallowedInStrictMode,
     GpuOnlyRequiresIsland,
 }
 
-/// Verify a masked hex byte signature (e.g. `"48 89 5C ?? 57"`) against `bytes`.
-pub fn matches_signature(pattern: &str, bytes: &[u8]) -> bool {
-    let tokens: Vec<&str> = pattern.split_ascii_whitespace().collect();
-    if tokens.is_empty() || bytes.len() < tokens.len() {
-        return false;
-    }
-    for (tok, &actual) in tokens.iter().zip(bytes.iter()) {
-        if *tok == "??" || *tok == "?" {
-            continue;
-        }
-        let Ok(expected) = u8::from_str_radix(tok, 16) else {
-            return false;
+/// Signature parsed once while registering an entry, never on dispatch.
+#[derive(Clone, Debug)]
+pub struct CompiledSignature {
+    bytes: [u8; 32],
+    mask: u32,
+    len: u8,
+}
+impl CompiledSignature {
+    pub fn parse(pattern: &str) -> Result<Self, &'static str> {
+        let mut out = Self {
+            bytes: [0; 32],
+            mask: 0,
+            len: 0,
         };
-        if actual != expected {
-            return false;
+        for token in pattern.split_ascii_whitespace() {
+            let i = out.len as usize;
+            if i == 32 {
+                return Err("signature exceeds 32 bytes");
+            }
+            if token != "?" && token != "??" {
+                if token.len() != 2 || !token.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err("expected a byte or wildcard");
+                }
+                out.bytes[i] =
+                    u8::from_str_radix(token, 16).map_err(|_| "invalid signature byte")?;
+                out.mask |= 1 << i;
+            }
+            out.len += 1;
         }
+        if out.len == 0 {
+            return Err("empty signature");
+        }
+        Ok(out)
     }
-    true
+    pub fn matches(&self, bytes: &[u8]) -> bool {
+        bytes.len() >= self.len as usize
+            && (0..self.len as usize)
+                .all(|i| self.mask & (1 << i) == 0 || bytes[i] == self.bytes[i])
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct HostFeatureMask(pub u32);
+impl HostFeatureMask {
+    pub const EXECUTE_INDIRECT_COUNT: Self = Self(1);
+    pub const WAVE64: Self = Self(2);
+    pub const ROV: Self = Self(4);
+    pub fn contains(self, required: Self) -> bool {
+        self.0 & required.0 == required.0
+    }
+    /// Configuration boundary: unknown features reject registration rather than
+    /// accidentally weakening a guard.
+    pub fn parse(names: &[&str]) -> Result<Self, &'static str> {
+        let mut bits = 0;
+        for name in names {
+            bits |= match *name {
+                "ExecuteIndirectCount" => Self::EXECUTE_INDIRECT_COUNT.0,
+                "Wave64" => Self::WAVE64.0,
+                "ROV" => Self::ROV.0,
+                _ => return Err("unknown host feature"),
+            };
+        }
+        Ok(Self(bits))
+    }
 }
 
 /// Check every Phase 7c/7d guard before hooking or dispatching `entry`.
 /// Any failure means fall back cleanly to the original CPU routine before side effects.
-pub fn verify_guards(entry: &ReplacementEntry, ctx: &CallGuardContext<'_>) -> Result<CompletionMode, GuardFailure> {
+pub fn verify_guards(
+    entry: &ReplacementEntry,
+    ctx: &CallGuardContext<'_>,
+) -> Result<CompletionMode, GuardFailure> {
     if ctx.mode == ReplaceMode::Reference {
         return Err(GuardFailure::ModeDisabled);
     }
@@ -155,14 +205,14 @@ pub fn verify_guards(entry: &ReplacementEntry, ctx: &CallGuardContext<'_>) -> Re
         return Err(GuardFailure::UnmodelledSideEffects);
     }
     if let Some(sig) = &entry.signature
-        && !matches_signature(sig, ctx.prologue_bytes)
+        && !sig.matches(ctx.prologue_bytes)
     {
         return Err(GuardFailure::SignatureMismatch);
     }
-    for feat in &entry.requires {
-        if !ctx.supported_features.contains(feat) {
-            return Err(GuardFailure::MissingFeature(feat.clone()));
-        }
+    if !ctx.supported_features.contains(entry.requires) {
+        return Err(GuardFailure::MissingFeature(HostFeatureMask(
+            entry.requires.0 & !ctx.supported_features.0,
+        )));
     }
     if ctx.elements == 0 || ctx.elements < entry.min_elements {
         return Err(GuardFailure::BelowMinElements {
@@ -196,7 +246,8 @@ impl ReplacementStats {
     pub fn record_gpu(&self, bytes_avoided: u64, saved_ns: u64) {
         self.calls.fetch_add(1, Ordering::Relaxed);
         self.gpu_taken.fetch_add(1, Ordering::Relaxed);
-        self.readback_bytes_avoided.fetch_add(bytes_avoided, Ordering::Relaxed);
+        self.readback_bytes_avoided
+            .fetch_add(bytes_avoided, Ordering::Relaxed);
         self.saved_ns.fetch_add(saved_ns, Ordering::Relaxed);
     }
 
@@ -278,10 +329,10 @@ mod tests {
             module: "game_scarlett_master.exe".into(),
             build: "blake3:deadbeef".into(),
             rva: 0x4da33f0,
-            signature: Some("48 89 5C 24 ?? 57".into()),
+            signature: Some(CompiledSignature::parse("48 89 5C 24 ?? 57").unwrap()),
             kind: ReplacementKind::Island,
             min_elements: 4096,
-            requires: vec!["ExecuteIndirectCount".into()],
+            requires: HostFeatureMask::EXECUTE_INDIRECT_COUNT,
             completion: CompletionMode::GpuOnly,
             enabled: true,
             validation_version: 1,
@@ -292,7 +343,7 @@ mod tests {
     #[test]
     fn guards_reject_mismatches_and_accept_valid_calls() {
         let entry = sample_entry();
-        let feats: BTreeSet<String> = ["ExecuteIndirectCount".into()].into_iter().collect();
+        let feats = HostFeatureMask::EXECUTE_INDIRECT_COUNT;
         let good_bytes = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x90];
         let mut ctx = CallGuardContext {
             mode: ReplaceMode::Performance,
@@ -300,7 +351,7 @@ mod tests {
             build: "blake3:deadbeef",
             rva: 0x4da33f0,
             prologue_bytes: &good_bytes,
-            supported_features: &feats,
+            supported_features: feats,
             elements: 8192,
         };
         assert_eq!(verify_guards(&entry, &ctx), Ok(CompletionMode::GpuOnly));
@@ -319,29 +370,40 @@ mod tests {
         // Build mismatch refuses to hook.
         ctx.mode = ReplaceMode::Performance;
         ctx.build = "blake3:otherbuild";
-        assert_eq!(verify_guards(&entry, &ctx), Err(GuardFailure::BuildMismatch));
+        assert_eq!(
+            verify_guards(&entry, &ctx),
+            Err(GuardFailure::BuildMismatch)
+        );
         ctx.build = "blake3:deadbeef";
 
         // Wrong signature refuses to hook.
         let bad_bytes = [0x48, 0x89, 0x5C, 0x24, 0x08, 0x56];
         ctx.prologue_bytes = &bad_bytes;
-        assert_eq!(verify_guards(&entry, &ctx), Err(GuardFailure::SignatureMismatch));
+        assert_eq!(
+            verify_guards(&entry, &ctx),
+            Err(GuardFailure::SignatureMismatch)
+        );
         ctx.prologue_bytes = &good_bytes;
 
         // Zero or below min_elements falls back to CPU.
         ctx.elements = 0;
         assert_eq!(
             verify_guards(&entry, &ctx),
-            Err(GuardFailure::BelowMinElements { elements: 0, min: 4096 })
+            Err(GuardFailure::BelowMinElements {
+                elements: 0,
+                min: 4096
+            })
         );
 
         // Missing D3D12 feature falls back.
-        let no_feats = BTreeSet::new();
+        let no_feats = HostFeatureMask::default();
         ctx.elements = 8192;
-        ctx.supported_features = &no_feats;
+        ctx.supported_features = no_feats;
         assert_eq!(
             verify_guards(&entry, &ctx),
-            Err(GuardFailure::MissingFeature("ExecuteIndirectCount".into()))
+            Err(GuardFailure::MissingFeature(
+                HostFeatureMask::EXECUTE_INDIRECT_COUNT
+            ))
         );
     }
 
@@ -386,5 +448,22 @@ mod tests {
         assert_eq!(list[1].classify(), CandidatePriority::Moderate);
         assert_eq!(list[2].location, "locked_helper");
         assert_eq!(list[2].classify(), CandidatePriority::Reject);
+    }
+}
+
+#[cfg(test)]
+mod compiled_tests {
+    use super::*;
+    #[test]
+    fn malformed_or_overlong_signatures_and_unknown_features_fail_closed() {
+        for pattern in ["", "GG", "123", "+1", "0", "?0"] {
+            assert!(CompiledSignature::parse(pattern).is_err());
+        }
+        assert!(CompiledSignature::parse(&["AA"; 33].join(" ")).is_err());
+        let sig = CompiledSignature::parse("AA ?? 10").unwrap();
+        assert!(sig.matches(&[0xaa, 0xff, 0x10]));
+        assert!(!sig.matches(&[0xaa, 0xff]));
+        assert!(!sig.matches(&[0xaa, 0xff, 0x11]));
+        assert!(HostFeatureMask::parse(&["Unknown"]).is_err());
     }
 }

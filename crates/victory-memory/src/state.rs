@@ -7,8 +7,8 @@
 #![forbid(unsafe_code)]
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{OnceLock, RwLock};
 
 /// Page granularity of the ownership model (64 KiB, matching Xbox/xmem virtual pages).
 pub const PAGE_SIZE: u64 = 65_536;
@@ -193,7 +193,10 @@ impl PageTable {
         for idx in Self::range_pages(base, size) {
             let group = {
                 let entry = self.pages.entry(idx).or_default();
-                if matches!(entry.state, PageState::CpuAuthoritative | PageState::DemandZero) {
+                if matches!(
+                    entry.state,
+                    PageState::CpuAuthoritative | PageState::DemandZero
+                ) {
                     entry.state = PageState::Synchronized;
                 }
                 (entry.state, entry.alias_group)
@@ -292,7 +295,9 @@ impl PageTable {
             return Err(ReclaimRejection::WithinCooldown);
         }
         match entry.state {
-            PageState::DemandZero | PageState::Compressed => return Err(ReclaimRejection::NothingToReclaim),
+            PageState::DemandZero | PageState::Compressed => {
+                return Err(ReclaimRejection::NothingToReclaim);
+            }
             PageState::CpuAuthoritative => return Err(ReclaimRejection::SoleCpuCopy),
             PageState::GpuAuthoritative => return Err(ReclaimRejection::SoleGpuCopy),
             PageState::Pending(_) => return Err(ReclaimRejection::PendingGpuWork),
@@ -379,15 +384,17 @@ pub enum PageStateMode {
 impl PageStateMode {
     pub fn from_env() -> Self {
         static MODE: OnceLock<PageStateMode> = OnceLock::new();
-        *MODE.get_or_init(|| match std::env::var("VICTORY_PAGE_STATE")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str()
-        {
-            "1" | "on" | "active" => Self::Active,
-            "shadow" | "check" => Self::Shadow,
-            _ => Self::Off,
+        *MODE.get_or_init(|| {
+            match std::env::var("VICTORY_PAGE_STATE")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str()
+            {
+                "1" | "on" | "active" => Self::Active,
+                "shadow" | "check" => Self::Shadow,
+                _ => Self::Off,
+            }
         })
     }
 
@@ -419,134 +426,218 @@ impl PageStateStats {
     }
 }
 
-const SHARDS: usize = 64;
+const CHUNK_PAGES: usize = 4096;
+const CHUNKS: usize = 4096;
+const PRESENT: u64 = 1 << 63;
+const SECTION: u64 = 1 << 8;
+const GPU: u64 = 2;
+const SYNCED: u64 = 3;
 
-/// Thread-safe, 64-way sharded [`PageTable`] designed for concurrent recording
-/// and submission threads in `victory-gpu`.
-pub struct ShardedPageTable {
-    shards: [RwLock<PageTable>; SHARDS],
-    pub stats: PageStateStats,
+#[derive(Default)]
+struct AtomicPage {
+    flags: AtomicU64,
+    generation: AtomicU64,
+    last_write_ms: AtomicU64,
+    leases: std::sync::atomic::AtomicU32,
+    backing: std::sync::atomic::AtomicU32,
+}
+struct PageChunk {
+    pages: Box<[AtomicPage]>,
+    group_max: [AtomicU64; 64],
+}
+impl PageChunk {
+    fn new() -> Self {
+        Self {
+            pages: (0..CHUNK_PAGES).map(|_| AtomicPage::default()).collect(),
+            group_max: [const { AtomicU64::new(0) }; 64],
+        }
+    }
 }
 
-impl ShardedPageTable {
+/// Two-level sparse directory for the console's 40-bit address space. OnceLock
+/// publishes stable chunks safely, so no raw pointers escape the OS boundary.
+/// Addresses above the console range are conservatively treated as dirty and
+/// ineligible for reclamation (never masked into another page's metadata).
+pub struct FlatPageTable {
+    chunks: Box<[OnceLock<Box<PageChunk>>]>,
+    backings: Box<[OnceLock<Box<PageChunk>>]>,
+    backing_ids: std::sync::Mutex<BTreeMap<crate::dmc::BackingKey, u32>>,
+    started: std::time::Instant,
+    pub stats: PageStateStats,
+}
+/// Compatibility name for existing users of the old directory.
+pub type ShardedPageTable = FlatPageTable;
+
+impl FlatPageTable {
     pub fn new() -> Self {
         Self {
-            shards: std::array::from_fn(|_| RwLock::new(PageTable::new())),
+            chunks: (0..CHUNKS).map(|_| OnceLock::new()).collect(),
+            backings: (0..CHUNKS).map(|_| OnceLock::new()).collect(),
+            backing_ids: std::sync::Mutex::new(BTreeMap::new()),
+            started: std::time::Instant::now(),
             stats: PageStateStats::default(),
         }
     }
-
-    #[inline]
-    fn shard_of(page_idx: u64) -> usize {
-        (page_idx as usize) & (SHARDS - 1)
+    fn page(&self, index: u64, create: bool) -> Option<&AtomicPage> {
+        let entry = self.chunks.get((index / CHUNK_PAGES as u64) as usize)?;
+        let chunk = if create {
+            entry.get_or_init(|| Box::new(PageChunk::new()))
+        } else {
+            entry.get()?
+        };
+        Some(&chunk.pages[index as usize % CHUNK_PAGES])
     }
-
-    pub fn register_range(&self, base: u64, size: u64, is_section_view: bool) {
-        if size == 0 {
-            return;
+    fn physical<'a>(&'a self, page: &'a AtomicPage) -> &'a AtomicPage {
+        let id = page.backing.load(Ordering::Acquire);
+        if id == 0 {
+            return page;
         }
-        let start = base / PAGE_SIZE;
-        let end = base.saturating_add(size - 1) / PAGE_SIZE + 1;
-        // Group pages by shard so each shard lock is taken at most once.
-        for s in 0..SHARDS {
-            let first = Self::first_in_shard(start, s);
-            if first >= end {
-                continue;
-            }
-            let mut tbl = self.shards[s].write().unwrap_or_else(|e| e.into_inner());
-            let mut idx = first;
-            while idx < end {
-                let entry = tbl.pages.entry(idx).or_default();
-                entry.is_section_view = is_section_view;
-                idx += SHARDS as u64;
+        let index = (id - 1) as usize;
+        &self.backings[index / CHUNK_PAGES]
+            .get()
+            .expect("published backing slot")
+            .pages[index % CHUNK_PAGES]
+    }
+    fn range(base: u64, size: u64) -> std::ops::Range<u64> {
+        if size == 0 {
+            return 0..0;
+        }
+        base / PAGE_SIZE..base.saturating_add(size - 1) / PAGE_SIZE + 1
+    }
+    pub fn register_range(&self, base: u64, size: u64, section: bool) {
+        for index in Self::range(base, size) {
+            if let Some(page) = self.page(index, true) {
+                page.flags.fetch_or(
+                    PRESENT | if section { SECTION } else { 0 },
+                    Ordering::Release,
+                );
             }
         }
         self.stats.events.fetch_add(1, Ordering::Relaxed);
     }
-
     pub fn unregister_range(&self, base: u64, size: u64) {
-        if size == 0 {
-            return;
-        }
-        let start = base / PAGE_SIZE;
-        let end = base.saturating_add(size - 1) / PAGE_SIZE + 1;
-        for s in 0..SHARDS {
-            let first = Self::first_in_shard(start, s);
-            if first >= end {
-                continue;
+        for index in Self::range(base, size) {
+            if let Some(page) = self.page(index, false) {
+                page.flags.store(0, Ordering::Release);
+                page.backing.store(0, Ordering::Release);
+                page.generation.store(0, Ordering::Release);
+                page.last_write_ms.store(0, Ordering::Relaxed);
             }
-            let mut tbl = self.shards[s].write().unwrap_or_else(|e| e.into_inner());
-            let mut idx = first;
-            while idx < end {
-                tbl.pages.remove(&idx);
-                idx += SHARDS as u64;
+        }
+    }
+    pub fn map_alias(&self, base: u64, size: u64, backing_id: u64, offset: u64) {
+        let mut ids = self.backing_ids.lock().unwrap_or_else(|e| e.into_inner());
+        for (i, index) in Self::range(base, size).enumerate() {
+            let key = crate::dmc::BackingKey {
+                backing_id,
+                offset: offset + i as u64 * PAGE_SIZE,
+            };
+            let next = ids.len() as u32 + 1;
+            if next as usize > CHUNKS * CHUNK_PAGES {
+                return;
+            }
+            let id = *ids.entry(key).or_insert(next);
+            let slot = (id - 1) as usize;
+            self.backings[slot / CHUNK_PAGES].get_or_init(|| Box::new(PageChunk::new()));
+            if let Some(page) = self.page(index, true) {
+                page.backing.store(id, Ordering::Release);
+                page.flags.store(PRESENT | SECTION, Ordering::Release);
+            }
+        }
+    }
+    pub fn on_cpu_write_page(&self, index: u64, asking: u64, _frame: u64) {
+        if let Some(virtual_page) = self.page(index, false) {
+            let page = self.physical(virtual_page);
+            page.generation.fetch_max(asking, Ordering::Release);
+            page.last_write_ms
+                .store(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
+            page.flags
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |f| {
+                    Some((f & !0xff) | PRESENT | 1)
+                })
+                .ok();
+            if let Some(chunk) = self.chunks[index as usize / CHUNK_PAGES].get() {
+                chunk.group_max[(index as usize % CHUNK_PAGES) / 64]
+                    .fetch_max(asking, Ordering::Release);
             }
         }
         self.stats.events.fetch_add(1, Ordering::Relaxed);
     }
-
-    pub fn on_cpu_write_page(&self, page_idx: u64, asking: u64, frame: u64) {
-        let mut tbl = self.shards[Self::shard_of(page_idx)]
-            .write()
-            .unwrap_or_else(|e| e.into_inner());
-        tbl.on_cpu_write_page(page_idx, asking, frame);
-        self.stats.events.fetch_add(1, Ordering::Relaxed);
-    }
-
     pub fn on_gpu_upload(&self, base: u64, size: u64) {
-        if size == 0 {
-            return;
-        }
-        let start = base / PAGE_SIZE;
-        let end = base.saturating_add(size - 1) / PAGE_SIZE + 1;
-        for s in 0..SHARDS {
-            let first = Self::first_in_shard(start, s);
-            if first >= end {
-                continue;
-            }
-            let mut tbl = self.shards[s].write().unwrap_or_else(|e| e.into_inner());
-            let mut idx = first;
-            while idx < end {
-                let entry = tbl.pages.entry(idx).or_default();
-                if matches!(entry.state, PageState::CpuAuthoritative | PageState::DemandZero) {
-                    entry.state = PageState::Synchronized;
-                }
-                idx += SHARDS as u64;
+        for index in Self::range(base, size) {
+            if let Some(page) = self.page(index, false) {
+                let page = self.physical(page);
+                page.flags
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |f| {
+                        (f & 0xff <= 1).then_some((f & !0xff) | SYNCED)
+                    })
+                    .ok();
             }
         }
-        self.stats.events.fetch_add(1, Ordering::Relaxed);
     }
-
-    /// Check whether any page in `[first_page, last_page)` was written after `since`.
-    pub fn any_written_since(&self, first_page: u64, last_page: u64, since: u64) -> bool {
-        if first_page >= last_page {
-            return false;
-        }
-        let span = last_page - first_page;
-        if span <= SHARDS as u64 {
-            for idx in first_page..last_page {
-                let tbl = self.shards[Self::shard_of(idx)]
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner());
-                if tbl.pages.get(&idx).is_some_and(|e| e.generation > since) {
-                    return true;
-                }
+    pub fn on_gpu_authoritative(&self, base: u64, size: u64) {
+        for index in Self::range(base, size) {
+            if let Some(page) = self.page(index, false) {
+                self.physical(page)
+                    .flags
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |f| {
+                        Some((f & !0xff) | GPU)
+                    })
+                    .ok();
             }
-            return false;
         }
-        for s in 0..SHARDS {
-            let tbl = self.shards[s].read().unwrap_or_else(|e| e.into_inner());
-            if tbl.any_written_since(first_page, last_page, since) {
+    }
+    pub fn acquire_lease(&self, base: u64, size: u64) {
+        for index in Self::range(base, size) {
+            if let Some(page) = self.page(index, false) {
+                self.physical(page).leases.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+    }
+    pub fn release_lease(&self, base: u64, size: u64) {
+        for index in Self::range(base, size) {
+            if let Some(page) = self.page(index, false) {
+                self.physical(page)
+                    .leases
+                    .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
+                    .ok();
+            }
+        }
+    }
+    pub fn on_restored(&self, addr: u64) {
+        if let Some(page) = self.page(addr / PAGE_SIZE, false) {
+            page.last_write_ms
+                .store(self.started.elapsed().as_millis() as u64, Ordering::Relaxed);
+        }
+    }
+    pub fn reclaim_eligible(&self, addr: u64, cooldown: std::time::Duration) -> bool {
+        let Some(page) = self.page(addr / PAGE_SIZE, false) else {
+            return false;
+        };
+        let flags = page.flags.load(Ordering::Acquire);
+        let elapsed = self.started.elapsed().as_millis() as u64;
+        flags & PRESENT != 0
+            && flags & SECTION == 0
+            && flags & 0xff != GPU
+            && page.leases.load(Ordering::Acquire) == 0
+            && elapsed.saturating_sub(page.last_write_ms.load(Ordering::Relaxed)) as u128
+                >= cooldown.as_millis()
+    }
+    pub fn any_written_since(&self, first: u64, last: u64, since: u64) -> bool {
+        (first..last).any(|index| {
+            let Some(virtual_page) = self.page(index, false) else {
+                return true;
+            };
+            if virtual_page.flags.load(Ordering::Acquire) & PRESENT == 0 {
                 return true;
             }
-        }
-        false
+            let page = self.physical(virtual_page);
+            page.flags.load(Ordering::Acquire) & 0xff == GPU
+                || page.generation.load(Ordering::Acquire) > since
+        })
     }
-
-    /// Shadow-mode cross-check: compare `ShardedPageTable`'s dirty decision against
-    /// `watch.rs`'s `Journal` decision and record match/mismatch counts.
-    pub fn shadow_check(&self, first_page: u64, last_page: u64, since: u64, journal_dirty: bool) {
-        let model_dirty = self.any_written_since(first_page, last_page, since);
+    pub fn shadow_check(&self, first: u64, last: u64, since: u64, journal_dirty: bool) {
+        let model_dirty = self.any_written_since(first, last, since);
         self.stats.checks.fetch_add(1, Ordering::Relaxed);
         if model_dirty == journal_dirty {
             self.stats.matches.fetch_add(1, Ordering::Relaxed);
@@ -554,25 +645,15 @@ impl ShardedPageTable {
             self.stats.mismatches.fetch_add(1, Ordering::Relaxed);
         }
     }
-
-    #[inline]
-    fn first_in_shard(start: u64, shard: usize) -> u64 {
-        let rem = (start as usize) & (SHARDS - 1);
-        let delta = (shard + SHARDS - rem) & (SHARDS - 1);
-        start + delta as u64
-    }
 }
-
-impl Default for ShardedPageTable {
+impl Default for FlatPageTable {
     fn default() -> Self {
         Self::new()
     }
 }
-
-/// Global sharded page-state table shared across `victory-gpu` (`watch.rs`, `shadow.rs`).
-pub fn global_page_table() -> &'static ShardedPageTable {
-    static TABLE: OnceLock<ShardedPageTable> = OnceLock::new();
-    TABLE.get_or_init(ShardedPageTable::new)
+pub fn global_page_table() -> &'static FlatPageTable {
+    static TABLE: OnceLock<FlatPageTable> = OnceLock::new();
+    TABLE.get_or_init(FlatPageTable::new)
 }
 
 #[cfg(test)]
@@ -588,9 +669,18 @@ mod tests {
         table.map_alias(b, 7, true);
 
         table.on_cpu_write(a, 4096, 10);
-        assert_eq!(table.get_addr(a).unwrap().state, PageState::CpuAuthoritative);
-        assert_eq!(table.get_addr(b).unwrap().state, PageState::CpuAuthoritative);
-        assert_eq!(table.get_addr(a).unwrap().generation, table.get_addr(b).unwrap().generation);
+        assert_eq!(
+            table.get_addr(a).unwrap().state,
+            PageState::CpuAuthoritative
+        );
+        assert_eq!(
+            table.get_addr(b).unwrap().state,
+            PageState::CpuAuthoritative
+        );
+        assert_eq!(
+            table.get_addr(a).unwrap().generation,
+            table.get_addr(b).unwrap().generation
+        );
 
         table.on_gpu_upload(a, PAGE_SIZE);
         assert_eq!(table.get_addr(b).unwrap().state, PageState::Synchronized);
@@ -598,8 +688,14 @@ mod tests {
         table.on_gpu_write_pending(b, 128, 42);
         assert_eq!(table.get_addr(a).unwrap().state, PageState::Pending(42));
         table.on_fence_complete(42, false);
-        assert_eq!(table.get_addr(a).unwrap().state, PageState::GpuAuthoritative);
-        assert_eq!(table.get_addr(b).unwrap().state, PageState::GpuAuthoritative);
+        assert_eq!(
+            table.get_addr(a).unwrap().state,
+            PageState::GpuAuthoritative
+        );
+        assert_eq!(
+            table.get_addr(b).unwrap().state,
+            PageState::GpuAuthoritative
+        );
         table.verify_invariants().unwrap();
     }
 
@@ -681,7 +777,11 @@ mod tests {
             }
             table.verify_invariants().unwrap();
             // Section view must never be individually reclaimable.
-            assert!(table.can_reclaim_cpu_backing(bases[3], step + 1000, 0).is_err());
+            assert!(
+                table
+                    .can_reclaim_cpu_backing(bases[3], step + 1000, 0)
+                    .is_err()
+            );
         }
     }
 
@@ -708,5 +808,29 @@ mod tests {
         table.shadow_check(first, first + 128, 200, false);
         let (_, checks, matches, mismatches, _) = table.stats.snapshot();
         assert_eq!((checks, matches, mismatches), (2, 2, 0));
+    }
+}
+
+#[cfg(test)]
+mod flat_regression_tests {
+    use super::*;
+    #[test]
+    fn physical_alias_generation_lease_and_reuse() {
+        let t = FlatPageTable::new();
+        t.map_alias(0x10000, PAGE_SIZE, 7, 0);
+        t.map_alias(0x20000, PAGE_SIZE, 7, 0);
+        t.on_cpu_write_page(1, 20, 0);
+        assert!(t.any_written_since(2, 3, 19));
+        assert!(!t.any_written_since(2, 3, 20));
+        t.on_gpu_authoritative(0x20000, PAGE_SIZE);
+        assert!(t.any_written_since(1, 2, 20));
+        t.unregister_range(0x10000, PAGE_SIZE);
+        t.register_range(0x10000, PAGE_SIZE, false);
+        assert!(!t.any_written_since(1, 2, 20));
+        t.acquire_lease(0x10000, PAGE_SIZE);
+        assert!(!t.reclaim_eligible(0x10000, std::time::Duration::ZERO));
+        t.release_lease(0x10000, PAGE_SIZE);
+        assert!(t.reclaim_eligible(0x10000, std::time::Duration::ZERO));
+        assert!(t.any_written_since(1 << 24, (1 << 24) + 1, 0));
     }
 }

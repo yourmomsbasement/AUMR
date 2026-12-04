@@ -6,7 +6,7 @@
 //! the compiled x86-64 guest routines against Rust oracles.
 #![cfg(windows)]
 
-use std::collections::BTreeSet;
+use victory_memory::replace::{CompiledSignature, HostFeatureMask};
 use std::ffi::CString;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -114,24 +114,24 @@ fn shr_probe_rva_guards_and_differential_validation() {
         module: "hle_probe.dll".into(),
         build: build_hash.clone(),
         rva: island_rva,
-        signature: Some(sig),
+        signature: Some(CompiledSignature::parse(&sig).unwrap()),
         kind: ReplacementKind::Island,
         min_elements: 1024,
-        requires: vec!["ExecuteIndirectCount".into()],
+        requires: HostFeatureMask::EXECUTE_INDIRECT_COUNT,
         completion: CompletionMode::GpuOnly,
         enabled: true,
         validation_version: 1,
         unmodelled_side_effects: false,
     };
 
-    let feats: BTreeSet<String> = ["ExecuteIndirectCount".into()].into_iter().collect();
+    let feats = HostFeatureMask::EXECUTE_INDIRECT_COUNT;
     let ctx = CallGuardContext {
         mode: ReplaceMode::Performance,
         module: "hle_probe.dll",
         build: &build_hash,
         rva: island_rva,
         prologue_bytes: prologue,
-        supported_features: &feats,
+        supported_features: feats,
         elements: 4096,
     };
     assert_eq!(verify_guards(&entry, &ctx), Ok(CompletionMode::GpuOnly));
@@ -276,34 +276,34 @@ fn shr_probe_stripped_build_rva_only_hook() {
         module: "hle_probe.dll".into(),
         build: build_hash.clone(),
         rva: island_rva,
-        signature: Some(sig),
+        signature: Some(CompiledSignature::parse(&sig).unwrap()),
         kind: ReplacementKind::Island,
         min_elements: 1024,
-        requires: vec!["ExecuteIndirectCount".into()],
+        requires: HostFeatureMask::EXECUTE_INDIRECT_COUNT,
         completion: CompletionMode::GpuOnly,
         enabled: true,
         validation_version: 1,
         unmodelled_side_effects: false,
     };
-    let feats: BTreeSet<String> = ["ExecuteIndirectCount".into()].into_iter().collect();
+    let feats = HostFeatureMask::EXECUTE_INDIRECT_COUNT;
     let ctx = CallGuardContext {
         mode: ReplaceMode::Performance,
         module: "hle_probe.dll",
         build: &build_hash,
         rva: island_rva,
         prologue_bytes: prologue,
-        supported_features: &feats,
+        supported_features: feats,
         elements: 1024,
     };
     assert_eq!(verify_guards(&entry, &ctx), Ok(CompletionMode::GpuOnly));
 
     // Missing D3D12 feature must refuse replacement and fall back cleanly.
-    let empty_feats = BTreeSet::new();
+    let empty_feats = HostFeatureMask::default();
     let mut missing_feat = ctx.clone();
-    missing_feat.supported_features = &empty_feats;
+    missing_feat.supported_features = empty_feats;
     assert_eq!(
         verify_guards(&entry, &missing_feat),
-        Err(GuardFailure::MissingFeature("ExecuteIndirectCount".into()))
+        Err(GuardFailure::MissingFeature(HostFeatureMask::EXECUTE_INDIRECT_COUNT))
     );
 
     // Call strictly through `base + rva` (no symbol name lookup at call time).
