@@ -5050,6 +5050,10 @@ impl Shadow {
                 at = next;
             }
         }
+        let batch_landed = crate::toggled!("VICTORY_BATCH_TAKE_LANDED");
+        let mut dirty_runs: Vec<(usize, usize)> = Vec::new();
+        let mut echo_same = 0u64;
+        let mut echo_diff = 0u64;
         TITLE.with_borrow_mut(|title| {
             for (from, to, noted) in runs {
                 if !noted {
@@ -5058,27 +5062,76 @@ impl Shadow {
                 }
                 let mut at = from;
                 let mut fallback = false;
-                while at < to {
-                    let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
-                    let len = next - at;
-                    // SAFETY: inside the mapping of the copy's CPU side, which
-                    // nothing else reads or writes there.
-                    let dst = unsafe { self.data.add(at - start) };
-                    match crate::host::diff_copy_mapped(dst, at as *const u8, len) {
-                        Some(None) => {
-                            ECHO[0].fetch_add(len as u64, Ordering::Relaxed);
+                if batch_landed {
+                    let can_fast = crate::safecopy::on()
+                        && if crate::watch::soft().is_some() {
+                            !crate::watch::has_soft(from, to - from)
+                        } else {
+                            crate::watch::materialize(from, to - from);
+                            true
+                        };
+                    if can_fast {
+                        dirty_runs.clear();
+                        while at < to {
+                            let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
+                            let len = next - at;
+                            // SAFETY: inside the mapping of the copy's CPU side, which
+                            // nothing else reads or writes there; `safecopy::on()` checked.
+                            let dst = unsafe { self.data.add(at - start) };
+                            match unsafe { crate::safecopy::diff_copy(dst, at as *const u8, len) } {
+                                Some(None) => {
+                                    echo_same += len as u64;
+                                }
+                                Some(Some((lo, hi))) => {
+                                    echo_diff += len as u64;
+                                    let (a, b) = (at - start + lo, at - start + hi);
+                                    if let Some(last) = dirty_runs.last_mut()
+                                        && a <= last.1
+                                    {
+                                        last.1 = last.1.max(b);
+                                    } else {
+                                        dirty_runs.push((a, b));
+                                    }
+                                }
+                                None => {
+                                    fallback = true;
+                                    break;
+                                }
+                            }
+                            at = next;
                         }
-                        Some(Some((lo, hi))) => {
-                            ECHO[1].fetch_add(len as u64, Ordering::Relaxed);
-                            self.changed(at - start + lo, at - start + hi);
-                            self.card_changed(at - start + lo, at - start + hi);
+                        if !dirty_runs.is_empty() {
+                            for &(a, b) in &dirty_runs {
+                                self.changed(a, b);
+                            }
+                            self.card_changed_runs(dirty_runs.iter().copied());
                         }
-                        None => {
-                            fallback = true;
-                            break;
-                        }
+                    } else {
+                        fallback = true;
                     }
-                    at = next;
+                } else {
+                    while at < to {
+                        let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
+                        let len = next - at;
+                        // SAFETY: inside the mapping of the copy's CPU side, which
+                        // nothing else reads or writes there.
+                        let dst = unsafe { self.data.add(at - start) };
+                        match crate::host::diff_copy_mapped(dst, at as *const u8, len) {
+                            Some(None) => {
+                                ECHO[0].fetch_add(len as u64, Ordering::Relaxed);
+                            }
+                            Some(Some((lo, hi))) => {
+                                ECHO[1].fetch_add(len as u64, Ordering::Relaxed);
+                                self.changed(at - start + lo, at - start + hi);
+                                self.card_changed(at - start + lo, at - start + hi);
+                            }
+                            None => {
+                                fallback = true;
+                                break;
+                            }
+                        }
+                        at = next;
+                    }
                 }
                 if !fallback {
                     continue;
@@ -5087,23 +5140,47 @@ impl Shadow {
                 let rem_from = at;
                 title.resize(to - rem_from, 0);
                 crate::host::copy_mapped(title.as_mut_ptr(), rem_from as *const u8, to - rem_from, false);
+                dirty_runs.clear();
                 while at < to {
                     let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
                     let title = &title[at - rem_from..next - rem_from];
                     // SAFETY: inside the mapping of the copy's CPU side.
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
                     if title == held {
-                        ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
+                        echo_same += (next - at) as u64;
                     } else {
-                        ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
+                        echo_diff += (next - at) as u64;
                         held.copy_from_slice(title);
-                        self.changed(at - start, next - start);
-                        self.card_changed(at - start, next - start);
+                        if batch_landed {
+                            let (a, b) = (at - start, next - start);
+                            if let Some(last) = dirty_runs.last_mut()
+                                && a <= last.1
+                            {
+                                last.1 = last.1.max(b);
+                            } else {
+                                dirty_runs.push((a, b));
+                            }
+                        } else {
+                            self.changed(at - start, next - start);
+                            self.card_changed(at - start, next - start);
+                        }
                     }
                     at = next;
                 }
+                if batch_landed && !dirty_runs.is_empty() {
+                    for &(a, b) in &dirty_runs {
+                        self.changed(a, b);
+                    }
+                    self.card_changed_runs(dirty_runs.iter().copied());
+                }
             }
         });
+        if echo_same > 0 {
+            ECHO[0].fetch_add(echo_same, Ordering::Relaxed);
+        }
+        if echo_diff > 0 {
+            ECHO[1].fetch_add(echo_diff, Ordering::Relaxed);
+        }
         to - from
     }
 

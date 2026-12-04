@@ -1036,13 +1036,48 @@ fn query_guarded_ranges(guarded_ranges: &[(usize, usize)]) -> (Vec<(usize, usize
     let need_materialize = soft().is_none();
     let mut guard_ahead: Vec<(usize, usize)> = Vec::with_capacity(guard_todo.len());
     let mut guard_pages: Vec<usize> = Vec::new();
-    for (first, last) in guard_todo {
-        if need_materialize {
-            materialize(first * PAGE, (last - first) * PAGE);
+    static GUARD_ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let ask_always = *GUARD_ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"));
+    let batch_clean = crate::toggled!("VICTORY_BATCH_GUARD_CLEAN")
+        && !need_materialize
+        && !guard_todo.is_empty()
+        && !ask_always;
+    if batch_clean {
+        let mut dirty_todo: Vec<(usize, usize)> = Vec::new();
+        {
+            let g = guards_timed();
+            for (first, last) in guard_todo {
+                let known = PROTECTED.any(first, first + 1)
+                    || g.protected.contains(first)
+                    || g.absent.contains(first);
+                if known
+                    && g.clean.all_in(first, last)
+                    && !BESIDE.any(first, last)
+                    && !unsettled(first, last)
+                {
+                    #[cfg(feature = "diagnostics")]
+                    tally(3, 1);
+                    guard_ahead.push((first, last));
+                } else {
+                    dirty_todo.push((first, last));
+                }
+            }
         }
-        if let Some(pages) = guard(first * PAGE, last * PAGE) {
-            guard_pages.extend(pages);
-            guard_ahead.push((first, last));
+        for (first, last) in dirty_todo {
+            if let Some(pages) = guard(first * PAGE, last * PAGE) {
+                guard_pages.extend(pages);
+                guard_ahead.push((first, last));
+            }
+        }
+    } else {
+        for (first, last) in guard_todo {
+            if need_materialize {
+                materialize(first * PAGE, (last - first) * PAGE);
+            }
+            if let Some(pages) = guard(first * PAGE, last * PAGE) {
+                guard_pages.extend(pages);
+                guard_ahead.push((first, last));
+            }
         }
     }
     (guard_ahead, guard_pages)
@@ -3862,6 +3897,8 @@ pub struct SoftViews {
     /// `(address, bytes)`: the parts of the range such views show, in
     /// order, those that touch as one: `(address, bytes)`.
     pub runs: fn(usize, usize) -> Vec<(usize, usize)>,
+    /// `(address, bytes)`: whether any such view overlaps the range (zero-alloc).
+    pub has_soft: fn(usize, usize) -> bool,
 }
 
 static SOFT_VIEWS: std::sync::OnceLock<SoftViews> = std::sync::OnceLock::new();
@@ -3881,6 +3918,14 @@ pub(crate) fn soft_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
     match soft() {
         Some(soft) if len != 0 => (soft.runs)(at, len),
         _ => Vec::new(),
+    }
+}
+
+/// Whether any view in the runtime's books alone overlaps `[at, at + len)` (zero-alloc).
+pub(crate) fn has_soft(at: usize, len: usize) -> bool {
+    match soft() {
+        Some(soft) if len != 0 => (soft.has_soft)(at, len),
+        _ => false,
     }
 }
 
@@ -4110,6 +4155,10 @@ pub(crate) mod test_books {
                     .collect();
                 runs.sort_unstable();
                 runs
+            },
+            has_soft: |at, len| {
+                let views = IN_BOOKS.lock().unwrap_or_else(|e| e.into_inner());
+                views.iter().any(|&(base, bytes, _)| base < at + len && base + bytes > at)
             },
         });
     }

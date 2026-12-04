@@ -2389,6 +2389,7 @@ fn use_soft_views() {
         fault: |at, code| materialize_for(at, 1, Touch::Fault(code)),
         read: soft_read,
         runs: soft_runs,
+        has_soft: soft_has,
     });
 }
 
@@ -2660,6 +2661,20 @@ fn soft_runs(at: usize, len: usize) -> Vec<(usize, usize)> {
         }
     }
     runs
+}
+
+/// For the GPU side (`victory_gpu::SoftViews::has_soft`): whether any view
+/// in our books alone overlaps `[at, at + len)` without allocating.
+fn soft_has(at: usize, len: usize) -> bool {
+    if len == 0 || !maybe_lazy(at, len) {
+        return false;
+    }
+    let end = at.saturating_add(len);
+    let lazy = LAZY.read().unwrap_or_else(|e| e.into_inner());
+    if lazy.range(..=at).next_back().is_some_and(|(&base, view)| base + view.0 > at) {
+        return true;
+    }
+    lazy.range(at.saturating_add(1)..end.max(at.saturating_add(1))).next().is_some()
 }
 
 /// What made a view in our books alone a view of the host's.

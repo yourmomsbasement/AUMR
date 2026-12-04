@@ -11096,7 +11096,7 @@ pub(crate) fn diff_copy_mapped(dst: *mut u8, src: *const u8, len: usize) -> Opti
         return None;
     }
     if crate::watch::soft().is_some() {
-        if !crate::watch::soft_runs(src as usize, len).is_empty() {
+        if crate::watch::has_soft(src as usize, len) {
             return None;
         }
     } else {
