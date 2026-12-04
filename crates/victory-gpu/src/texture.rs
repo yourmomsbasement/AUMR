@@ -1560,15 +1560,22 @@ impl Staging {
             return 0;
         }
         if !alone && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, false)) {
-            if !exact && last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked) {
+            let prev_asked = last.asked;
+            if !exact && prev_asked != 0 && written.iter().all(|&(_, w)| w <= prev_asked) {
                 return 0;
             }
+            let dirty = if !exact && prev_asked != 0 && !self.on_demand && partial_detile() {
+                let ranges = collect_dirty_ranges(start, size, prev_asked, &written);
+                (!ranges.is_empty()).then_some(ranges)
+            } else {
+                None
+            };
             last.asked = now;
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
             with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                self.detile(read);
+                self.detile_ranges(read, dirty.as_deref());
             });
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexWatched, size as u64);
@@ -1587,12 +1594,20 @@ impl Staging {
         static GUARD: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         // The guard saw no write: a change the hash finds came another way.
         let mut blind = false;
+        let mut guard_dirty: Option<Vec<(u64, u64)>> = None;
         if !alone
             && *GUARD.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_GUARD").is_none_or(|v| v != "0"))
             && let Some((now, written)) = waited(1, || crate::watch::writes(start, start + size, true))
         {
             const HASH_EVERY: u64 = 8;
-            let unwritten = last.asked != 0 && written.iter().all(|&(_, w)| w <= last.asked);
+            let prev_asked = last.asked;
+            let unwritten = prev_asked != 0 && written.iter().all(|&(_, w)| w <= prev_asked);
+            if !unwritten && prev_asked != 0 && !exact && !self.on_demand && partial_detile() {
+                let ranges = collect_dirty_ranges(start, size, prev_asked, &written);
+                if !ranges.is_empty() {
+                    guard_dirty = Some(ranges);
+                }
+            }
             last.asked = now;
             let frame = crate::frame::current();
             let turn = frame
@@ -1708,7 +1723,7 @@ impl Staging {
                 }
                 last.hash = Some(hash);
                 found_blind(last);
-                self.detile(tiled);
+                self.detile_ranges(tiled, guard_dirty.as_deref());
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
                 size
@@ -1725,7 +1740,7 @@ impl Staging {
         }
         last.hash = Some(hash);
         found_blind(last);
-        self.detile(tiled);
+        self.detile_ranges(tiled, guard_dirty.as_deref());
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexChanged, size as u64);
         size
@@ -1831,6 +1846,12 @@ impl Staging {
 
     /// Detiles `tiled` (the texture's memory) into the staging buffer.
     fn detile(&self, tiled: &[u8]) {
+        self.detile_ranges(tiled, None);
+    }
+
+    /// Detiles `tiled` into the staging buffer, skipping subresources whose
+    /// byte range in the tiled layout does not overlap `dirty` (when `Some`).
+    fn detile_ranges(&self, tiled: &[u8], dirty: Option<&[(u64, u64)]>) {
         self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
@@ -1847,7 +1868,7 @@ impl Staging {
             u32::MAX
         };
         #[cfg(feature = "diagnostics")]
-        if tiled.iter().all(|&b| b == 0) {
+        if dirty.is_none() && tiled.iter().all(|&b| b == 0) {
             tracing::debug!(
                 memory = ?self.memory,
                 desc = ?self.layout.desc,
@@ -1856,6 +1877,12 @@ impl Staging {
         }
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             let (mip, slice) = self.part(i);
+            if let Some(ranges) = dirty {
+                let (s_start, s_end) = self.layout.subresource_range(mip, slice);
+                if !ranges.iter().any(|&(a, b)| a < s_end && s_start < b) {
+                    continue;
+                }
+            }
             let f = footprint.Footprint;
             let pitch = f.RowPitch as usize;
             // The last row of the last subresource is not padded to its pitch
@@ -1881,6 +1908,40 @@ impl Staging {
             }
         }
     }
+}
+
+/// Whether partial-mip/slice detiling is enabled when `watch::writes` reports
+/// exact dirty pages (`VICTORY_PARTIAL_DETILE=0` disables; ON by default).
+fn partial_detile() -> bool {
+    crate::toggled!("VICTORY_PARTIAL_DETILE")
+}
+
+/// Converts newly written 4 KiB page entries `(page, asked)` from `watch::writes`
+/// into coalesced byte ranges `[start, end)` relative to the texture's `start`.
+fn collect_dirty_ranges(start: usize, size: usize, prev_asked: u64, written: &[(usize, u64)]) -> Vec<(u64, u64)> {
+    const PAGE: usize = 4096;
+    let end = start.saturating_add(size);
+    let mut ranges: Vec<(u64, u64)> = Vec::new();
+    for &(page, w) in written {
+        if w <= prev_asked {
+            continue;
+        }
+        let p_start = page.saturating_mul(PAGE);
+        let p_end = p_start.saturating_add(PAGE);
+        let a = p_start.max(start).saturating_sub(start) as u64;
+        let b = p_end.min(end).saturating_sub(start) as u64;
+        if a >= b {
+            continue;
+        }
+        if let Some(last) = ranges.last_mut()
+            && a <= last.1
+        {
+            last.1 = last.1.max(b);
+        } else {
+            ranges.push((a, b));
+        }
+    }
+    ranges
 }
 
 /// Lets go of a title texture's staging buffer (lists that recorded an

@@ -537,6 +537,36 @@ impl Layout {
         self.desc.swizzle == Swizzle::LINEAR || !self.pattern[0].is_empty()
     }
 
+    /// Precomputed in-block coordinate byte-offset lookup tables `(x, y, z)`.
+    /// Empty for linear or unaddressable layouts.
+    pub fn pattern(&self) -> (&[u32], &[u32], &[u32]) {
+        (&self.pattern[0], &self.pattern[1], &self.pattern[2])
+    }
+
+    /// Conservative byte range `[start, end)` inside the tiled texture buffer
+    /// that subresource `(mip, slice)` occupies. Used by partial-mip detiling
+    /// to skip subresources unaffected by a DirectStorage or CPU write.
+    pub fn subresource_range(&self, mip: u32, slice: u32) -> (u64, u64) {
+        let Some(m) = self.mips.get(mip as usize) else {
+            return (0, self.size);
+        };
+        if self.thick || self.desc.dimension == Dimension::Tex3d || self.desc.samples != 1 {
+            return (0, self.size);
+        }
+        let slice_base = u64::from(slice).saturating_mul(self.slice_size);
+        let (start, end) = match m.tail {
+            Some(_) => (slice_base, slice_base.saturating_add(self.alignment)),
+            None => {
+                let start = slice_base.saturating_add(m.offset);
+                let len = u64::from(m.pitch)
+                    .saturating_mul(u64::from(m.rows))
+                    .saturating_mul(u64::from(self.desc.element_bytes));
+                (start, start.saturating_add(len))
+            }
+        };
+        (start.min(self.size), end.min(self.size))
+    }
+
     /// The slice and the depth inside it for `z` (an array slice or a 3D
     /// depth slice).
     fn split(&self, z: u32) -> (u32, u32) {
@@ -1509,5 +1539,30 @@ mod tests {
             Err(Error::TooSmall)
         );
         assert_eq!(l.offset(0, 64, 0, 0), Err(Error::Invalid));
+    }
+
+    #[test]
+    fn subresource_range_contains_all_element_offsets() {
+        for swizzle in [Swizzle::SW_64KB_S, Swizzle::SW_64KB_D, Swizzle::SW_4KB_S, Swizzle::LINEAR] {
+            let l = Layout::new(&Desc {
+                depth: 3,
+                ..desc(256, 256, 7, 16, swizzle)
+            })
+            .unwrap();
+            for slice in 0..3 {
+                for mip in 0..7 {
+                    let (start, end) = l.subresource_range(mip, slice);
+                    assert!(start < end && end <= l.size, "mip={mip} slice={slice} ({start}..{end})");
+                    let m = &l.mips[mip as usize];
+                    for &(x, y) in &[(0, 0), (m.width - 1, 0), (0, m.height - 1), (m.width - 1, m.height - 1)] {
+                        let off = l.offset(mip, x, y, slice).unwrap();
+                        assert!(
+                            off >= start && off + u64::from(l.desc.element_bytes) <= end,
+                            "offset {off} outside ({start}..{end}) for mip={mip} slice={slice} ({x},{y})"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

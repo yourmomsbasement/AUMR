@@ -9,6 +9,8 @@ pub(crate) const COMPACT_VISIBILITY_DXIL: &[u8] =
     include_bytes!("../kernels/compact_visibility.dxil");
 pub(crate) const APPLY_PATCHES_DXIL: &[u8] =
     include_bytes!("../kernels/apply_patches.dxil");
+pub(crate) const DETILE_2D_DXIL: &[u8] =
+    include_bytes!("../kernels/detile_2d.dxil");
 
 /// Maximum workgroups per dimension allowed by D3D12 (prevents dispatch truncation).
 pub(crate) const MAX_GROUPS_X: u32 = 65_535;
@@ -41,13 +43,14 @@ impl CompiledKernel {
     }
 }
 
-/// Precompiled Phase 7e SHR-L1 kernel set.
+/// Precompiled Phase 7e SHR-L1 kernel set + GPU compute texture detiler.
 #[allow(dead_code)]
 pub(crate) struct KernelLibrary {
     pub(crate) reduce_any_u32: CompiledKernel,
     pub(crate) reduce_sum_u32: CompiledKernel,
     pub(crate) compact_visibility: CompiledKernel,
     pub(crate) apply_patches: CompiledKernel,
+    pub(crate) detile_2d: CompiledKernel,
 }
 
 impl KernelLibrary {
@@ -58,7 +61,92 @@ impl KernelLibrary {
             reduce_sum_u32: CompiledKernel::new(device, REDUCE_SUM_U32_DXIL)?,
             compact_visibility: CompiledKernel::new(device, COMPACT_VISIBILITY_DXIL)?,
             apply_patches: CompiledKernel::new(device, APPLY_PATCHES_DXIL)?,
+            detile_2d: CompiledKernel::new(device, DETILE_2D_DXIL)?,
         })
+    }
+}
+
+/// Root-constant parameters for `detile_2d.dxil` (12 × u32, matching `cbuffer DetileParams`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+#[allow(dead_code)]
+pub(crate) struct Detile2dParams {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) block_w: u32,
+    pub(crate) block_h: u32,
+    pub(crate) pitch_blocks: u32,
+    pub(crate) block_log2: u32,
+    pub(crate) tail_x: u32,
+    pub(crate) tail_y: u32,
+    pub(crate) mip_base: u32,
+    pub(crate) dst_row_pitch: u32,
+    pub(crate) element_bytes: u32,
+    pub(crate) z_pat: u32,
+}
+
+impl Detile2dParams {
+    /// Builds `Detile2dParams` and threadgroup dispatch `(gx, gy)` for a 2D / 2D-array
+    /// subresource `(mip, slice)` of `layout`, or `None` if unsupported (e.g. linear,
+    /// thick 3D, or MSAA).
+    #[allow(dead_code)]
+    pub(crate) fn for_subresource(
+        layout: &victory_formats::texture::Layout,
+        mip: u32,
+        slice: u32,
+        dst_row_pitch: u32,
+    ) -> Option<(Self, u32, u32)> {
+        if layout.thick
+            || layout.desc.dimension == victory_formats::texture::Dimension::Tex3d
+            || layout.desc.samples != 1
+            || layout.desc.swizzle == victory_formats::texture::Swizzle::LINEAR
+            || !layout.addressable()
+        {
+            return None;
+        }
+        let m = layout.mips.get(mip as usize)?;
+        let (pat_x, pat_y, pat_z) = layout.pattern();
+        if pat_x.is_empty() || pat_y.is_empty() {
+            return None;
+        }
+        let elem = layout.desc.element_bytes;
+        if !matches!(elem, 1 | 2 | 4 | 8 | 16) {
+            return None;
+        }
+        let mip_base_u64 = u64::from(slice)
+            .checked_mul(layout.slice_size)?
+            .checked_add(m.offset)?;
+        let mip_base = u32::try_from(mip_base_u64).ok()?;
+        let [block_w, block_h, _] = layout.block;
+        let pitch_blocks = m.pitch / block_w;
+        let block_log2 = layout.alignment.trailing_zeros();
+        let (tail_x, tail_y) = m.tail.map_or((0, 0), |t| (t.x, t.y));
+        let z_pat = pat_z.first().copied().unwrap_or(0);
+        let threads_x = match elem {
+            1 => m.width.div_ceil(4),
+            2 => m.width.div_ceil(2),
+            _ => m.width,
+        };
+        let gx = threads_x.div_ceil(16).max(1);
+        let gy = m.height.div_ceil(16).max(1);
+        Some((
+            Self {
+                width: m.width,
+                height: m.height,
+                block_w,
+                block_h,
+                pitch_blocks,
+                block_log2,
+                tail_x,
+                tail_y,
+                mip_base,
+                dst_row_pitch,
+                element_bytes: elem,
+                z_pat,
+            },
+            gx,
+            gy,
+        ))
     }
 }
 
@@ -894,5 +982,138 @@ mod tests {
 
         let gpu_dst = read_readback::<u8>(&rb_dst, dst_size);
         assert_eq!(gpu_dst, cpu_dst, "GPU apply_patches output diverged from CPU reference");
+    }
+
+    #[test]
+    fn gpu_detile_2d_matches_cpu_reference_across_element_sizes_and_mips() {
+        let Some(mut gpu) = TestGpu::new() else {
+            return;
+        };
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+
+        // Test all 5 element sizes: R8 (1B), R16 (2B), RGBA8 (4B), BC1 (8B), BC7 (16B)
+        // across both SW_64KB_S and SW_64KB_D including mip-0 and mip-tail levels.
+        for &(elem_bytes, swizzle, w, h, mips) in &[
+            (16u32, Swizzle::SW_64KB_S, 128u32, 96u32, 6u32),
+            (8u32, Swizzle::SW_64KB_D, 128u32, 128u32, 6u32),
+            (4u32, Swizzle::SW_64KB_S, 160u32, 96u32, 6u32),
+            (2u32, Swizzle::SW_64KB_S, 130u32, 65u32, 5u32),
+            (1u32, Swizzle::SW_64KB_S, 131u32, 67u32, 5u32),
+        ] {
+            let layout = Layout::new(&Desc {
+                dimension: Dimension::Tex2d,
+                width: w,
+                height: h,
+                depth: 2,
+                mips,
+                samples: 1,
+                element_bytes: elem_bytes,
+                block: 1,
+                swizzle,
+            })
+            .expect("valid layout");
+
+            // Deterministic pseudo-random tiled source bytes.
+            let mut tiled = vec![0u8; layout.size as usize];
+            let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ u64::from(elem_bytes);
+            for b in &mut tiled {
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                *b = (seed >> 56) as u8;
+            }
+
+            let (pat_x, pat_y, _) = layout.pattern();
+            let mut pat_xy: Vec<u32> = Vec::with_capacity(pat_x.len() + pat_y.len());
+            pat_xy.extend_from_slice(pat_x);
+            pat_xy.extend_from_slice(pat_y);
+
+            let up_tiled = make_buffer(
+                &gpu.device,
+                D3D12_HEAP_TYPE_UPLOAD,
+                tiled.len().max(256) as u64,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            );
+            let up_pat = make_buffer(
+                &gpu.device,
+                D3D12_HEAP_TYPE_UPLOAD,
+                (pat_xy.len() * 4).max(256) as u64,
+                D3D12_RESOURCE_FLAG_NONE,
+                D3D12_RESOURCE_STATE_GENERIC_READ,
+            );
+            write_upload(&up_tiled, &tiled);
+            write_upload(&up_pat, &pat_xy);
+
+            // Verify both slice 0 (mip 0 + tail mip) and slice 1 (mip 0).
+            for &(slice, mip) in &[(0u32, 0u32), (0u32, mips - 1), (1u32, 0u32)] {
+                let m = &layout.mips[mip as usize];
+                let row_pitch = (m.width * elem_bytes).next_multiple_of(256);
+                let dst_bytes = (row_pitch * m.height) as usize;
+
+                let mut cpu_linear = vec![0u8; dst_bytes];
+                layout
+                    .detile(&tiled, mip, slice, &mut cpu_linear, row_pitch as usize, dst_bytes)
+                    .expect("cpu detile");
+
+                let (params, gx, gy) =
+                    Detile2dParams::for_subresource(&layout, mip, slice, row_pitch)
+                        .expect("detile params");
+
+                let dev_dst = make_buffer(
+                    &gpu.device,
+                    D3D12_HEAP_TYPE_DEFAULT,
+                    dst_bytes.max(256) as u64,
+                    D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                );
+                let rb_dst = make_buffer(
+                    &gpu.device,
+                    D3D12_HEAP_TYPE_READBACK,
+                    dst_bytes.max(256) as u64,
+                    D3D12_RESOURCE_FLAG_NONE,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                );
+
+                gpu.run(|list, lib| unsafe {
+                    list.SetComputeRootSignature(&lib.detile_2d.root);
+                    list.SetPipelineState(&lib.detile_2d.pso);
+                    list.SetComputeRoot32BitConstants(
+                        0,
+                        12,
+                        (&raw const params).cast(),
+                        0,
+                    );
+                    list.SetComputeRootShaderResourceView(1, up_tiled.GetGPUVirtualAddress());
+                    list.SetComputeRootShaderResourceView(2, up_pat.GetGPUVirtualAddress());
+                    list.SetComputeRootUnorderedAccessView(3, dev_dst.GetGPUVirtualAddress());
+                    list.Dispatch(gx, gy, 1);
+
+                    let to_src = D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                            Transition: std::mem::ManuallyDrop::new(D3D12_RESOURCE_TRANSITION_BARRIER {
+                                pResource: std::mem::ManuallyDrop::new(Some(dev_dst.clone())),
+                                Subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                StateBefore: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                                StateAfter: D3D12_RESOURCE_STATE_COPY_SOURCE,
+                            }),
+                        },
+                    };
+                    list.ResourceBarrier(&[to_src]);
+                    list.CopyBufferRegion(&rb_dst, 0, &dev_dst, 0, dst_bytes as u64);
+                });
+
+                let gpu_linear = read_readback::<u8>(&rb_dst, dst_bytes);
+                let active_row = (m.width * elem_bytes) as usize;
+                for y in 0..m.height as usize {
+                    let row_start = y * row_pitch as usize;
+                    assert_eq!(
+                        &gpu_linear[row_start..row_start + active_row],
+                        &cpu_linear[row_start..row_start + active_row],
+                        "GPU detile_2d diverged on elem={elem_bytes} slice={slice} mip={mip} row={y}"
+                    );
+                }
+            }
+        }
     }
 }
