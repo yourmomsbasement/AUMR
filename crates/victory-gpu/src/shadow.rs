@@ -2718,10 +2718,15 @@ fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
 #[target_feature(enable = "avx2")]
 unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
     use std::arch::x86_64::*;
-    let mut runs: Vec<(usize, usize)> = Vec::with_capacity(256);
+    let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut push = |from: usize, len: usize| match runs.last_mut() {
         Some((a, n)) if *a + *n == from => *n += len,
-        _ => runs.push((from, len)),
+        _ => {
+            if runs.is_empty() {
+                runs.reserve(64);
+            }
+            runs.push((from, len));
+        }
     };
     let n = title.len();
     let mut i = 0;
@@ -2761,6 +2766,13 @@ unsafe fn word_runs_avx2(title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
 /// threads (`VICTORY_UNDER_WIDE=0`: on the submitting one).
 fn under_wide() -> bool {
     crate::toggled!("VICTORY_UNDER_WIDE")
+}
+
+/// Whether [`Shadow::merge_under_writes`] uses fast `stale_pages_in` scanning
+/// and batched lock-free `card_changed_runs` collection (`VICTORY_FAST_MERGE_UNDER=0`
+/// to disable).
+fn fast_merge_under() -> bool {
+    crate::toggled!("VICTORY_FAST_MERGE_UNDER")
 }
 
 /// What shaders wrote goes into title memory from `at` on: `title` is what
@@ -3216,6 +3228,58 @@ fn stale_pages_in(base: usize, copied: &[u64], a: usize, e: usize, written: &[(u
         .collect()
 }
 
+/// Fast path for [`stale_pages_in`]: when `all_filled` is true (every page in
+/// `copied` is non-zero), scans only the `written` slice in `[lo, hi)` instead
+/// of iterating every page of `[a, e)` with a binary search per page. Otherwise
+/// uses a linear two-pointer merge over `lo..hi` and `written`.
+fn stale_pages_in_fast(
+    base: usize,
+    copied: &[u64],
+    a: usize,
+    e: usize,
+    written: &[(usize, u64)],
+    all_filled: bool,
+) -> Vec<usize> {
+    let lo = (a / PAGE).max(base);
+    let hi = e.div_ceil(PAGE).min(base + copied.len());
+    if lo >= hi {
+        return Vec::new();
+    }
+    if all_filled {
+        if written.is_empty() {
+            return Vec::new();
+        }
+        let i0 = written.partition_point(|&(p, _)| p < lo);
+        let mut out = Vec::new();
+        for &(page, at_w) in &written[i0..] {
+            if page >= hi {
+                break;
+            }
+            let at = copied[page - base];
+            if (at == 0 || at_w > at) && out.last() != Some(&page) {
+                out.push(page);
+            }
+        }
+        return out;
+    }
+    let mut wi = written.partition_point(|&(p, _)| p < lo);
+    let mut out = Vec::new();
+    for page in lo..hi {
+        let at = copied[page - base];
+        if at == 0 {
+            out.push(page);
+        } else {
+            while wi < written.len() && written[wi].0 < page {
+                wi += 1;
+            }
+            if wi < written.len() && written[wi].0 == page && written[wi].1 > at {
+                out.push(page);
+            }
+        }
+    }
+    out
+}
+
 /// `runs` (from, to, whether the copy held it before), cut in those of pages
 /// held before (`pages`: page number and asking, in order) to the parts of
 /// each page that were written since (`parts`: a bit for each 4 KiB).
@@ -3362,6 +3426,18 @@ mod stale_tests {
         // Part of a page counts as the page; pages outside the copy do not.
         assert_eq!(stale_pages_in(base, &copied, at(0x101) + 8, at(0x101) + 16, &[]), [0x101]);
         assert!(stale_pages_in(base, &copied, at(0x104), at(0x106), &[(0x104, 9)]).is_empty());
+        assert_eq!(stale_pages_in_fast(base, &copied, at(0x100), at(0x104), &written, false), [0x101, 0x102]);
+        assert_eq!(stale_pages_in_fast(base, &copied, at(0x101) + 8, at(0x101) + 16, &[], false), [0x101]);
+        assert!(stale_pages_in_fast(base, &copied, at(0x104), at(0x106), &[(0x104, 9)], false).is_empty());
+        let all_copied = [5, 5, 5, 5];
+        assert_eq!(
+            stale_pages_in_fast(base, &all_copied, at(0x100), at(0x104), &written, true),
+            stale_pages_in(base, &all_copied, at(0x100), at(0x104), &written)
+        );
+        assert_eq!(
+            stale_pages_in_fast(base, &all_copied, at(0x0ff), at(0x106), &[(0x0ff, 9), (0x102, 6), (0x103, 5), (0x105, 9)], true),
+            stale_pages_in(base, &all_copied, at(0x0ff), at(0x106), &[(0x0ff, 9), (0x102, 6), (0x103, 5), (0x105, 9)])
+        );
     }
 }
 
@@ -4360,9 +4436,15 @@ impl Shadow {
                 note_stale(1);
                 return true;
             };
+            let fast = fast_merge_under();
             let stale: Vec<usize> = {
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                stale_pages_in(base, &copied, a, e, &written)
+                if fast {
+                    let all_filled = self.unfilled_pages.load(Ordering::Acquire) == 0;
+                    stale_pages_in_fast(base, &copied, a, e, &written, all_filled)
+                } else {
+                    stale_pages_in(base, &copied, a, e, &written)
+                }
             };
             if stale.is_empty() {
                 continue;
@@ -4391,6 +4473,19 @@ impl Shadow {
             let total_bytes = std::sync::atomic::AtomicU64::new(0);
             let taken_flags: Vec<std::sync::atomic::AtomicBool> =
                 stale.iter().map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+            struct SyncPageRuns(Vec<std::cell::UnsafeCell<(usize, Vec<(usize, usize)>)>>);
+            // SAFETY: each worker writes strictly to its own unique index `i`
+            // during `each_under`, and slots are read only after the join.
+            unsafe impl Sync for SyncPageRuns {}
+            let page_runs = if fast && self.card.is_some() {
+                Some(SyncPageRuns(
+                    (0..stale.len())
+                        .map(|_| std::cell::UnsafeCell::new((0, Vec::new())))
+                        .collect(),
+                ))
+            } else {
+                None
+            };
             let page_of = |i: usize| -> (usize, usize) { ((stale[i] * PAGE).max(a), ((stale[i] + 1) * PAGE).min(e)) };
             let one = |i: usize| {
                 let (lo, hi) = page_of(i);
@@ -4406,12 +4501,24 @@ impl Shadow {
                         Ok(Some(runs)) => {
                             if !runs.is_empty() {
                                 let mut r_bytes = 0u64;
-                                self.card_changed_runs(runs.iter().map(|&(r, m)| {
-                                    r_bytes += m as u64;
-                                    (lo - start + r, lo - start + r + m)
-                                }));
-                                total_runs.fetch_add(runs.len() as u64, Ordering::Relaxed);
-                                total_bytes.fetch_add(r_bytes, Ordering::Relaxed);
+                                if let Some(ref slots) = page_runs {
+                                    for &(_, m) in &runs {
+                                        r_bytes += m as u64;
+                                    }
+                                    total_runs.fetch_add(runs.len() as u64, Ordering::Relaxed);
+                                    total_bytes.fetch_add(r_bytes, Ordering::Relaxed);
+                                    // SAFETY: index `i` is unique to this task.
+                                    unsafe {
+                                        *slots.0[i].get() = (lo - start, runs);
+                                    }
+                                } else {
+                                    self.card_changed_runs(runs.iter().map(|&(r, m)| {
+                                        r_bytes += m as u64;
+                                        (lo - start + r, lo - start + r + m)
+                                    }));
+                                    total_runs.fetch_add(runs.len() as u64, Ordering::Relaxed);
+                                    total_bytes.fetch_add(r_bytes, Ordering::Relaxed);
+                                }
                             }
                             if (stale[i] * PAGE).max(start) >= a && ((stale[i] + 1) * PAGE).min(end) <= e {
                                 taken_flags[i].store(true, Ordering::Relaxed);
@@ -4434,18 +4541,22 @@ impl Shadow {
             let run_count = total_runs.into_inner();
             let run_bytes = total_bytes.into_inner();
             if run_count > 0 {
+                if let Some(slots) = page_runs {
+                    self.card_changed_runs(slots.0.into_iter().flat_map(|cell| {
+                        let (off, runs) = cell.into_inner();
+                        runs.into_iter().map(move |(r, m)| (off + r, off + r + m))
+                    }));
+                }
                 MERGED[1].fetch_add(run_count, Ordering::Relaxed);
                 MERGED[2].fetch_add(run_bytes, Ordering::Relaxed);
             }
-            let taken: Vec<usize> = stale
-                .iter()
-                .zip(&taken_flags)
-                .filter_map(|(&page, ok)| ok.load(Ordering::Relaxed).then_some(page))
-                .collect();
             {
                 let mut copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
                 let mut filled = 0usize;
-                for page in taken {
+                for (&page, ok) in stale.iter().zip(&taken_flags) {
+                    if !ok.load(Ordering::Relaxed) {
+                        continue;
+                    }
                     if let Some(at) = copied.get_mut(page - base) {
                         if *at == 0 && now != 0 {
                             filled += 1;

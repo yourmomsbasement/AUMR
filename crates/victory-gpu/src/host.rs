@@ -7030,7 +7030,14 @@ impl Host {
             Default::default();
         let mut prelude_has_dup = false;
         for (run_idx, list) in runs.iter().enumerate() {
-            list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
+            let own_bits = own.as_ref().and_then(|o| o.list_bits(list));
+            list.run_deferred(&mut batch, &air, |i| {
+                if let Some(bits) = own_bits {
+                    bits.get(i >> 6).is_some_and(|&w| (w >> (i & 63)) & 1 != 0)
+                } else {
+                    own.as_ref().is_some_and(|own| own.takes(list, i))
+                }
+            });
             firsts.push(lists.len());
             // (None unless `VICTORY_PRELUDE_UPLOADS=1`.)
             let uploads = list.prelude_uploads(&mut batch);
