@@ -1960,7 +1960,7 @@ fn unlocked() -> bool {
     if UNLOCKED_IN_TEST.get() {
         return true;
     }
-    crate::asked_for!("VICTORY_FAULT_UNLOCKED")
+    crate::toggled!("VICTORY_FAULT_UNLOCKED")
 }
 
 #[cfg(test)]
@@ -3188,6 +3188,52 @@ fn protect_here(g: &mut Guards, from: usize, to: usize) {
         return;
     }
     let mut uncommitted_until = from;
+    if !soft.is_empty() && crate::toggled!("VICTORY_COALESCE_PROTECT_HERE") {
+        let mut soft_count = 0u64;
+        let mut block = from;
+        while block < to {
+            if in_books(block) {
+                let s0 = block;
+                while block < to && in_books(block) {
+                    block += 1;
+                }
+                note(g, s0, block);
+                soft_count += (block - s0) as u64;
+                continue;
+            }
+            let r0 = block;
+            while block < to && !in_books(block) {
+                block += 1;
+            }
+            let r1 = block;
+            if r0 >= uncommitted_until && set(r0, r1) {
+                note(g, r0, r1);
+                continue;
+            }
+            for b in r0..r1 {
+                if b >= uncommitted_until && set(b, b + 1) {
+                    note(g, b, b + 1);
+                    continue;
+                }
+                PROTECTED.clear(b);
+                if b >= uncommitted_until {
+                    uncommitted_until = uncommitted_end(b);
+                    #[cfg(feature = "diagnostics")]
+                    tally(9, 1);
+                }
+                if b < uncommitted_until {
+                    g.absent.insert(b);
+                    if known_holes() && placeholder(b) {
+                        g.held.insert(b);
+                    }
+                }
+            }
+        }
+        if soft_count > 0 {
+            SOFT_GUARDS[0].fetch_add(soft_count, std::sync::atomic::Ordering::Relaxed);
+        }
+        return;
+    }
     for block in from..to {
         if in_books(block) {
             note(g, block, block + 1);
