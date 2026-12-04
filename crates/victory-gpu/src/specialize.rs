@@ -33,6 +33,118 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SPECIALIZE").is_some_and(|v| v == "1"))
 }
 
+/// Whether persistent disk caching of specialized DXIL + guard keys is enabled
+/// (`VICTORY_SPECIALIZE_CACHE=0` disables; ON by default when `VICTORY_SPECIALIZE=1`).
+fn cache_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SPECIALIZE_CACHE").is_none_or(|v| v != "0"))
+}
+
+const SPEC_MAGIC: &[u8; 4] = b"VSP1";
+
+struct CachedSpec {
+    total_consts: usize,
+    overrides: Vec<(u8, u32, u32)>,
+    dxil: Vec<u8>,
+}
+
+fn encode_spec(
+    translation: &[u8; 32],
+    total_consts: usize,
+    overrides: &[(u8, u32, u32)],
+    dxil: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::with_capacity(4 + 32 + 4 + 4 + overrides.len() * 9 + 4 + dxil.len());
+    out.extend_from_slice(SPEC_MAGIC);
+    out.extend_from_slice(translation);
+    out.extend_from_slice(&(total_consts as u32).to_le_bytes());
+    out.extend_from_slice(&(overrides.len() as u32).to_le_bytes());
+    for &(slot, dword, val) in overrides {
+        out.push(slot);
+        out.extend_from_slice(&dword.to_le_bytes());
+        out.extend_from_slice(&val.to_le_bytes());
+    }
+    out.extend_from_slice(&(dxil.len() as u32).to_le_bytes());
+    out.extend_from_slice(dxil);
+    out
+}
+
+fn decode_spec(bytes: &[u8], expected_translation: &[u8; 32]) -> Option<CachedSpec> {
+    if bytes.len() < 4 + 32 + 8 + 4 || &bytes[0..4] != SPEC_MAGIC {
+        return None;
+    }
+    if &bytes[4..36] != expected_translation {
+        return None;
+    }
+    let total_consts = u32::from_le_bytes(bytes[36..40].try_into().ok()?) as usize;
+    let count = u32::from_le_bytes(bytes[40..44].try_into().ok()?) as usize;
+    if count == 0 || count > MAX_TRACKED_CONSTS {
+        return None;
+    }
+    let mut pos = 44usize;
+    let overrides_end = pos.checked_add(count.checked_mul(9)?)?;
+    if overrides_end.checked_add(4)? > bytes.len() {
+        return None;
+    }
+    let mut overrides = Vec::with_capacity(count);
+    for _ in 0..count {
+        let slot = bytes[pos];
+        let dword = u32::from_le_bytes(bytes[pos + 1..pos + 5].try_into().ok()?);
+        let val = u32::from_le_bytes(bytes[pos + 5..pos + 9].try_into().ok()?);
+        overrides.push((slot, dword, val));
+        pos += 9;
+    }
+    let dxil_len = u32::from_le_bytes(bytes[pos..pos + 4].try_into().ok()?) as usize;
+    pos += 4;
+    if dxil_len == 0 || pos.checked_add(dxil_len)? != bytes.len() {
+        return None;
+    }
+    Some(CachedSpec {
+        total_consts,
+        overrides,
+        dxil: bytes[pos..pos + dxil_len].to_vec(),
+    })
+}
+
+fn spec_cache_path(shader_hash: &str) -> Option<std::path::PathBuf> {
+    if !cache_on() {
+        return None;
+    }
+    let dir = crate::pipeline::library::folder()?.join("specialize");
+    Some(dir.join(format!("{shader_hash}.spec")))
+}
+
+fn load_cached_spec(shader_hash: &str) -> Option<CachedSpec> {
+    let path = spec_cache_path(shader_hash)?;
+    let bytes = std::fs::read(&path).ok()?;
+    let translation = crate::shader_cache::translation();
+    decode_spec(&bytes, &translation)
+}
+
+fn save_cached_spec(
+    shader_hash: &str,
+    total_consts: usize,
+    overrides: &[(u8, u32, u32)],
+    dxil: &[u8],
+) {
+    let Some(path) = spec_cache_path(shader_hash) else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return;
+        }
+    }
+    let translation = crate::shader_cache::translation();
+    let data = encode_spec(&translation, total_consts, overrides, dxil);
+    let tmp = path.with_extension(format!("spec.tmp.{}", std::process::id()));
+    if std::fs::write(&tmp, &data).is_ok() {
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    }
+}
+
 struct SpecializedPso {
     /// `(root_slot, dword, expected_value)` checked on every dispatch.
     guard: Vec<(u8, u32, u32)>,
@@ -56,9 +168,12 @@ enum SlotState {
 
 struct CompileJob {
     pipeline_id: usize,
+    shader_hash: String,
     name: String,
-    container: Vec<u8>,
+    container: Option<Vec<u8>>,
+    cached_dxil: Option<Vec<u8>>,
     root: ID3D12RootSignature,
+    root_blob: Vec<u8>,
     generic_dxil_len: usize,
     generic_cbvs: Vec<u8>,
     generic_srvs: Vec<u8>,
@@ -73,6 +188,7 @@ static WORKER: OnceLock<mpsc::SyncSender<CompileJob>> = OnceLock::new();
 static HITS: AtomicU64 = AtomicU64::new(0);
 static FALLBACKS: AtomicU64 = AtomicU64::new(0);
 static COMPILED: AtomicU64 = AtomicU64::new(0);
+static CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 
 fn slots() -> &'static RwLock<HashMap<usize, Arc<Mutex<SlotState>>>> {
     SLOTS.get_or_init(|| RwLock::new(HashMap::new()))
@@ -104,27 +220,37 @@ fn set_slot_state(pipeline_id: usize, state: SlotState) {
 }
 
 fn run_compile_job(job: CompileJob) {
-    let Ok(spec) = victory_shader::emit::translate_specialized(&job.container, &job.overrides) else {
-        set_slot_state(job.pipeline_id, SlotState::Disabled);
-        return;
+    let from_cache = job.cached_dxil.is_some();
+    let dxil = if let Some(cached) = job.cached_dxil {
+        cached
+    } else {
+        let Some(container) = job.container.as_deref() else {
+            set_slot_state(job.pipeline_id, SlotState::Disabled);
+            return;
+        };
+        let Ok(spec) = victory_shader::emit::translate_specialized(container, &job.overrides) else {
+            set_slot_state(job.pipeline_id, SlotState::Disabled);
+            return;
+        };
+        // Profitability gate: only keep the specialized variant if constant folding /
+        // branch pruning / DCE shrank the emitted DXIL by at least 5% (avoids extra
+        // PSO switches for trivial 4-byte constant substitutions).
+        if spec.dxil.len() * 100 > job.generic_dxil_len * 95 {
+            set_slot_state(job.pipeline_id, SlotState::Disabled);
+            return;
+        }
+        // Root-signature compatibility check: specialized shader's bindings must be a
+        // subset of the generic pipeline's root signature.
+        let subset = spec.root_cbvs.iter().all(|s| job.generic_cbvs.contains(s))
+            && spec.root_srvs.iter().all(|s| job.generic_srvs.contains(s))
+            && spec.root_uavs.iter().all(|s| job.generic_uavs.contains(s))
+            && spec.samplers.len() <= job.generic_samplers;
+        if !subset {
+            set_slot_state(job.pipeline_id, SlotState::Disabled);
+            return;
+        }
+        spec.dxil
     };
-    // Profitability gate: only keep the specialized variant if constant folding /
-    // branch pruning / DCE shrank the emitted DXIL by at least 5% (avoids extra
-    // PSO switches for trivial 4-byte constant substitutions).
-    if spec.dxil.len() * 100 > job.generic_dxil_len * 95 {
-        set_slot_state(job.pipeline_id, SlotState::Disabled);
-        return;
-    }
-    // Root-signature compatibility check: specialized shader's bindings must be a
-    // subset of the generic pipeline's root signature.
-    let subset = spec.root_cbvs.iter().all(|s| job.generic_cbvs.contains(s))
-        && spec.root_srvs.iter().all(|s| job.generic_srvs.contains(s))
-        && spec.root_uavs.iter().all(|s| job.generic_uavs.contains(s))
-        && spec.samplers.len() <= job.generic_samplers;
-    if !subset {
-        set_slot_state(job.pipeline_id, SlotState::Disabled);
-        return;
-    }
     let mut device: Option<ID3D12Device> = None;
     // SAFETY: `job.root` is a valid live ID3D12RootSignature.
     if unsafe { job.root.GetDevice(&mut device) }.is_err() {
@@ -138,28 +264,44 @@ fn run_compile_job(job: CompileJob) {
     let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
         pRootSignature: std::mem::ManuallyDrop::new(Some(job.root.clone())),
         CS: D3D12_SHADER_BYTECODE {
-            pShaderBytecode: spec.dxil.as_ptr().cast(),
-            BytecodeLength: spec.dxil.len(),
+            pShaderBytecode: dxil.as_ptr().cast(),
+            BytecodeLength: dxil.len(),
         },
         ..Default::default()
     };
-    // SAFETY: `desc` points to live `spec.dxil` and `job.root`.
-    let pso_res: windows::core::Result<ID3D12PipelineState> =
-        unsafe { device.CreateComputePipelineState(&desc) };
+    let pso_res: windows::core::Result<ID3D12PipelineState> = if !job.root_blob.is_empty() && cache_on() {
+        let lib_name = crate::pipeline::library::name("compute-spec", &job.root_blob, &[&dxil], "");
+        crate::pipeline::library::pipeline(
+            &lib_name,
+            // SAFETY: `desc` points to live `dxil` and `job.root`.
+            |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
+            // SAFETY: `desc` points to live `dxil` and `job.root`.
+            || unsafe { device.CreateComputePipelineState(&desc) },
+        )
+    } else {
+        // SAFETY: `desc` points to live `dxil` and `job.root`.
+        unsafe { device.CreateComputePipelineState(&desc) }
+    };
     let _ = std::mem::ManuallyDrop::into_inner(desc.pRootSignature);
     match pso_res {
         Ok(pso) => {
+            if !from_cache {
+                save_cached_spec(&job.shader_hash, job.total_consts, &job.overrides, &dxil);
+            } else {
+                CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+            }
             let saved_pct = 100.0
-                * (job.generic_dxil_len.saturating_sub(spec.dxil.len()) as f64)
+                * (job.generic_dxil_len.saturating_sub(dxil.len()) as f64)
                 / (job.generic_dxil_len.max(1) as f64);
             let n = COMPILED.fetch_add(1, Ordering::Relaxed) + 1;
+            let src = if from_cache { "cached" } else { "compiled" };
             tracing::info!(
-                "specialize #{n}: {} ({}/{} consts): DXIL {} -> {} bytes (-{saved_pct:.1}%)",
+                "specialize #{n} ({src}): {} ({}/{} consts): DXIL {} -> {} bytes (-{saved_pct:.1}%)",
                 job.name,
                 job.overrides.len(),
                 job.total_consts,
                 job.generic_dxil_len,
-                spec.dxil.len(),
+                dxil.len(),
             );
             set_slot_state(
                 job.pipeline_id,
@@ -200,37 +342,70 @@ pub(crate) fn maybe_bind(
         Some(s) => s,
         None => {
             let t = stage.translated();
-            let mut keys: Vec<(u8, u32)> = t
-                .host
-                .user_data
-                .iter()
-                .filter(|u| u.root == RootType::Constants)
-                .map(|u| (u.slot, u.dword))
-                .collect();
-            keys.sort_unstable();
-            keys.dedup();
-            let initial = if keys.is_empty() || keys.len() > MAX_TRACKED_CONSTS {
-                SlotState::Disabled
+            let mut cached_job: Option<CompileJob> = None;
+            let initial = if let Some(cached) = load_cached_spec(&stage.shader.hash) {
+                cached_job = Some(CompileJob {
+                    pipeline_id,
+                    shader_hash: stage.shader.hash.clone(),
+                    name: p.name.clone(),
+                    container: None,
+                    cached_dxil: Some(cached.dxil),
+                    root: p.root.clone(),
+                    root_blob: p.root_blob.clone(),
+                    generic_dxil_len: t.host.dxil.len(),
+                    generic_cbvs: Vec::new(),
+                    generic_srvs: Vec::new(),
+                    generic_uavs: Vec::new(),
+                    generic_samplers: 0,
+                    overrides: cached.overrides,
+                    total_consts: cached.total_consts,
+                });
+                SlotState::Compiling
             } else {
-                let values: Vec<u32> = keys
+                let mut keys: Vec<(u8, u32)> = t
+                    .host
+                    .user_data
                     .iter()
-                    .map(|&(s, d)| read_const(s, d).unwrap_or(0))
+                    .filter(|u| u.root == RootType::Constants)
+                    .map(|u| (u.slot, u.dword))
                     .collect();
-                let stable_mask = if keys.len() == 32 {
-                    u32::MAX
+                keys.sort_unstable();
+                keys.dedup();
+                if keys.is_empty() || keys.len() > MAX_TRACKED_CONSTS {
+                    SlotState::Disabled
                 } else {
-                    (1u32 << keys.len()) - 1
-                };
-                SlotState::Observing {
-                    keys,
-                    values,
-                    stable_mask,
-                    count: 1,
+                    let values: Vec<u32> = keys
+                        .iter()
+                        .map(|&(s, d)| read_const(s, d).unwrap_or(0))
+                        .collect();
+                    let stable_mask = if keys.len() == 32 {
+                        u32::MAX
+                    } else {
+                        (1u32 << keys.len()) - 1
+                    };
+                    SlotState::Observing {
+                        keys,
+                        values,
+                        stable_mask,
+                        count: 1,
+                    }
                 }
             };
             let arc = Arc::new(Mutex::new(initial));
-            let mut map = slots().write().unwrap_or_else(|e| e.into_inner());
-            map.entry(pipeline_id).or_insert_with(|| arc.clone()).clone()
+            let inserted = {
+                let mut map = slots().write().unwrap_or_else(|e| e.into_inner());
+                let existed = map.contains_key(&pipeline_id);
+                let slot = map.entry(pipeline_id).or_insert_with(|| arc.clone()).clone();
+                (!existed, slot)
+            };
+            if inserted.0 {
+                if let Some(job) = cached_job {
+                    if worker().try_send(job).is_err() {
+                        *inserted.1.lock().unwrap_or_else(|e| e.into_inner()) = SlotState::Disabled;
+                    }
+                }
+            }
+            inserted.1
         }
     };
 
@@ -254,8 +429,9 @@ pub(crate) fn maybe_bind(
                 let h = HITS.fetch_add(1, Ordering::Relaxed) + 1;
                 if h == 1000 || h % 25000 == 0 {
                     tracing::info!(
-                        "specialize stats: compiled={} hits={} fallbacks={}",
+                        "specialize stats: compiled={} cache_hits={} hits={} fallbacks={}",
                         COMPILED.load(Ordering::Relaxed),
+                        CACHE_HITS.load(Ordering::Relaxed),
                         h,
                         FALLBACKS.load(Ordering::Relaxed),
                     );
@@ -295,9 +471,12 @@ pub(crate) fn maybe_bind(
                 let t = stage.translated();
                 let job = CompileJob {
                     pipeline_id,
+                    shader_hash: stage.shader.hash.clone(),
                     name: p.name.clone(),
-                    container: stage.shader.container.clone(),
+                    container: Some(stage.shader.container_bytes().into_owned()),
+                    cached_dxil: None,
                     root: p.root.clone(),
+                    root_blob: p.root_blob.clone(),
                     generic_dxil_len: t.host.dxil.len(),
                     generic_cbvs: t.host.root_cbvs.clone(),
                     generic_srvs: t.host.root_srvs.clone(),
@@ -314,5 +493,26 @@ pub(crate) fn maybe_bind(
             }
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spec_cache_roundtrip_and_translation_invalidation() {
+        let trans = [0xABu8; 32];
+        let overrides = vec![(0u8, 1u32, 42u32), (2u8, 7u32, 0xDEAD_BEEFu32)];
+        let dxil = vec![1u8, 2, 3, 4, 5, 6, 7, 8];
+        let encoded = encode_spec(&trans, 5, &overrides, &dxil);
+        let decoded = decode_spec(&encoded, &trans).expect("valid decode");
+        assert_eq!(decoded.total_consts, 5);
+        assert_eq!(decoded.overrides, overrides);
+        assert_eq!(decoded.dxil, dxil);
+
+        let wrong_trans = [0xCDu8; 32];
+        assert!(decode_spec(&encoded, &wrong_trans).is_none());
+        assert!(decode_spec(&encoded[..10], &trans).is_none());
     }
 }

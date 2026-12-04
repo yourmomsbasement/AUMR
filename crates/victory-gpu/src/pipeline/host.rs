@@ -476,6 +476,9 @@ pub(crate) struct HostPipeline {
     pub(crate) launch: Option<Launch>,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
+    /// Serialized root signature bytes (populated for compute pipelines so
+    /// specialized PSOs can key into `pipeline::library`).
+    pub(crate) root_blob: Vec<u8>,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
@@ -759,6 +762,7 @@ impl HostPipeline {
                 launch: None,
                 pso,
                 root,
+                root_blob: root_blob.to_vec(),
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -832,6 +836,7 @@ impl HostPipeline {
                 launch,
                 pso,
                 root,
+                root_blob: Vec::new(),
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -949,6 +954,7 @@ impl HostPipeline {
             launch: None,
             pso,
             root,
+            root_blob: Vec::new(),
             stages: bound,
             name: format!("{shaders:?}"),
             slots: g.slots(),

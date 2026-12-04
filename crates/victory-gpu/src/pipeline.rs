@@ -16,9 +16,10 @@
 //! our null command-list limits keep from running.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::mem::offset_of;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
@@ -54,18 +55,126 @@ pub(crate) struct ComputeHead {
     stage: Bytecode,
 }
 
+/// Whether shader containers are spooled to a temporary file in the pipeline
+/// cache directory instead of held in private heap RAM (`VICTORY_SHADER_SPOOL`,
+/// ON by default; `=0` keeps raw containers in RAM). Drops ~189 MB of permanent
+/// private commit across the ~19,000 shader containers created at startup while
+/// `Shader::container_bytes()` reads back via lock-free `seek_read` on first use.
+#[cfg(windows)]
+fn spool_shaders() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_SPOOL").is_none_or(|v| v != "0"))
+}
+
+#[cfg(windows)]
+struct ContainerSpool {
+    file: std::fs::File,
+    next_offset: Mutex<u64>,
+}
+
+#[cfg(windows)]
+impl ContainerSpool {
+    fn open() -> Option<&'static Self> {
+        static SPOOL: OnceLock<Option<ContainerSpool>> = OnceLock::new();
+        SPOOL
+            .get_or_init(|| {
+                if !spool_shaders() {
+                    return None;
+                }
+                let dir = library::folder()?;
+                let _ = std::fs::create_dir_all(&dir);
+                let path = dir.join(format!("containers-{}.tmp", std::process::id()));
+                use std::os::windows::fs::OpenOptionsExt;
+                const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+                const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x0000_0100;
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .custom_flags(FILE_FLAG_DELETE_ON_CLOSE | FILE_ATTRIBUTE_TEMPORARY)
+                    .open(&path)
+                    .ok()?;
+                Some(ContainerSpool {
+                    file,
+                    next_offset: Mutex::new(0),
+                })
+            })
+            .as_ref()
+    }
+
+    fn write(&self, bytes: &[u8]) -> Option<u64> {
+        use std::os::windows::fs::FileExt;
+        let offset = {
+            let mut next = self.next_offset.lock().unwrap_or_else(|e| e.into_inner());
+            let off = *next;
+            *next = off.checked_add(bytes.len() as u64)?;
+            off
+        };
+        let mut written = 0usize;
+        while written < bytes.len() {
+            let n = self.file.seek_write(&bytes[written..], offset + written as u64).ok()?;
+            if n == 0 {
+                return None;
+            }
+            written += n;
+        }
+        Some(offset)
+    }
+
+    fn read(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
+        use std::os::windows::fs::FileExt;
+        let mut buf = vec![0u8; len];
+        let mut got = 0usize;
+        while got < len {
+            let n = self.file.seek_read(&mut buf[got..], offset + got as u64).ok()?;
+            if n == 0 {
+                return None;
+            }
+            got += n;
+        }
+        Some(buf)
+    }
+}
+
+enum ContainerBacking {
+    Memory(Vec<u8>),
+    #[cfg(windows)]
+    Spooled(u64),
+}
+
 /// A shader container a title passed, shared by every pipeline with the
 /// same bytes.
 pub(crate) struct Shader {
     pub(crate) stage: &'static str,
     /// The first 8 bytes of its BLAKE3, as logged.
     pub(crate) hash: String,
-    pub(crate) container: Vec<u8>,
+    /// Uncompressed length of the container.
+    pub(crate) container_len: usize,
+    backing: ContainerBacking,
     /// Its part in the stand-in for the indirect light.
     #[cfg(windows)]
     pub(crate) ambient: Option<crate::ambient::Role>,
     #[cfg(windows)]
     translated: OnceLock<Option<Translated>>,
+}
+
+impl Shader {
+    /// Returns the shader container bytes (borrowing in-memory containers or
+    /// reading back from the temporary spool file).
+    pub(crate) fn container_bytes(&self) -> Cow<'_, [u8]> {
+        match &self.backing {
+            ContainerBacking::Memory(bytes) => Cow::Borrowed(bytes),
+            #[cfg(windows)]
+            ContainerBacking::Spooled(offset) => {
+                if let Some(bytes) = ContainerSpool::open().and_then(|s| s.read(*offset, self.container_len)) {
+                    Cow::Owned(bytes)
+                } else {
+                    Cow::Borrowed(&[])
+                }
+            }
+        }
+    }
 }
 
 impl std::fmt::Debug for Shader {
@@ -75,7 +184,7 @@ impl std::fmt::Debug for Shader {
 }
 
 /// Every container seen, by full content hash.
-static SHADERS: Mutex<Option<HashMap<[u8; 32], Arc<Shader>>>> = Mutex::new(None);
+static SHADERS: RwLock<Option<HashMap<[u8; 32], Arc<Shader>>>> = RwLock::new(None);
 
 /// For the memory lines: containers kept and their bytes, translations
 /// kept and the bytes of their host code. None of them is ever let go.
@@ -105,10 +214,12 @@ pub(crate) fn kept() -> [u64; 7] {
 /// Used only when `VICTORY_GPU_PASS_PROFILE=1`.
 #[cfg(windows)]
 pub(crate) fn debug_name_for_hash(hash: &str) -> Option<String> {
-    let shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    let map = shaders.as_ref()?;
-    let shader = map.values().find(|s| s.hash == hash)?;
-    let bytes = &shader.container;
+    let shader = {
+        let shaders = SHADERS.read().unwrap_or_else(|e| e.into_inner());
+        let map = shaders.as_ref()?;
+        map.values().find(|s| s.hash == hash).cloned()?
+    };
+    let bytes = shader.container_bytes();
     for prefix in [&b"CS_"[..], &b"PS_"[..], &b"MS_"[..], &b"VS_"[..], &b"AS_"[..]] {
         if let Some(pos) = bytes.windows(prefix.len()).position(|w| w == prefix) {
             let end = bytes[pos..]
@@ -129,24 +240,46 @@ pub(crate) fn debug_name_for_hash(hash: &str) -> Option<String> {
 /// The shared container for `bytes`.
 fn shader(stage: &'static str, bytes: &[u8]) -> Arc<Shader> {
     let full = blake3::hash(bytes);
-    let mut shaders = SHADERS.lock().unwrap_or_else(|e| e.into_inner());
-    shaders
-        .get_or_insert_with(HashMap::new)
-        .entry(*full.as_bytes())
-        .or_insert_with(|| {
-            KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            KEPT[1].fetch_add(bytes.len() as u64, std::sync::atomic::Ordering::Relaxed);
-            Arc::new(Shader {
-                stage,
-                hash: full.to_hex()[..16].to_owned(),
-                container: bytes.to_vec(),
-                #[cfg(windows)]
-                ambient: (stage == "compute").then(|| crate::ambient::role(bytes)).flatten(),
-                #[cfg(windows)]
-                translated: OnceLock::new(),
-            })
-        })
-        .clone()
+    let key = *full.as_bytes();
+    if let Some(existing) = SHADERS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|map| map.get(&key).cloned())
+    {
+        return existing;
+    }
+    // Spool to temp file outside the SHADERS lock so concurrent pipeline creation
+    // never stalls and unused containers take 0 bytes of private heap RAM.
+    #[cfg(windows)]
+    let (backing, stored_len) = if let Some(offset) = ContainerSpool::open().and_then(|s| s.write(bytes)) {
+        (ContainerBacking::Spooled(offset), 0u64)
+    } else {
+        (ContainerBacking::Memory(bytes.to_vec()), bytes.len() as u64)
+    };
+    #[cfg(not(windows))]
+    let (backing, stored_len) = (ContainerBacking::Memory(bytes.to_vec()), bytes.len() as u64);
+    #[cfg(windows)]
+    let ambient = (stage == "compute").then(|| crate::ambient::role(bytes)).flatten();
+    let candidate = Arc::new(Shader {
+        stage,
+        hash: full.to_hex()[..16].to_owned(),
+        container_len: bytes.len(),
+        backing,
+        #[cfg(windows)]
+        ambient,
+        #[cfg(windows)]
+        translated: OnceLock::new(),
+    });
+    let mut shaders = SHADERS.write().unwrap_or_else(|e| e.into_inner());
+    let map = shaders.get_or_insert_with(HashMap::new);
+    if let Some(existing) = map.get(&key) {
+        return existing.clone();
+    }
+    KEPT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    KEPT[1].fetch_add(stored_len, std::sync::atomic::Ordering::Relaxed);
+    map.insert(key, candidate.clone());
+    candidate
 }
 
 /// A translated shader and the console resources its code reads.
@@ -174,14 +307,15 @@ impl Shader {
     pub(crate) fn translated(&self) -> Option<&Translated> {
         self.translated
             .get_or_init(|| {
-                let done = translate(&self.container);
+                let container = self.container_bytes();
+                let done = translate(&container);
                 // `VICTORY_SHADER_SAVE=<dir>`: each shader as the title gave it (`.cdxil`) and as
                 // translated (`.dxil`), by the hash crash reports name it with
                 if let Some(dir) = std::env::var_os("VICTORY_SHADER_SAVE") {
                     let dir = std::path::PathBuf::from(dir);
                     let _ = std::fs::create_dir_all(&dir);
                     let stem = format!("{}.{}", self.hash, self.stage);
-                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &self.container);
+                    let _ = std::fs::write(dir.join(format!("{stem}.cdxil")), &*container);
                     if let Ok(t) = &done {
                         let _ = std::fs::write(dir.join(format!("{stem}.dxil")), &t.host.dxil);
                     }
@@ -216,7 +350,8 @@ impl Shader {
     /// The console programs of the container; `None` if they are not known.
     pub(crate) fn programs(&self) -> Option<Vec<victory_shader::NativeProgram>> {
         use victory_shader::{Container, FourCC};
-        let c = Container::parse(&self.container).ok()?;
+        let container = self.container_bytes();
+        let c = Container::parse(&container).ok()?;
         let part = c.part(FourCC::DXIL).or(c.part(FourCC::ACCC))?;
         victory_shader::native_programs(part.data).ok()
     }
@@ -311,7 +446,8 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
     if shader.stage != "compute" {
         return false;
     }
-    let Ok(c) = Container::parse(&shader.container) else {
+    let container = shader.container_bytes();
+    let Ok(c) = Container::parse(&container) else {
         return false;
     };
     c.part(FourCC::DXIL)
@@ -470,7 +606,7 @@ pub(crate) fn bound(this: This) {
     }
     let frame = crate::frame::current();
     for shader in &p.shaders {
-        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container.len(), hash = %shader.hash, "first bind");
+        tracing::info!(pipeline = ?this, frame, stage = shader.stage, size = shader.container_len, hash = %shader.hash, "first bind");
     }
 }
 
@@ -793,7 +929,7 @@ pub(crate) mod host;
 #[cfg(windows)]
 pub mod known;
 #[cfg(windows)]
-mod library;
+pub(crate) mod library;
 #[cfg(windows)]
 mod make;
 
@@ -843,7 +979,7 @@ mod tests {
         pipeline(p)
             .shaders
             .iter()
-            .map(|s| (s.stage, s.container.clone()))
+            .map(|s| (s.stage, s.container_bytes().into_owned()))
             .collect()
     }
 

@@ -63,7 +63,7 @@ pub fn use_pipeline_cache(dir: PathBuf) {
 }
 
 /// The folder the library is kept in.
-pub(super) fn folder() -> Option<PathBuf> {
+pub(crate) fn folder() -> Option<PathBuf> {
     DIR.get().cloned()
 }
 
