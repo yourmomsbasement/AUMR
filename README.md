@@ -23,21 +23,23 @@ Measured on **AMD Ryzen 7 9800X3D** (8 physical Zen 5 cores, SMT off) · **NVIDI
 
 ### PGO Progression (Series S Profile, DLSS Quality)
 
-| Metric | PGO-v15 | PGO-v17 | PGO-v18 | PGO-v19 (`4ace84ab`) | Change (v15 → v19) |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| `victory-submit` (`prep_med`) | `16.90 ms` | `16.40 ms` | `17.10 ms` | **`13.80 ms`** | **`-18.3%`** (`-3.10 ms`) |
-| Buffer/texture `copies_med` | `6.05 ms` | `5.35 ms` | `5.90 ms` | **`4.50 ms`** | **`-25.6%`** (`-1.55 ms`) |
-| Peak private commit | — | — | `26,523 MB` | **`25,080 MB`** | **`-1.44 GB`** (vs v18) |
-| In-game best | `26.0 ms` (`38.5 FPS`) | `26.5 ms` (`37.7 FPS`) | `28.1 ms` (`35.6 FPS`) | **`27.0 ms` (`37.0 FPS`)** | — |
-| Device losses | `0` | `0` | `0` | **`0`** | — |
+| Metric | PGO-v15 | PGO-v18 | PGO-v19 (`4ace84ab`) | PGO-v20 (`004d56c7`) |
+| :--- | :---: | :---: | :---: | :---: |
+| `victory-submit` (`prep_med` / `prep_p95`) | `16.90 ms` | `17.10 ms` | **`13.80 ms`** / `23.0 ms` | `15.20 ms` / **`20.4 ms`** |
+| Buffer/texture `copies_med` | `6.05 ms` | `5.90 ms` | **`4.50 ms`** | `4.80 ms` |
+| Overall `frame_ms_p95` | — | — | `2,757.7 ms` | **`54.7 ms`** |
+| In-game median | — | — | `39.20 ms` (7 samples) | **`39.00 ms` (`25.6 FPS`, 10 samples)** |
+| `VIEWS` / other-thread `Queue` lock wait | — | — | — | **`0 ms` / `0 ms`** |
+| Device losses / warnings | `0` / `0` | `0` / `0` | `0` / `0` | **`0` / `0`** |
 
-### Post-PGO-v19 Subsystem Wins (Non-PGO `--release` A/B)
+### Recent Subsystem Wins (Non-PGO `--release` / `diag` A/B)
 
 | Optimization | Commit | Key Measured Impact |
 | :--- | :---: | :--- |
 | 64 KiB `BLOCK_MAX_WRITE` + `parallel_fast >= 16` | `92a01166` | `victory-submit` `19.70 → 18.45 ms`, `steps` `7.70 → 7.25 ms`, `p50` `30.3 → 27.8 ms` |
 | 19-slot `CachedNulls` + `sync_heaps` fast-skip | `34956533` | `sync_heaps` deferred pass **`-70%`** (`1.64–2.09 → 0.41–0.64 ms`), tail wait **`-42%`**, 10-sample in-game med **`44.20 → 38.35 ms`** (`+15.5%` FPS) |
 | Lock-free `VIEWS` SeqLock + `SHAPE_CHUNKS` | `7a6d63f7` | `VIEWS` lock stalls **`1,249 ms → 0 ms`** (`-100%`), **`p99` `72.4 → 56.1 ms`** (`-22.5%`), texture pass **+16% slots in 15% less time** |
+| Decoupled `PendingQueue` + batched `TELL` + `MADE_DUE` guards | `4ed4b716`, `004d56c7` | `TextureQueue` lock acquisitions **`96,827 → 949–1,344`** (`-98.7%`), other-thread wait **`355 → 0 ms`**, `telling` **`253 → 66–131 ms`**, `heaps_end` **`0.50–0.60 ms`** |
 
 > Full PGO tables (including Series X 1440p) and verification details are tracked in [PROGRESS.md](PROGRESS.md).
 

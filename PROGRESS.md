@@ -1,6 +1,6 @@
 # AUMR Progress Statement
 
-**Current HEAD:** `7a6d63f7` (branch `work/victory-memory` / `main`)  
+**Current HEAD:** `004d56c7` (branch `work/victory-memory` / `main`)  
 **Reference Test Hardware:** AMD Ryzen 7 9800X3D (8 physical Zen 5 cores, SMT off) · NVIDIA GeForce RTX 5070 Ti (16 GB VRAM) · Windows 11  
 **Verification Standard:** Every kept change requires passing unit tests, paired A/B benchmarks, zero D3D12 device losses, and visual frame capture verification (`VICTORY_CAPTURE_WORLD=1`) confirming zero rendering artifacts.
 
@@ -56,6 +56,8 @@
 - **64 KiB `BLOCK_MAX_WRITE` fast-path & `parallel_fast` threshold (`92a01166`):** Added a 64 KiB-aligned `BLOCK_MAX_WRITE` table in `watch.rs` (16× fewer atomic loads, extending lock-free `nothing_new_fast` from 2 MiB → 32 MiB), added `nothing_new_slow_covered()` to skip duplicate `covered()` checks in `shadow.rs`, and lowered the `parallel_fast` fan-out threshold from `>= 64` to `>= 16` in `host.rs`. Cut non-PGO `victory-submit` total `19.70 → 18.45 ms`, `steps` `7.70 → 7.25 ms`, and overall `p50` `30.3 → 27.8 ms`.
 - **19-slot `CachedNulls` & `sync_heaps` `quick_key_at` fast-skip (`34956533`):** Expanded `CachedNulls` from 2 slots to all 19 constant null CBV/SRV/UAV variants (`cached_null_for`), wired synchronous `copy_from_now` under `self.made.lock(index)` in `HostHeap::mirror` / `unmake` (race-free, eliminating ~9,000 `Create*View(None)` driver calls/frame) and batched `copy_from` in dynamic-slot paths, and skipped already-mirrored slots in `sync_heaps` via `quick_key_at`. Cut `sync_heaps` deferred `before` pass **`1.64–2.09 ms → 0.41–0.64 ms`** (`-70%`), `making` **`4.30–4.72 ms → 3.39–3.76 ms`** (`-22%`), `victory-submit` tail wait **`0.85–1.05 ms → 0.40–0.68 ms`** (`-42%`), and 10-sample non-PGO in-game median **`44.20 → 38.35 ms`** (`+15.5%` FPS).
 - **100% lock-free `view_at` & placed `SHAPE_CHUNKS` (`7a6d63f7`):** Replaced global `VIEWS` `RwLock` reads on every descriptor lookup with an append-only lock-free `SHAPE_CHUNKS` array (for `PLACED` views) and an atomic-word SeqLock `VIEW_CHUNKS` mirror (for table entries), plus a separate `SHAPE_INDEX` and read-check guard in `forget(resource)`. Eliminated **`1,130 ms` (worker threads) + `119 ms` (texture pass) → `0 ms + 0 ms`** of 5-second `VIEWS` lock stalls (`-100%`), cut non-PGO **`p99` `72.4 → 56.1 ms`** (`-22.5%`) and `diag` `p99` **`144.3 → 68.9 ms`**, and lifted texture pass throughput by **+16% slots in 15% less time** (`70,782` in `1,324 ms` → `82,054` in `1,122 ms`).
+- **Decoupled `PendingQueue`, batched `TELL`, & empty `MADE_DUE` guards (`4ed4b716`, `004d56c7`):** Routed fire-and-forget `WRITE`/`TABLE`/`STALE` texture-queue mutations through a ~15 ns `pending_ops` buffer (`VICTORY_PENDING_QUEUE`, default ON) with CAS `QueueMarks::clear_if` in `TextureQueue::done`, skipped stale `texture_slot_checked` locks when `texture_slot_write` already indicates removal/overwrite, raised `Tells::BATCH` `16 → 128`, and guarded empty `MADE_DUE` locks. Cut `TextureQueue` lock acquisitions per 5 s **`96,827 → 949–1,344`** (**`-98.7%`**), eliminated other-thread queue waits (`355 ms → 0 ms`), cut `telling the queue` **`253 → 66–131 ms`**, and cut `heaps_end` to **`0.50–0.60 ms`**.
+- **Audited correctness & safety fixes (`ed4d41fe`, PRs #2–#7):** Fixed `xasync` detached worker UAF on cancel and `XTaskQueueTerminate(wait=true)` / composite queue ownership, verified faulting 4 KiB subpage protection before retrying restored-page faults, held reclamation exclusion across `KernelWrite` I/O lifetimes, bounded cold-page reclamation scanning to 256 pages/tick with a wrapping `ScanCursor`, and switched tiled-pool upload dedup to exact sorted interval unions.
 
 ---
 
@@ -65,14 +67,16 @@
 
 ### Series S Profile (DLSS Quality)
 
-| Metric | PGO-v15 (`31a55d81`) | PGO-v16 (`8a861408`) | PGO-v17 (`bd90078d`) | PGO-v18 (`48f9aafd`) | PGO-v19 (`4ace84ab`) |
+| Metric | PGO-v15 (`31a55d81`) | PGO-v17 (`bd90078d`) | PGO-v18 (`48f9aafd`) | PGO-v19 (`4ace84ab`) | PGO-v20 (`004d56c7`) |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| Overall `frame_ms_p50` | `27.6 ms` | `28.1 ms` | `27.7 ms` | `29.5 ms` | `29.0 ms` |
-| In-game best | **`26.0 ms` (`38.5 FPS`)** | `26.7 ms` (`37.5 FPS`) | `26.5 ms` (`37.7 FPS`) | `28.1 ms` (`35.6 FPS`) | `27.0 ms` (`37.0 FPS`) |
-| `victory-submit` (`prep_med`) | `16.90 ms` | `17.35 ms` | `16.40 ms` | `17.10 ms` | **`13.80 ms`** |
-| `copies_med` | `6.05 ms` | `5.45 ms` | `5.35 ms` | `5.90 ms` | **`4.50 ms`** |
-| Peak private commit | — | — | — | `26,523 MB` | **`25,080 MB`** (`-1.44 GB`) |
-| Compiler warnings | **`0`** | **`0`** | **`0`** | **`0`** | **`0`** |
+| Overall `frame_ms_p50` | `27.6 ms` | `27.7 ms` | `29.5 ms` | `29.0 ms` | `32.1 ms` (10 in-game) |
+| Overall `frame_ms_p95` | — | — | — | `2,757.7 ms` | **`54.7 ms`** |
+| In-game median | — | — | — | `39.20 ms` (7 samples) | **`39.00 ms` (`25.6 FPS`, 10 samples)** |
+| `victory-submit` (`prep_med` / `prep_p95`) | `16.90 ms` | `16.40 ms` | `17.10 ms` | **`13.80 ms`** / `23.0 ms` | `15.20 ms` / **`20.4 ms`** |
+| `copies_med` | `6.05 ms` | `5.35 ms` | `5.90 ms` | **`4.50 ms`** | `4.80 ms` |
+| `heaps_end` | — | — | — | `0.75 ms` | **`0.70 ms`** |
+| `VIEWS` / other-thread `Queue` lock wait | — | — | — | — | **`0 ms` / `0 ms`** |
+| Compiler warnings / PGO mismatches | **`0` / `0`** | **`0` / `0`** | **`0` / `0`** | **`0` / `0`** | **`0` / `0`** |
 | Device losses | **`0`** | **`0`** | **`0`** | **`0`** | **`0`** |
 
 ### Series X Profile (1440p DLSS Performance)
@@ -88,8 +92,6 @@
 
 ## Active Architectural Roadmap
 
-1. **Texture Queue Lock Contention (`HostHeap::textures`):** Eliminate remaining `285–355 ms` / 5 s contention on the texture queue mutex across recording threads, `sync_heaps`, and the index-picked texture pass.
-2. **PGO-v20 Retraining:** Stack the post-PGO-v19 `watch` 64 KiB `BLOCK_MAX_WRITE`, 19-slot `CachedNulls`, lock-free `VIEWS`/`SHAPES`, and `TextureQueue` optimizations into a fresh PGO release build.
-3. **Pixel-Shader Runtime Specialization:** Extend `VICTORY_SPECIALIZE` (currently compute-only with persistent disk cache) to graphics pixel shaders with invariant root constants.
-4. **User-Space Commit Bitmap & Adaptive Guard Demotion:** Replace `VirtualQuery` (`uncommitted_end`) in `watch::guard()` with a lock-free user-space commit bitmap in `victory-memory`.
-5. **True 2-Frame Pipelined `victory-submit` (`LATE_WAIT` v2):** Overlap frame `N+1` CPU prep with frame `N` GPU execution using hazard-tracked write ranges and double-buffered upload slabs.
+1. **User-Space Commit Bitmap for `watch::guard()`:** Replace per-page `VirtualQuery` (`uncommitted_end`) in `watch::guard()` with a lock-free user-space commit bitmap in `victory-memory` to trim the `4.5 ms` `watch` phase on `victory-submit`.
+2. **Pixel-Shader Runtime Specialization:** Extend `VICTORY_SPECIALIZE` (currently compute-only with persistent disk cache) to graphics pixel shaders with invariant root constants.
+3. **True 2-Frame Pipelined `victory-submit` (`LATE_WAIT` v2):** Overlap frame `N+1` CPU prep with frame `N` GPU execution using hazard-tracked write ranges and double-buffered upload slabs.
