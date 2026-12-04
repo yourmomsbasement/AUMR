@@ -3625,7 +3625,26 @@ impl HostHeap {
                 views.kept_ptrs_recording = recording;
             }
             let twins = self.twins.get(index as usize).is_some();
-            if let Some(made) = views.made.get_mut(&words).or_else(|| views.buf_made.get_mut(&words)) {
+            let fast_lookup = crate::toggled!("VICTORY_FAST_LISTED_LOOKUP");
+            let hit = if fast_lookup && views.last_buf {
+                if let Some(m) = views.buf_made.get_mut(&words) {
+                    Some(m)
+                } else if let Some(m) = views.made.get_mut(&words) {
+                    views.last_buf = false;
+                    Some(m)
+                } else {
+                    None
+                }
+            } else if let Some(m) = views.made.get_mut(&words) {
+                views.last_buf = false;
+                Some(m)
+            } else if let Some(m) = views.buf_made.get_mut(&words) {
+                views.last_buf = true;
+                Some(m)
+            } else {
+                None
+            };
+            if let Some(made) = hit {
                 if made.listed_recording != recording {
                     made.listed.ready = (0, 0, false);
                     made.listed.tabled = None;
@@ -3646,11 +3665,10 @@ impl HostHeap {
                 mark.next(crate::draw::phase::L_COPY);
                 if keep_once {
                     if made.kept_recording != recording {
-                        if let Some(res) = made.kept.as_ref() {
-                            use windows::core::Interface;
-                            if views.kept_ptrs.insert(res.as_raw() as usize) {
-                                list.keep_resource(res);
-                            }
+                        if made.kept_raw != 0 && views.kept_ptrs.insert(made.kept_raw)
+                            && let Some(res) = made.kept.as_ref()
+                        {
+                            list.keep_resource(res);
                         }
                         made.kept_recording = recording;
                     }
@@ -3713,6 +3731,11 @@ impl HostHeap {
                 f(&mut listed, &view, &mut buf_copy);
                 return true;
             }
+            let kept_raw = kept.as_ref().map_or(0, |r| {
+                use windows::core::Interface;
+                r.as_raw() as usize
+            });
+            views.last_buf = !tex;
             let target = if tex { &mut views.made } else { &mut views.buf_made };
             let mut entry = target.entry(words).insert_entry(ListView {
                 view,
@@ -3721,6 +3744,7 @@ impl HostHeap {
                 twin,
                 stride_word,
                 kept,
+                kept_raw,
                 listed,
                 listed_recording: recording,
                 kept_recording: 0,
@@ -3869,7 +3893,7 @@ impl HostHeap {
             let target = if tex { &mut views.made } else { &mut views.buf_made };
             let entry = target
                 .entry(words)
-                .insert_entry(ListView { view, buf_copy: None, at, twin, stride_word, kept, listed, listed_recording: recording, kept_recording: 0 });
+                .insert_entry(ListView { view, buf_copy: None, at, twin, stride_word, kept_raw: kept.as_ref().map_or(0, |r| windows::core::Interface::as_raw(r) as usize), kept, listed, listed_recording: recording, kept_recording: 0 });
             let kept_ref = entry.get().kept.as_ref();
             let slot_at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.start + at as usize * views.step };
             let slot_at1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.start + (at + 1) as usize * views.step };
@@ -7462,6 +7486,7 @@ struct ListView {
     twin: bool,
     stride_word: u32,
     kept: Kept,
+    kept_raw: usize,
     listed: Listed,
     /// The recording for which `listed.ready` and `listed.tabled` were computed.
     listed_recording: u64,
@@ -7527,6 +7552,7 @@ struct ListViews {
     /// Raw `ID3D12Resource` pointers already retained on the current recording's `HostList`.
     kept_ptrs: std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     kept_ptrs_recording: u64,
+    last_buf: bool,
 }
 
 impl ListViews {
@@ -7558,6 +7584,7 @@ impl ListViews {
                 buf_made: Default::default(),
                 kept_ptrs: Default::default(),
                 kept_ptrs_recording: 0,
+                last_buf: false,
             })
         }
     }

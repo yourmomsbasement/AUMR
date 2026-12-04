@@ -1266,6 +1266,10 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// Set by `let_go_idle` after proving `Arc::strong_count == 1` and
+    /// `references(&texture) == 1` (no `ListView` holds it), so `Drop` can
+    /// skip bumping `LIST_VIEWS_EPOCH`.
+    evicted: std::sync::atomic::AtomicBool,
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -2376,6 +2380,7 @@ pub(crate) fn let_go_idle() {
         };
         if let Some((host, _)) = gone {
             r.host.gone.store(true, Relaxed);
+            host.evicted.store(true, Relaxed);
             KINDS[2].fetch_add(1, Relaxed);
             KINDS[3].fetch_add(host.bytes, Relaxed);
             went += 1;
@@ -2428,6 +2433,7 @@ pub(crate) fn let_go_idle() {
             };
             if let Some((host, _)) = gone {
                 r.host.gone.store(true, Relaxed);
+                host.evicted.store(true, Relaxed);
                 KINDS[2].fetch_add(1, Relaxed);
                 KINDS[3].fetch_add(host.bytes, Relaxed);
                 went += 1;
@@ -2618,6 +2624,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            evicted: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -2646,6 +2653,7 @@ impl HostTexture {
             holds: Default::default(),
             ahead: crate::texture::ahead::fresh(),
             flags,
+            evicted: std::sync::atomic::AtomicBool::new(false),
         }
     }
 }
@@ -2656,7 +2664,9 @@ impl Drop for HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         HOST_TEXTURES[0].fetch_sub(1, Relaxed);
         HOST_TEXTURES[1].fetch_sub(self.bytes, Relaxed);
-        crate::descriptor::host::invalidate_list_views();
+        if !(self.evicted.load(Relaxed) && crate::toggled!("VICTORY_LIST_VIEWS_SKIP_EVICT_INVAL")) {
+            crate::descriptor::host::invalidate_list_views();
+        }
         if self.filled {
             KINDS[0].fetch_sub(1, Relaxed);
             KINDS[1].fetch_sub(self.bytes, Relaxed);
