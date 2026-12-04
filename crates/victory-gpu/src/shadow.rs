@@ -4916,6 +4916,7 @@ impl Shadow {
     /// 4 KiB that title memory and the CPU's side have alike are left as they
     /// are, and nothing of them is sent ([`land_echo`]).
     fn take_landed(&self, from: usize, to: usize) -> usize {
+        let _tl = crate::draw::phase::span(crate::draw::phase::RF_TAKE_LANDED);
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
@@ -4941,10 +4942,60 @@ impl Shadow {
                 at = next;
             }
         }
+        let fast_landed = crate::toggled!("VICTORY_FAST_TAKE_LANDED");
         TITLE.with_borrow_mut(|title| {
             for (from, to, noted) in runs {
                 if !noted {
                     self.copy(from, to, true);
+                    continue;
+                }
+                if fast_landed {
+                    let mut at = from;
+                    let mut fallback = false;
+                    while at < to {
+                        let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
+                        let len = next - at;
+                        // SAFETY: inside the mapping of the copy's CPU side, which
+                        // nothing else reads or writes there.
+                        let dst = unsafe { self.data.add(at - start) };
+                        match crate::host::diff_copy_mapped(dst, at as *const u8, len) {
+                            Some(None) => {
+                                ECHO[0].fetch_add(len as u64, Ordering::Relaxed);
+                            }
+                            Some(Some((lo, hi))) => {
+                                ECHO[1].fetch_add(len as u64, Ordering::Relaxed);
+                                self.changed(at - start + lo, at - start + hi);
+                                self.card_changed(at - start + lo, at - start + hi);
+                            }
+                            None => {
+                                fallback = true;
+                                break;
+                            }
+                        }
+                        at = next;
+                    }
+                    if !fallback {
+                        continue;
+                    }
+                    // Fall through for `[at, to)` if `diff_copy_mapped` couldn't handle a page.
+                    let rem_from = at;
+                    title.resize(to - rem_from, 0);
+                    crate::host::copy_mapped(title.as_mut_ptr(), rem_from as *const u8, to - rem_from, false);
+                    while at < to {
+                        let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
+                        let title = &title[at - rem_from..next - rem_from];
+                        // SAFETY: inside the mapping of the copy's CPU side.
+                        let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at - start), next - at) };
+                        if title == held {
+                            ECHO[0].fetch_add((next - at) as u64, Ordering::Relaxed);
+                        } else {
+                            ECHO[1].fetch_add((next - at) as u64, Ordering::Relaxed);
+                            held.copy_from_slice(title);
+                            self.changed(at - start, next - start);
+                            self.card_changed(at - start, next - start);
+                        }
+                        at = next;
+                    }
                     continue;
                 }
                 title.resize(to - from, 0);

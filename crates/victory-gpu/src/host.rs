@@ -10211,6 +10211,7 @@ impl Batch {
         }
         let mut due = Vec::new();
         if crate::toggled!("VICTORY_BORROW_FRONT_SPANS") {
+            let scan_mark = crate::draw::phase::span(crate::draw::phase::RF_SCAN);
             let fuse_declared = crate::toggled!("VICTORY_FUSE_DECLARED_WRITES");
             if fuse_declared {
                 self.declared.clear();
@@ -10274,6 +10275,7 @@ impl Batch {
                     self.front_active.push((idx, from, to));
                 }
             }
+            drop(scan_mark);
             self.front = true;
             self.ahead.clear();
             self.last_ahead = (0, 0, 0);
@@ -10328,6 +10330,7 @@ impl Batch {
                                 if idx >= due_ref.len() {
                                     break;
                                 }
+                                let _due_t = crate::draw::phase::span(crate::draw::phase::RF_DUE);
                                 due_ref[idx].refresh();
                             }
                             let mut j = Some(crate::watch::journal_read());
@@ -10342,11 +10345,16 @@ impl Batch {
                                 for &(idx, from, to) in &active_ref[base..end] {
                                     let shadow = &spans_ref[idx].0;
                                     let jr = j.get_or_insert_with(crate::watch::journal_read);
-                                    if shadow.nothing_new_in(jr, from, to - from) {
+                                    let clean = {
+                                        let _nn_t = crate::draw::phase::span(crate::draw::phase::RF_NOTHING_NEW);
+                                        shadow.nothing_new_in(jr, from, to - from)
+                                    };
+                                    if clean {
                                         skipped += 1;
                                         continue;
                                     }
                                     j = None;
+                                    let _up_t = crate::draw::phase::span(crate::draw::phase::RF_UPDATE);
                                     Self::update(shadow, from, to);
                                 }
                             }
@@ -10397,40 +10405,85 @@ impl Batch {
                         Self::update(&spans_ref[idx].0, from, to);
                     }
                 } else if many {
-                    const CHUNK: usize = 16;
-                    let span_chunks = active_ref.len().div_ceil(CHUNK);
+                    let steal_many = crate::toggled!("VICTORY_STEAL_MANY_REFRESH");
+                    let chunk_sz: usize = if steal_many && crate::toggled!("VICTORY_FLAT_REFRESH") { 8 } else { 16 };
+                    let span_chunks = active_ref.len().div_ceil(chunk_sz);
                     FLUSHES[3].fetch_add(active_ref.len() as u64, Ordering::Relaxed);
                     let next_due = std::sync::atomic::AtomicUsize::new(0);
-                    let total_work = span_chunks.max(due_ref.len());
-                    crate::land::each_under(total_work, &|i| {
-                        loop {
-                            let idx = next_due.fetch_add(1, Ordering::Relaxed);
-                            if idx >= due_ref.len() {
-                                break;
+                    if steal_many {
+                        let next_chunk = std::sync::atomic::AtomicUsize::new(0);
+                        let n_workers = span_chunks.max(due_ref.len()).min(8);
+                        crate::land::each_under(n_workers, &|_w| {
+                            let _in_refresh = crate::shadow::enter_parallel_refresh();
+                            loop {
+                                let idx = next_due.fetch_add(1, Ordering::Relaxed);
+                                if idx >= due_ref.len() {
+                                    break;
+                                }
+                                let _due_t = crate::draw::phase::span(crate::draw::phase::RF_DUE);
+                                due_ref[idx].refresh();
                             }
-                            due_ref[idx].refresh();
-                        }
-                        if i >= span_chunks {
-                            return;
-                        }
-                        let base = i * CHUNK;
-                        let end = (base + CHUNK).min(active_ref.len());
-                        let mut j = Some(crate::watch::journal_read());
-                        let mut skipped = 0u64;
-                        for &(idx, from, to) in &active_ref[base..end] {
-                            let shadow = &spans_ref[idx].0;
-                            let jr = j.get_or_insert_with(crate::watch::journal_read);
-                            if shadow.nothing_new_in(jr, from, to - from) {
-                                skipped += 1;
-                                continue;
+                            let mut j = Some(crate::watch::journal_read());
+                            let mut skipped = 0u64;
+                            loop {
+                                let c = next_chunk.fetch_add(1, Ordering::Relaxed);
+                                if c >= span_chunks {
+                                    break;
+                                }
+                                let base = c * chunk_sz;
+                                let end = (base + chunk_sz).min(active_ref.len());
+                                for &(idx, from, to) in &active_ref[base..end] {
+                                    let shadow = &spans_ref[idx].0;
+                                    let jr = j.get_or_insert_with(crate::watch::journal_read);
+                                    let clean = {
+                                        let _nn_t = crate::draw::phase::span(crate::draw::phase::RF_NOTHING_NEW);
+                                        shadow.nothing_new_in(jr, from, to - from)
+                                    };
+                                    if clean {
+                                        skipped += 1;
+                                        continue;
+                                    }
+                                    j = None;
+                                    let _up_t = crate::draw::phase::span(crate::draw::phase::RF_UPDATE);
+                                    Self::update(shadow, from, to);
+                                }
                             }
-                            j = None;
-                            Self::update(shadow, from, to);
-                        }
-                        if skipped > 0 {
-                            FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
-                        }
-                    });
+                            if skipped > 0 {
+                                FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+                            }
+                        });
+                    } else {
+                        let total_work = span_chunks.max(due_ref.len());
+                        crate::land::each_under(total_work, &|i| {
+                            loop {
+                                let idx = next_due.fetch_add(1, Ordering::Relaxed);
+                                if idx >= due_ref.len() {
+                                    break;
+                                }
+                                due_ref[idx].refresh();
+                            }
+                            if i >= span_chunks {
+                                return;
+                            }
+                            let base = i * chunk_sz;
+                            let end = (base + chunk_sz).min(active_ref.len());
+                            let mut j = Some(crate::watch::journal_read());
+                            let mut skipped = 0u64;
+                            for &(idx, from, to) in &active_ref[base..end] {
+                                let shadow = &spans_ref[idx].0;
+                                let jr = j.get_or_insert_with(crate::watch::journal_read);
+                                if shadow.nothing_new_in(jr, from, to - from) {
+                                    skipped += 1;
+                                    continue;
+                                }
+                                j = None;
+                                Self::update(shadow, from, to);
+                            }
+                            if skipped > 0 {
+                                FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
+                            }
+                        });
+                    }
                 } else {
                     FLUSHES[3].fetch_add(active_ref.len() as u64, Ordering::Relaxed);
                     crate::land::each_under(total, &|i| {

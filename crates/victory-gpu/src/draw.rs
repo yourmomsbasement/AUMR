@@ -6765,7 +6765,12 @@ pub(crate) mod phase {
     pub(crate) const MEMORY_WRITTEN: usize = 118;
     pub(crate) const MEMORY_UPLOAD_NAMED: usize = 119;
     pub(crate) const MEMORY_PAGES: usize = 120;
-    const NAMES: [&str; 121] = [
+    pub(crate) const RF_SCAN: usize = 121;
+    pub(crate) const RF_DUE: usize = 122;
+    pub(crate) const RF_NOTHING_NEW: usize = 123;
+    pub(crate) const RF_UPDATE: usize = 124;
+    pub(crate) const RF_TAKE_LANDED: usize = 125;
+    const NAMES: [&str; 126] = [
         "early textures", "heaps", "root signature and pipeline", "stages' other steps", "descriptor tables",
         "title memory by address", "root values and views", "after the stages", "indirect: checks",
         "indirect: binding and the execution (bind's parts above among it)", "indirect: arguments found",
@@ -6879,8 +6884,13 @@ pub(crate) mod phase {
         "memory_written",
         "memory_upload_named",
         "memory_pages",
+        "rf_scan",
+        "rf_due",
+        "rf_nothing_new",
+        "rf_update",
+        "rf_take_landed",
     ];
-    static NS: [[AtomicU64; 2]; 121] = [const { [const { AtomicU64::new(0) }; 2] }; 121];
+    static NS: [[AtomicU64; 2]; 126] = [const { [const { AtomicU64::new(0) }; 2] }; 126];
 
     /// Adds `n` to a count (kept in the time column, shown as a number).
     pub(crate) fn count(what: usize, n: u64) {
