@@ -65,8 +65,8 @@ impl Mode {
 }
 
 /// A title callback and its context (addresses, so tasks can cross threads).
-#[derive(Clone, Copy)]
 struct Task {
+    owner: Option<Arc<QueueWork>>,
     context: usize,
     callback: usize,
 }
@@ -74,6 +74,7 @@ struct Task {
 impl Task {
     fn new(context: *mut c_void, callback: Callback) -> Task {
         Task {
+            owner: None,
             context: context as usize,
             callback: callback as usize,
         }
@@ -82,7 +83,15 @@ impl Task {
     fn run(self, canceled: bool) {
         // SAFETY: built from a `Callback` in `new`.
         let callback: Callback = unsafe { std::mem::transmute(self.callback) };
+        let canceled = canceled || self.owner.as_ref().is_some_and(|w| lock(&w.state).1);
         callback(self.context as *mut c_void, canceled);
+        if let Some(owner) = self.owner {
+            let mut state = lock(&owner.state);
+            state.0 -= 1;
+            if state.0 == 0 {
+                owner.finished.notify_all();
+            }
+        }
     }
 }
 
@@ -192,7 +201,24 @@ impl Pool {
 
 /// A queue handle is `Arc::into_raw` of this; duplicating and closing a
 /// handle add and drop a reference.
+#[derive(Default)]
+struct QueueWork {
+    // Count includes queued, delayed and currently executing callbacks.
+    state: Mutex<(usize, bool)>,
+    finished: Condvar,
+}
+impl QueueWork {
+    fn wait(&self) {
+        drop(
+            self.finished
+                .wait_while(lock(&self.state), |s| s.0 != 0)
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+    }
+}
+
 pub struct Queue {
+    work: Arc<QueueWork>,
     ports: [Arc<Port>; 2],
     monitors: Mutex<Vec<(u64, usize, usize)>>,
     terminated: AtomicBool,
@@ -204,6 +230,7 @@ pub struct Queue {
 impl Queue {
     fn new(ports: [Arc<Port>; 2]) -> Arc<Queue> {
         Arc::new(Queue {
+            work: Arc::default(),
             ports,
             monitors: Mutex::default(),
             terminated: AtomicBool::new(false),
@@ -211,32 +238,36 @@ impl Queue {
         })
     }
 
-    fn submit(self: &Arc<Self>, port: u32, delay_ms: u32, task: Task) -> HRESULT {
+    fn submit(self: &Arc<Self>, port: u32, delay_ms: u32, mut task: Task) -> HRESULT {
         static NEXT_DELAYED: AtomicU64 = AtomicU64::new(0);
         if port > COMPLETION {
             return E_INVALIDARG;
         }
-        if self.terminated.load(Ordering::Acquire) {
+        let mut state = lock(&self.work.state);
+        if state.1 {
             return E_ABORT;
         }
+        state.0 += 1;
+        task.owner = Some(self.work.clone());
         if delay_ms == 0 {
-            self.deliver(port, task);
+            // Enqueue under the lifecycle lock so termination cannot drain a
+            // port immediately before a producer publishes accepted work.
+            if self.ports[port as usize].mode != Mode::Immediate {
+                self.ports[port as usize].submit(task);
+                drop(state);
+            } else {
+                drop(state);
+                task.run(false);
+            }
+            self.notify_monitors(port);
             return S_OK;
         }
         let id = NEXT_DELAYED.fetch_add(1, Ordering::Relaxed);
-        {
-            // Checked again under the lock termination drains: the callback
-            // is either canceled with the others or refused.
-            let mut delayed = lock(&self.delayed);
-            if self.terminated.load(Ordering::Acquire) {
-                return E_ABORT;
-            }
-            delayed.insert(id, task);
-        }
+        lock(&self.delayed).insert(id, task);
+        drop(state);
         let queue = self.clone();
         std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(delay_ms.into()));
-            // Gone if the queue was terminated meanwhile, which canceled it.
             let task = lock(&queue.delayed).remove(&id);
             if let Some(task) = task {
                 queue.deliver(port, task);
@@ -246,13 +277,23 @@ impl Queue {
     }
 
     fn deliver(self: &Arc<Self>, port: u32, task: Task) {
-        self.ports[port as usize].submit(task);
-        // Copied out: a monitor may unregister itself.
+        let state = lock(&self.work.state);
+        if state.1 || self.ports[port as usize].mode == Mode::Immediate {
+            let canceled = state.1;
+            drop(state);
+            task.run(canceled);
+        } else {
+            self.ports[port as usize].submit(task);
+            drop(state);
+        }
+        self.notify_monitors(port);
+    }
+    fn notify_monitors(&self, port: u32) {
         let monitors = lock(&self.monitors).clone();
         for (_, context, callback) in monitors {
-            // SAFETY: stored from a `MonitorCallback` in `register_monitor`.
+            // SAFETY: stored from a MonitorCallback by register_monitor.
             let callback: MonitorCallback = unsafe { std::mem::transmute(callback) };
-            callback(context as *mut c_void, Arc::as_ptr(self), port);
+            callback(context as *mut c_void, self, port);
         }
     }
 }
@@ -392,30 +433,60 @@ pub fn XTaskQueueSubmitDelayedCallback(
 /// `canceled`), refuses new work, then calls `callback`.
 pub fn XTaskQueueTerminate(
     handle: *const Queue,
-    _wait: bool,
+    wait: bool,
     context: *mut c_void,
     callback: Option<TerminatedCallback>,
 ) -> HRESULT {
     let Some(queue) = queue(handle) else {
         return E_INVALIDARG;
     };
-    queue.terminated.store(true, Ordering::Release);
-    for port in &queue.ports {
-        let pending: Vec<Task> = lock(&port.tasks).drain(..).collect();
-        // Dispatches waiting on this queue end: nothing more will come.
-        // (Those of other queues on the port see theirs is open and wait
-        // on.) After the lock above, so none misses both flag and wake.
-        port.ready.notify_all();
-        for task in pending {
+    {
+        let mut state = lock(&queue.work.state);
+        state.1 = true;
+        queue.terminated.store(true, Ordering::Release);
+    }
+    let context = context as usize;
+    let complete = move || {
+        for port in &queue.ports {
+            let pending: Vec<Task> = {
+                let mut tasks = lock(&port.tasks);
+                let mut pending = Vec::new();
+                let mut kept = VecDeque::new();
+                for task in tasks.drain(..) {
+                    if task
+                        .owner
+                        .as_ref()
+                        .is_some_and(|owner| Arc::ptr_eq(owner, &queue.work))
+                    {
+                        pending.push(task);
+                    } else {
+                        kept.push_back(task);
+                    }
+                }
+                *tasks = kept;
+                pending
+            };
+            // Dispatches waiting on this queue end: nothing more will come.
+            // (Those of other queues on the port see theirs is open and wait
+            // on.) After the lock above, so none misses both flag and wake.
+            port.ready.notify_all();
+            for task in pending {
+                task.run(true);
+            }
+        }
+        let delayed = std::mem::take(&mut *lock(&queue.delayed));
+        for task in delayed.into_values() {
             task.run(true);
         }
-    }
-    let delayed = std::mem::take(&mut *lock(&queue.delayed));
-    for task in delayed.into_values() {
-        task.run(true);
-    }
-    if let Some(callback) = callback {
-        callback(context);
+        queue.work.wait();
+        if let Some(callback) = callback {
+            callback(context as *mut c_void);
+        }
+    };
+    if wait {
+        complete();
+    } else {
+        std::thread::spawn(complete);
     }
     S_OK
 }
@@ -446,6 +517,10 @@ pub fn XTaskQueueUnregisterMonitor(handle: *const Queue, token: u64) {
         lock(&queue.monitors).retain(|m| m.0 != token);
     }
 }
+
+#[cfg(test)]
+#[path = "xasync/termination_regressions.rs"]
+mod termination_regressions;
 
 /// A new handle to the process queue, if there is one.
 pub fn XTaskQueueGetCurrentProcessTaskQueue(out: *mut *const Queue) -> bool {
@@ -691,7 +766,7 @@ fn complete_call(call: &Call, block: *mut AsyncBlock, result: HRESULT, required_
         let task = Task::new(block.cast(), complete);
         match queue(handle) {
             Some(queue) if queue.submit(COMPLETION, 0, task) == S_OK => {}
-            _ => task.run(true),
+            _ => Task::new(block.cast(), complete).run(true),
         }
     }
 }
