@@ -54,8 +54,9 @@ struct MergingWriteGuards<'a>(#[allow(dead_code)] Vec<std::sync::RwLockWriteGuar
 pub(crate) struct Shadow {
     /// Title memory's pages of 4 KiB (from the one `start` lies in on), a bit
     /// each, that what shaders wrote was put into since a refresh last looked
-    /// at them ([`Shadow::take_landed`]); empty until then.
-    landings: Mutex<Vec<u64>>,
+    /// at them ([`Shadow::take_landed`]); empty until then. Second field is
+    /// the count of set bits so [`Self::landing`] clears once all are consumed.
+    landings: Mutex<(Vec<u64>, usize)>,
     /// Whether any is.
     landing: std::sync::atomic::AtomicBool,
     /// The bytes of `buffer`, once asked.
@@ -5015,15 +5016,22 @@ impl Shadow {
     fn note_landing(&self, from: usize, to: usize) {
         let first = self.start as usize / KERNEL_PAGE;
         let pages = (self.start as usize + from) / KERNEL_PAGE - first..(self.start as usize + to).div_ceil(KERNEL_PAGE) - first;
-        let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.landings.lock().unwrap_or_else(|e| e.into_inner());
+        let (bits, count) = &mut *guard;
         if bits.is_empty() {
             let all = (self.start + self.len).div_ceil(KERNEL_PAGE as u64) as usize - first;
             bits.resize(all.div_ceil(64), 0);
         }
         for page in pages {
-            bits[page / 64] |= 1 << (page % 64);
+            let mask = 1u64 << (page % 64);
+            if bits[page / 64] & mask == 0 {
+                bits[page / 64] |= mask;
+                *count += 1;
+            }
         }
-        self.landing.store(true, Ordering::Release);
+        if *count > 0 {
+            self.landing.store(true, Ordering::Release);
+        }
     }
 
     /// [`Shadow::take`] of `[from, to)`, which the copy held before and which
@@ -5040,21 +5048,38 @@ impl Shadow {
         // Runs of pages noted, and not noted (any more).
         let mut runs: Vec<(usize, usize, bool)> = Vec::new();
         {
-            let mut bits = self.landings.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self.landings.lock().unwrap_or_else(|e| e.into_inner());
+            let (bits, count) = &mut *guard;
+            let p0 = from / KERNEL_PAGE - first;
+            let p1 = to.div_ceil(KERNEL_PAGE) - first;
+            let has_any = *count > 0
+                && (p0 / 64..p1.div_ceil(64)).any(|w| bits.get(w).copied().unwrap_or(0) != 0);
+            if !has_any {
+                if *count == 0 {
+                    self.landing.store(false, Ordering::Release);
+                }
+                drop(guard);
+                return self.copy(from, to, true);
+            }
             let mut at = from;
             while at < to {
                 let next = ((at / KERNEL_PAGE + 1) * KERNEL_PAGE).min(to);
                 let page = at / KERNEL_PAGE - first;
-                let noted = bits.get(page / 64).is_some_and(|word| word >> (page % 64) & 1 != 0);
+                let mask = 1u64 << (page % 64);
+                let noted = bits.get(page / 64).is_some_and(|word| word & mask != 0);
                 // (A page looked at in part is looked at again.)
                 if noted && next - at == KERNEL_PAGE {
-                    bits[page / 64] &= !(1 << (page % 64));
+                    bits[page / 64] &= !mask;
+                    *count = count.saturating_sub(1);
                 }
                 match runs.last_mut() {
                     Some(last) if last.2 == noted && next - last.0 <= PAGE => last.1 = next,
                     _ => runs.push((at, next, noted)),
                 }
                 at = next;
+            }
+            if *count == 0 {
+                self.landing.store(false, Ordering::Release);
             }
         }
         let batch_landed = crate::toggled!("VICTORY_BATCH_TAKE_LANDED");

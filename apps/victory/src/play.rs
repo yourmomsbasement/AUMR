@@ -51,6 +51,8 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_WC_NO_BACK_MIN_KB", "1024"),
     // The title's page-mapping copies kept without Windows views
     ("VICTORY_SOFT_VIEWS", "copies"),
+    // Keep hot guarded blocks open for 100 ms to avoid per-frame VirtualProtect/fault churn
+    ("VICTORY_GUARD_HOT", "100"),
     // Textures
     ("VICTORY_TEXTURE_POOL", "1"),
     ("VICTORY_RIPE_BLOCKS", "0"),
