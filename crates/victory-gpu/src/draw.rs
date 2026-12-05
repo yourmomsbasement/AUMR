@@ -560,6 +560,10 @@ pub(crate) struct State {
     /// Aligned root CBV/SRV views already resolved and refreshed in this list:
     /// (address, srv) → (gpu_addr, shadow, len, list_epoch).
     root_views_ready: std::collections::HashMap<(u64, bool), (u64, std::sync::Arc<crate::shadow::Shadow>, u64, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Cached `SLOT_STRIDES` / `SLOT_TABLE_STRIDES` GPU addresses for this list,
+    /// keyed by `self.heaps` so `heap_buffers`/`heap_strides` skip `list.first_use` on repeat draws.
+    heap_buffers_ready: Option<([usize; 2], u64)>,
+    heap_strides_ready: Option<([usize; 2], u64)>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
@@ -603,6 +607,8 @@ impl State {
         self.root_srv_slots.clear();
         self.root_uav_slots.clear();
         self.root_views_ready.clear();
+        self.heap_buffers_ready = None;
+        self.heap_strides_ready = None;
         self.tables_gone = true;
     }
 }
@@ -2450,7 +2456,12 @@ impl State {
     /// writes through a picked unordered access view stays in the host
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
-    fn heap_buffers(&self, list: &HostList) -> Option<u64> {
+    fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
+        if let Some((heaps, gpu)) = self.heap_buffers_ready
+            && heaps == self.heaps
+        {
+            return Some(gpu);
+        }
         let heap = self
             .heaps
             .iter()
@@ -2462,6 +2473,7 @@ impl State {
         // Stride buffers have aligned GPU addresses. Tag the list key so it
         // is distinct from aligned guest resource pointers.
         if !list.first_use(gpu as usize | 1) {
+            self.heap_buffers_ready = Some((self.heaps, gpu));
             return Some(gpu);
         }
         // The list may outlive the title's heap object, which owns the table.
@@ -2510,7 +2522,12 @@ impl State {
     /// The GPU address of the bound view heap's stride/kind table without
     /// running the bindless heap buffer/texture sweep (for shaders that only
     /// inspect descriptors already mirrored via their descriptor tables).
-    fn heap_strides(&self, list: &HostList) -> Option<u64> {
+    fn heap_strides(&mut self, list: &HostList) -> Option<u64> {
+        if let Some((heaps, gpu)) = self.heap_strides_ready
+            && heaps == self.heaps
+        {
+            return Some(gpu);
+        }
         let heap = self
             .heaps
             .iter()
@@ -2525,6 +2542,7 @@ impl State {
         {
             list.keep(buffer);
         }
+        self.heap_strides_ready = Some((self.heaps, gpu));
         Some(gpu)
     }
 
@@ -5183,6 +5201,7 @@ impl State {
                     }
                 }
             }
+            listed_table.flush_keeps(list);
             });
             crate::descriptor::host::copy_batch::end();
             made.push((slot, first * 32));
@@ -6306,6 +6325,28 @@ fn readable_texture_cached(
         return;
     }
     const UNORDERED_ACCESS: u32 = 0x8;
+    let fast_srv = crate::toggled!("VICTORY_FAST_SRV_READY");
+    if fast_srv
+        && matches!(kind, ResourceType::Srv)
+        && let Some(Some(entry)) = cached_tex_copy.as_ref()
+    {
+        let targets_epoch = crate::resource::targets_epoch();
+        let list_ptr = std::ptr::from_ref(list) as usize;
+        let expected_epoch = if entry.readonly {
+            list.readonly_srv_epoch()
+        } else {
+            list.srv_state_epoch()
+        };
+        if entry.alias_epoch == targets_epoch
+            && entry.alias_source.is_none()
+            && !entry.has_twin
+            && entry.ready_list == list_ptr
+            && entry.ready_epoch == expected_epoch
+            && TESTED_DEPTH.get().0 != entry.resource
+        {
+            return;
+        }
+    }
     let resolve = || {
         let (resource, first) = match view {
             View::Shader(r, _) | View::Unordered(r, _, _) => (*r, 0u32),
@@ -6321,31 +6362,64 @@ fn readable_texture_cached(
         let (copy, twin) = crate::resource::hosted_pair(resource as This)?;
         Some((copy, twin.is_some(), resource, first))
     };
-    let (copy, has_twin, resource, first) = match cached_tex_copy {
-        Some(Some((weak_copy, has_twin, resource, first))) => {
-            if let Some(copy) = weak_copy.upgrade() {
-                (copy, *has_twin, *resource, *first)
+    let copy = match cached_tex_copy.as_mut() {
+        Some(Some(entry)) => {
+            if let Some(copy) = entry.weak.upgrade() {
+                copy
             } else {
                 let Some((copy, has_twin, resource, first)) = resolve() else {
                     *cached_tex_copy = None;
                     return;
                 };
-                *cached_tex_copy = Some(Some((std::sync::Arc::downgrade(&copy), has_twin, resource, first)));
-                (copy, has_twin, resource, first)
+                *entry = crate::descriptor::host::CachedTexCopyEntry {
+                    weak: std::sync::Arc::downgrade(&copy),
+                    has_twin,
+                    readonly: copy.flags() & 0x7 == 0,
+                    resource,
+                    first,
+                    alias_epoch: 0,
+                    alias_source: None,
+                    ready_list: 0,
+                    ready_epoch: 0,
+                };
+                copy
             }
         }
         _ => {
             let Some((copy, has_twin, resource, first)) = resolve() else {
                 return;
             };
-            *cached_tex_copy = Some(Some((std::sync::Arc::downgrade(&copy), has_twin, resource, first)));
-            (copy, has_twin, resource, first)
+            *cached_tex_copy = Some(Some(crate::descriptor::host::CachedTexCopyEntry {
+                weak: std::sync::Arc::downgrade(&copy),
+                has_twin,
+                readonly: copy.flags() & 0x7 == 0,
+                resource,
+                first,
+                alias_epoch: 0,
+                alias_source: None,
+                ready_list: 0,
+                ready_epoch: 0,
+            }));
+            copy
         }
     };
+    let Some(Some(entry)) = cached_tex_copy.as_mut() else {
+        return;
+    };
+    let (has_twin, resource, first) = (entry.has_twin, entry.resource, entry.first);
     match kind {
         ResourceType::Srv => {
-            let aliased = crate::resource::alias_of(resource as This)
-                .is_some_and(|source| crate::texture::alias(list, resource as This, source));
+            let targets_epoch = crate::resource::targets_epoch();
+            let alias_source = if fast_srv && entry.alias_epoch == targets_epoch {
+                entry.alias_source
+            } else {
+                let src = crate::resource::alias_of(resource as This).map(|s| s as usize);
+                entry.alias_epoch = targets_epoch;
+                entry.alias_source = src;
+                src
+            };
+            let aliased = alias_source
+                .is_some_and(|source| crate::texture::alias(list, resource as This, source as This));
             if !aliased && copy.flags() & 0x7 == 0 {
                 crate::texture::upload_from_copy(list, resource as This, &copy, first);
             }
@@ -6360,6 +6434,14 @@ fn readable_texture_cached(
                 SHADER_RESOURCE
             };
             crate::list::ensure_state_copy(list, &copy, state);
+            if fast_srv && !aliased && !has_twin && state == SHADER_RESOURCE {
+                entry.ready_list = std::ptr::from_ref(list) as usize;
+                entry.ready_epoch = if entry.readonly {
+                    list.readonly_srv_epoch()
+                } else {
+                    list.srv_state_epoch()
+                };
+            }
             #[cfg(feature = "diagnostics")]
             if tracing::enabled!(tracing::Level::DEBUG)
                 && let Some(t) = crate::resource::host_resource(resource as This)
@@ -6376,6 +6458,7 @@ fn readable_texture_cached(
             }
         }
         ResourceType::Uav => {
+            entry.ready_list = 0;
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(resource as This);
             list.texture_written(resource as This);

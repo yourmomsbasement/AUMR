@@ -3884,9 +3884,9 @@ impl HostHeap {
                 if keep_once {
                     if made.kept_recording != recording {
                         if made.kept_raw != 0 && views.kept_ptrs.insert(made.kept_raw)
-                            && let (Some(list), Some(res)) = (list, made.kept.as_ref())
+                            && let Some(res) = made.kept.as_ref()
                         {
-                            list.keep_resource(res);
+                            views.pending_keeps.push(res.clone());
                         }
                         made.kept_recording = recording;
                     }
@@ -3983,10 +3983,10 @@ impl HostHeap {
             self.write_stride(index, stride_word);
             mark.next(crate::draw::phase::L_COPY);
             if keep_once {
-                if let (Some(list), Some(res)) = (list, made.kept.as_ref()) {
+                if let Some(res) = made.kept.as_ref() {
                     use windows::core::Interface;
                     if views.kept_ptrs.insert(res.as_raw() as usize) {
-                        list.keep_resource(res);
+                        views.pending_keeps.push(res.clone());
                     }
                 }
                 made.kept_recording = recording;
@@ -7728,10 +7728,24 @@ pub(crate) struct Listed {
     pub(crate) tabled: Option<(u32, bool)>,
 }
 
-/// Lazily cached resolved texture info `(weak_host_copy, has_twin, resolved_resource, first_mip)`
-/// valid until `LIST_VIEWS_EPOCH` bumps (uses `Weak` so idle textures can still be evicted
-/// from VRAM by `let_go_idle`).
-pub(crate) type CachedTexCopy = Option<(std::sync::Weak<crate::resource::HostTexture>, bool, usize, u32)>;
+/// Lazily cached resolved texture info valid until `LIST_VIEWS_EPOCH` bumps
+/// (uses `Weak` so idle textures can still be evicted from VRAM by `let_go_idle`).
+/// Also caches [`crate::resource::alias_of`] against `TARGETS_EPOCH` and the
+/// last `(list, srv_state_epoch)` where the texture was prepared as `SHADER_RESOURCE`.
+#[derive(Clone)]
+pub(crate) struct CachedTexCopyEntry {
+    pub(crate) weak: std::sync::Weak<crate::resource::HostTexture>,
+    pub(crate) has_twin: bool,
+    pub(crate) readonly: bool,
+    pub(crate) resource: usize,
+    pub(crate) first: u32,
+    pub(crate) alias_epoch: u64,
+    pub(crate) alias_source: Option<usize>,
+    pub(crate) ready_list: usize,
+    pub(crate) ready_epoch: u64,
+}
+
+pub(crate) type CachedTexCopy = Option<CachedTexCopyEntry>;
 
 struct ListView {
     view: View,
@@ -7811,6 +7825,8 @@ struct ListViews {
     /// Raw `ID3D12Resource` pointers already retained on the current recording's `HostList`.
     kept_ptrs: std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     kept_ptrs_recording: u64,
+    /// Deduplicated resources queued for `list.keep_resources()` at the end of a table.
+    pending_keeps: Vec<ID3D12Resource>,
     last_buf: bool,
 }
 
@@ -7843,6 +7859,7 @@ impl ListViews {
                 buf_made: Default::default(),
                 kept_ptrs: Default::default(),
                 kept_ptrs_recording: 0,
+                pending_keeps: Vec::new(),
                 last_buf: false,
             })
         }
@@ -7881,6 +7898,15 @@ impl<'a> ListedTable<'a> {
         ),
     ) -> bool {
         self.make_listed_opt(heap, Some(list), words, index, f)
+    }
+
+    #[inline]
+    pub(crate) fn flush_keeps(&mut self, list: &crate::host::HostList) {
+        if let Some(views) = self.views.as_deref_mut()
+            && !views.pending_keeps.is_empty()
+        {
+            list.keep_resources(&mut views.pending_keeps);
+        }
     }
 
     #[inline]

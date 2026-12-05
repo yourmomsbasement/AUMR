@@ -14,7 +14,7 @@
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-use super::{Clamp, uav_barrier};
+use super::{Clamp, uav_barrier, uav_barrier_for};
 use crate::host::transition;
 
 /// The jobs of one pass.
@@ -261,6 +261,7 @@ impl Table {
 /// which is in state `before` and left in `INDIRECT_ARGUMENT`: after every
 /// earlier shader write (the title's argument passes), before what reads
 /// the clamped records.
+#[cfg(test)]
 pub(super) fn record(
     c: &Clamp,
     l: &ID3D12GraphicsCommandList,
@@ -269,18 +270,40 @@ pub(super) fn record(
     sources: [u64; SOURCES],
     jobs: u64,
 ) {
+    record_scoped(c, l, (dst, before), budget, sources, jobs, None);
+}
+
+pub(super) fn record_scoped(
+    c: &Clamp,
+    l: &ID3D12GraphicsCommandList,
+    (dst, before): (&ID3D12Resource, D3D12_RESOURCE_STATES),
+    budget: u64,
+    sources: [u64; SOURCES],
+    jobs: u64,
+    scoped: Option<&[&ID3D12Resource]>,
+) {
     let after = transition(
         dst,
         D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
     );
+    let dst_to_uav = transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     // SAFETY: an open list; our root signature and pipeline; live buffers:
     // the sources and the table are read in the common state (promoted).
     unsafe {
-        l.ResourceBarrier(&[
-            uav_barrier(),
-            transition(dst, before, D3D12_RESOURCE_STATE_UNORDERED_ACCESS),
-        ]);
+        if let Some(res_list) = scoped
+            && !res_list.is_empty()
+            && crate::toggled!("VICTORY_SCOPED_CLAMP_BARRIERS")
+        {
+            let mut barriers = Vec::with_capacity(res_list.len() + 1);
+            for r in res_list {
+                barriers.push(uav_barrier_for(r));
+            }
+            barriers.push(dst_to_uav);
+            l.ResourceBarrier(&barriers);
+        } else {
+            l.ResourceBarrier(&[uav_barrier(), dst_to_uav]);
+        }
         l.SetComputeRootSignature(&c.root);
         l.SetPipelineState(&c.pso);
         for (i, source) in sources.into_iter().enumerate() {

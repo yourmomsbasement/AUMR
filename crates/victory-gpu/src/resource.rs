@@ -1481,6 +1481,16 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
 static TARGETS_AT: std::sync::RwLock<std::collections::BTreeMap<u64, usize>> =
     std::sync::RwLock::new(std::collections::BTreeMap::new());
 
+/// Monotonic epoch bumped whenever [`TARGETS_AT`] inserts or removes an entry,
+/// allowing callers to cache [`alias_of`] results without acquiring the global read lock.
+#[cfg(windows)]
+static TARGETS_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(windows)]
+pub(crate) fn targets_epoch() -> u64 {
+    TARGETS_EPOCH.load(std::sync::atomic::Ordering::Acquire)
+}
+
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
 /// same memory, if there is one of the same size, levels and layers with
@@ -3117,6 +3127,7 @@ fn hand_out_resource(
                 .write()
                 .unwrap_or_else(|e| e.into_inner())
                 .insert(resource.data() as u64, at);
+            TARGETS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
         }
         if !lazy() {
             let _ = hosted(at as This, true);
@@ -3144,6 +3155,7 @@ impl Drop for Resource {
                 let at = self.data() as u64;
                 if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
                     targets.remove(&at);
+                    TARGETS_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Release);
                 }
             }
         }

@@ -1660,6 +1660,14 @@ pub(crate) struct HostList {
     /// list names alive until it is reset, even if the title releases the
     /// resource first.
     states: Mutex<States>,
+    /// Monotonic epoch bumped on reset and whenever any texture in `states`
+    /// transitions to a state other than `SHADER_RESOURCE`, allowing repeated
+    /// SRV readiness checks to short-circuit without locking `states` or `deferred`.
+    srv_state_epoch: std::sync::atomic::AtomicU64,
+    /// Monotonic epoch bumped only on reset and `COPY_DEST` (`0x400`) transitions,
+    /// allowing read-only SRV textures (`flags & 0x7 == 0`) to stay fast-pathed
+    /// across render-target and UAV transitions in the same list.
+    readonly_srv_epoch: std::sync::atomic::AtomicU64,
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
@@ -5579,6 +5587,8 @@ impl Host {
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
                 states: Mutex::default(),
+                srv_state_epoch: std::sync::atomic::AtomicU64::new(1),
+                readonly_srv_epoch: std::sync::atomic::AtomicU64::new(1),
                 twins: Mutex::default(),
                 prelude,
                 prelude_open: std::sync::atomic::AtomicBool::new(false),
@@ -8654,6 +8664,8 @@ impl HostList {
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.deferred().clear_reuse();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.srv_state_epoch.fetch_add(1, Ordering::Relaxed);
+        self.readonly_srv_epoch.fetch_add(1, Ordering::Relaxed);
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
@@ -8788,6 +8800,20 @@ impl HostList {
         self.transition_copy(&copy, wanted)
     }
 
+    /// Current SRV state epoch; bumps on reset and whenever a texture transitions
+    /// to a state other than `SHADER_RESOURCE` (`0x40 | 0x80`).
+    #[inline]
+    pub(crate) fn srv_state_epoch(&self) -> u64 {
+        self.srv_state_epoch.load(Ordering::Relaxed)
+    }
+
+    /// Current read-only SRV epoch; bumps only on reset and `COPY_DEST` (`0x400`)
+    /// transitions so read-only textures stay fast-pathed across RT/UAV passes.
+    #[inline]
+    pub(crate) fn readonly_srv_epoch(&self) -> u64 {
+        self.readonly_srv_epoch.load(Ordering::Relaxed)
+    }
+
     /// Same as [`HostList::transition`], reusing an already-fetched host copy.
     pub(crate) fn transition_copy(
         &self,
@@ -8809,6 +8835,12 @@ impl HostList {
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
                 if before != wanted {
                     self.changed_something();
+                    if wanted != (0x40 | 0x80) {
+                        self.srv_state_epoch.fetch_add(1, Ordering::Relaxed);
+                        if wanted == 0x400 {
+                            self.readonly_srv_epoch.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
                 }
                 (before != wanted).then_some((texture, before))
             }
@@ -8830,6 +8862,12 @@ impl HostList {
             }
             std::collections::hash_map::Entry::Occupied(mut o) => {
                 let before = std::mem::replace(&mut o.get_mut().1, wanted);
+                if before != wanted && wanted != (0x40 | 0x80) {
+                    self.srv_state_epoch.fetch_add(1, Ordering::Relaxed);
+                    if wanted == 0x400 {
+                        self.readonly_srv_epoch.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
                 (before != wanted).then_some(before)
             }
         };
@@ -9581,6 +9619,10 @@ impl HostList {
     /// The host address of the list's indirect-work budget, zeroed at each
     /// submission of the list from the first use after a reset on.
     pub(crate) fn budget(&self) -> Option<u64> {
+        self.budget_with_resource().map(|(gpu, _)| gpu)
+    }
+
+    pub(crate) fn budget_with_resource(&self) -> Option<(u64, &ID3D12Resource)> {
         let (buffer, data) = self
             .budget
             .get_or_init(|| {
@@ -9619,8 +9661,9 @@ impl HostList {
                 self.zero_card_budget(card);
             }
         }
+        let res = card.unwrap_or(buffer);
         // SAFETY: a live buffer.
-        Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
+        Some((unsafe { res.GetGPUVirtualAddress() }, res))
     }
 
     /// The budget's words in the card's own memory ([`card_budget`]), if
@@ -9819,8 +9862,18 @@ impl HostList {
 
     /// Keeps an `ID3D12Resource` alive until the list is reset without COM
     /// `QueryInterface` overhead (caller deduplicates per recording).
+    #[allow(dead_code)]
     pub(crate) fn keep_resource(&self, resource: &ID3D12Resource) {
         self.deferred().kept_resources.push(resource.clone());
+    }
+
+    /// Appends a batch of deduplicated `ID3D12Resource`s to keep alive until
+    /// the list is reset, acquiring `deferred` only once per table.
+    pub(crate) fn keep_resources(&self, resources: &mut Vec<ID3D12Resource>) {
+        if resources.is_empty() {
+            return;
+        }
+        self.deferred().kept_resources.append(resources);
     }
 
     /// Whether this is the first time since the reset that the list asks
