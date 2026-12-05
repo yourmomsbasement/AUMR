@@ -6278,8 +6278,16 @@ pub(crate) fn existing_for_resource(resource: crate::object::This) -> Option<Arc
             }
         }
     }
-    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
-    for (_, shadow) in loose.range(..=(addr, u64::MAX)).rev().take(4) {
+    {
+        let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+        for (_, shadow) in loose.range(..=(addr, u64::MAX)).rev().take(4) {
+            if shadow.start <= addr && shadow.start.saturating_add(shadow.len) >= end {
+                return Some(shadow.clone());
+            }
+        }
+    }
+    let exact = EXACT.lock().unwrap_or_else(|e| e.into_inner());
+    for (_, (shadow, _)) in exact.1.range(..=(addr, u64::MAX)).rev().take(4) {
         if shadow.start <= addr && shadow.start.saturating_add(shadow.len) >= end {
             return Some(shadow.clone());
         }

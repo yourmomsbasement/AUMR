@@ -761,7 +761,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         list.gate.clear();
     }
     #[cfg(windows)]
-    with_state(this, |host, state| {
+    with_state_on(host_list_held(this), this, |host, state| {
         host.reset();
         state.reset(pipeline);
     });
@@ -2650,13 +2650,14 @@ pub(super) fn apply_encoded_groups(this: This, global: bool, ops: &[(u64, u64)])
                 }
             }
             if tag & SCOPED_TEX_UAV_BIT != 0 {
-                synced = true;
                 let tex_raw = crate::resource::twin_resource(res)
                     .or_else(|| crate::resource::host_resource(res))
                     .map(|h| h.as_raw().cast_const().cast());
                 if let Some(raw) = tex_raw {
+                    synced = true;
                     host.push(Barrier { first: raw, ..UAV_BARRIER });
-                } else {
+                } else if !crate::toggled!("VICTORY_SKIP_UNHOSTED_TEX_UAV") {
+                    synced = true;
                     need_global = true;
                 }
             }
