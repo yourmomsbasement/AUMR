@@ -557,9 +557,9 @@ pub(crate) struct State {
     root_srv_slots: std::collections::HashMap<(usize, u64), (u32, Option<std::sync::Arc<crate::shadow::Shadow>>, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// Root UAVs bound as one-view tables in this list, likewise.
     root_uav_slots: std::collections::HashMap<(usize, u64), RootSlot, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
-    /// Aligned root CBV/SRV views already resolved and refreshed at the current list epoch:
-    /// (address, srv) → (gpu_addr, list_epoch).
-    root_views_ready: std::collections::HashMap<(u64, bool), (u64, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    /// Aligned root CBV/SRV views already resolved and refreshed in this list:
+    /// (address, srv) → (gpu_addr, shadow, len, list_epoch).
+    root_views_ready: std::collections::HashMap<(u64, bool), (u64, std::sync::Arc<crate::shadow::Shadow>, u64, u64), std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// This recording, for [`crate::descriptor::host::HostHeap::make_listed`]
@@ -690,7 +690,7 @@ pub(crate) fn take_dropped() -> u64 {
     DROPPED.swap(0, Ordering::Relaxed)
 }
 /// A root SRV's dynamic slot in a list, and the host copy it shows.
-type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>);
+type RootSlot = (u32, Option<std::sync::Arc<crate::shadow::Shadow>>, u64);
 
 /// Buffer views of the heap whose slot showed another host buffer than
 /// the copy the pass brought up to date for them, since the start
@@ -1124,7 +1124,7 @@ type TargetKey = (usize, (usize, [u32; 7]));
 /// streams of a cutscene frame reach further, and what lay past the first
 /// megabyte was never brought up to date - meshes without bodies, exploded
 /// triangles. `VICTORY_ROOT_VIEW_MB` sets a limit again.)
-fn root_view_inner(list: &HostList, address: u64, srv: bool) -> Option<(u64, bool)> {
+fn root_view_inner(list: &HostList, address: u64, srv: bool) -> Option<(u64, Option<(std::sync::Arc<crate::shadow::Shadow>, u64)>)> {
     static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     let limit = *LIMIT.get_or_init(|| {
         std::env::var("VICTORY_ROOT_VIEW_MB")
@@ -1141,9 +1141,9 @@ fn root_view_inner(list: &HostList, address: u64, srv: bool) -> Option<(u64, boo
         shadow.refresh(list, address, len);
         #[cfg(feature = "diagnostics")]
         crate::book::root(gpu, len);
-        return Some((gpu, true));
+        return Some((gpu, Some((shadow, len))));
     }
-    list.fill_scratch(address as *const u8, len).map(|g| (g, false))
+    list.fill_scratch(address as *const u8, len).map(|g| (g, None))
 }
 
 macro_rules! once {
@@ -2147,18 +2147,25 @@ impl State {
                     let cache_roots = crate::toggled!("VICTORY_CACHE_ROOT_VIEWS");
                     let epoch = list.epoch();
                     let Some(mut gpu) = (if cache_roots
-                        && let Some(&(cached_gpu, cached_epoch)) = self.root_views_ready.get(&(address, srv))
-                        && cached_epoch == epoch
+                        && let Some(entry) = self.root_views_ready.get_mut(&(address, srv))
                     {
-                        Some(cached_gpu)
+                        if entry.3 != epoch {
+                            entry.1.refresh(list, address, entry.2);
+                            #[cfg(feature = "diagnostics")]
+                            crate::book::root(entry.0, entry.2);
+                            entry.3 = list.epoch();
+                        }
+                        Some(entry.0)
                     } else {
                         let res = root_view_inner(list, address, srv);
                         if cache_roots
-                            && let Some((g, true)) = res
+                            && let Some((g, Some((shadow, len)))) = res
                         {
-                            self.root_views_ready.insert((address, srv), (g, list.epoch()));
+                            self.root_views_ready.insert((address, srv), (g, shadow, len, list.epoch()));
+                            Some(g)
+                        } else {
+                            res.map(|(g, _)| g)
                         }
-                        res.map(|(g, _)| g)
                     }) else {
                         continue;
                     };
@@ -2293,40 +2300,45 @@ impl State {
             return false;
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0));
-        let (index, shadow) = match self.root_uav_slots.get(&key) {
-            Some((index, shadow)) => (*index, address.zip(shadow.clone())),
-            None => {
-                let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
-                let Some(index) = host.dynamic(1).or_else(|| {
-                    crate::host::settle_for_fence();
-                    host.dynamic(1)
-                }) else {
-                    return false;
-                };
-                self.dynamic.push((key.0, host.id(), index, 1));
-                if let Some((a, s)) = &shadow {
-                    // SAFETY: a live buffer.
-                    let base = unsafe { s.buffer.GetGPUVirtualAddress() };
-                    let offset = s.gpu(*a) - base;
-                    // Raw views start on 16 bytes: from the 16 bytes
-                    // below, and the shader adds the rest to its offsets
-                    // (`victory_shader::emit::USER_VIEW_BIAS`). (An address
-                    // not on 16 bytes got a null view at first: the
-                    // builder's counters are at such addresses.)
-                    let bias = offset & 15;
-                    host.raw_uav_at(index, &s.buffer, offset - bias, s.left(*a).min(limit) + bias);
-                }
-                if shadow.is_none() {
-                    host.null_raw_uav_at(index);
-                }
-                self.root_uav_slots
-                    .insert(key, (index, shadow.as_ref().map(|(_, s)| s.clone())));
-                (index, shadow)
+        let epoch = list.epoch();
+        let cache_roots = crate::toggled!("VICTORY_CACHE_ROOT_VIEWS");
+        let index = if let Some(entry) = self.root_uav_slots.get_mut(&key) {
+            if let (Some(a), Some(s)) = (address, &entry.1)
+                && (writes || !cache_roots || entry.2 != epoch)
+            {
+                ready(a, s);
+                entry.2 = list.epoch();
             }
+            entry.0
+        } else {
+            let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
+            let Some(index) = host.dynamic(1).or_else(|| {
+                crate::host::settle_for_fence();
+                host.dynamic(1)
+            }) else {
+                return false;
+            };
+            self.dynamic.push((key.0, host.id(), index, 1));
+            if let Some((a, s)) = &shadow {
+                // SAFETY: a live buffer.
+                let base = unsafe { s.buffer.GetGPUVirtualAddress() };
+                let offset = s.gpu(*a) - base;
+                // Raw views start on 16 bytes: from the 16 bytes
+                // below, and the shader adds the rest to its offsets
+                // (`victory_shader::emit::USER_VIEW_BIAS`). (An address
+                // not on 16 bytes got a null view at first: the
+                // builder's counters are at such addresses.)
+                let bias = offset & 15;
+                host.raw_uav_at(index, &s.buffer, offset - bias, s.left(*a).min(limit) + bias);
+                ready(*a, s);
+            }
+            if shadow.is_none() {
+                host.null_raw_uav_at(index);
+            }
+            self.root_uav_slots
+                .insert(key, (index, shadow.map(|(_, s)| s), list.epoch()));
+            index
         };
-        if let Some((a, s)) = &shadow {
-            ready(*a, s);
-        }
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe {
@@ -6275,17 +6287,18 @@ fn readable_texture_cached(
     view: &View,
     cached_tex_copy: &mut Option<crate::descriptor::host::CachedTexCopy>,
 ) {
-    // Placed texture views resolve dynamically via `placed_texture` (including
-    // placed render targets and temporal history buffers whose VA may alias
-    // across frames); always run the full `readable_texture` path for them.
-    if matches!(view, View::Placed(..)) {
+    const BUFFER: u32 = 1;
+    let is_placed_srv = matches!(view, View::Placed(false, r, _) if r[0] != BUFFER && kind == ResourceType::Srv);
+    if matches!(view, View::Placed(..)) && !is_placed_srv {
         readable_texture(list, kind, view);
         return;
     }
-    if !matches!(
-        (view, kind),
-        (View::Shader(..), ResourceType::Srv) | (View::Unordered(..), ResourceType::Uav)
-    ) {
+    if !is_placed_srv
+        && !matches!(
+            (view, kind),
+            (View::Shader(..), ResourceType::Srv) | (View::Unordered(..), ResourceType::Uav)
+        )
+    {
         return;
     }
     if !crate::toggled!("VICTORY_CACHE_LISTED_TEX_COPY") {
@@ -6294,12 +6307,19 @@ fn readable_texture_cached(
     }
     const UNORDERED_ACCESS: u32 = 0x8;
     let resolve = || {
-        let resource = match view {
-            View::Shader(r, _) | View::Unordered(r, _, _) => *r,
+        let (resource, first) = match view {
+            View::Shader(r, _) | View::Unordered(r, _, _) => (*r, 0u32),
+            View::Placed(false, res, desc) => {
+                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                let texture = crate::resource::texture_at(address, res)?;
+                let first = crate::resource::first_mip(desc);
+                crate::resource::want_level(texture, first);
+                (texture as usize, first)
+            }
             _ => return None,
         };
         let (copy, twin) = crate::resource::hosted_pair(resource as This)?;
-        Some((copy, twin.is_some(), resource, 0u32))
+        Some((copy, twin.is_some(), resource, first))
     };
     let (copy, has_twin, resource, first) = match cached_tex_copy {
         Some(Some((weak_copy, has_twin, resource, first))) => {
