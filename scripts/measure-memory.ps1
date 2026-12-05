@@ -262,6 +262,7 @@ for ($r = 1; $r -le $Runs; $r++) {
         # Mirror apps/victory/src/play.rs SETTINGS so measurements run at the real play config.
         $playPreset = @{
             VICTORY_THIN = '1'
+            VICTORY_ASYNC_QUEUE = '1'
             VICTORY_JOIN_PARTS = '8'
             VICTORY_RELAY = '2'
             VICTORY_RELAY_COPY = '1'

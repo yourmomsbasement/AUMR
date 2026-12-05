@@ -243,38 +243,96 @@ impl Plan {
             wait,
         }
     }
+
+    /// Places `ask` for actual execution on two `DIRECT` host queues, using
+    /// the exact fence values `next_fence` that will be signalled on each
+    /// queue. Submissions with `card` stay on `Direct` so card-copy ordering
+    /// (`QUEUE_ORDER` / `relay_fetched`) remains strictly monotonic.
+    pub(crate) fn place_run(&mut self, ask: &Ask, finished: u64, next_fence: [u64; 2]) -> Placed {
+        let engine = match ask.title {
+            Some(COMPUTE) if !ask.card => Engine::Compute,
+            _ => Engine::Direct,
+        };
+        let (q, o) = (engine as usize, 1 - engine as usize);
+        let mut need: Option<(u64, Why)> = None;
+        let mut behind = |dep: Option<Sent>, why: Why| {
+            if let Some((number, on, value)) = dep
+                && on != engine
+                && number > finished
+                && need.is_none_or(|(v, _)| value > v)
+            {
+                need = Some((value, why));
+            }
+        };
+        if ask.title.is_none() {
+            behind(self.last[o], Why::Ours);
+        }
+        if ask.steps {
+            behind(self.last[o], Why::Steps);
+        }
+        if ask.tiles {
+            behind(self.last[o], Why::Tiles);
+        }
+        if ask.card {
+            behind(self.card[o], Why::Card);
+        }
+        for t in ask.textures {
+            behind(self.textures.get(t).copied(), Why::Texture);
+        }
+        if ask.after > finished {
+            let at = self.recent.partition_point(|s| s.0 < ask.after);
+            behind(self.recent.get(at).copied().filter(|s| s.0 == ask.after), Why::Value);
+        }
+        let wait = need.filter(|&(value, _)| value > self.waited[q]);
+        if let Some((value, _)) = wait {
+            self.waited[q] = value;
+        }
+        let value = next_fence[q];
+        self.sent[q] = value;
+        let sent = (ask.number, engine, value);
+        self.last[q] = Some(sent);
+        if ask.card {
+            self.card[q] = Some(sent);
+        }
+        for &t in ask.textures {
+            self.textures.insert(t, sent);
+        }
+        if self.textures.len() > 4 * REMEMBERED {
+            self.textures.retain(|_, s| s.0 > finished);
+        }
+        self.recent.push_back(sent);
+        if self.recent.len() > REMEMBERED {
+            self.recent.pop_front();
+        }
+        Placed { engine, value, wait }
+    }
 }
 
-/// Whether submissions are planned for two queues
-/// (`VICTORY_ASYNC_QUEUE=plan`; off by default).
-///
-/// The gameplay frame is about 45 ms, and the card is busy for most of it
-/// running about 11,000 small commands at 130-140 W of its 220: it waits on
-/// itself more than it works. A frame timeline (tl.190) had the submission
-/// the title waited for stand 7.2 ms sent and not begun, behind other work
-/// on the one queue. The title runs part of its work on compute queues of
-/// its own, beside its drawing, and on the console that work overlaps.
-/// Whether giving it a host queue of its own is worth the work it takes is
-/// what this plan is for: how many submissions would go there, how many
-/// would stay for what they hold, and how many waits between the queues
-/// it would take. `VICTORY_ASYNC_QUEUE=1` (the queue itself) is not built:
-/// it plans and says so.
-pub(crate) fn on() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_ASYNC_QUEUE").as_deref() {
+/// Mode of `VICTORY_ASYNC_QUEUE`: off (0), plan-only (1), or live dual host
+/// queues (2, using a second `D3D12_COMMAND_LIST_TYPE_DIRECT` queue).
+fn mode() -> u8 {
+    static MODE: OnceLock<u8> = OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("VICTORY_ASYNC_QUEUE").as_deref() {
         Ok("plan") => {
             tracing::info!("submissions are planned for a compute queue beside the direct queue (VICTORY_ASYNC_QUEUE=plan); everything runs as before");
-            true
+            1
         }
-        Ok("1") => {
-            tracing::warn!(
-                "VICTORY_ASYNC_QUEUE=1: the title's compute work on a host compute queue is not built (its lists are recorded as \
-                 direct lists); planned only, as with VICTORY_ASYNC_QUEUE=plan, and everything runs on the direct queue"
+        Ok("1" | "run") => {
+            tracing::info!(
+                "two host queues active (VICTORY_ASYNC_QUEUE=1): title compute submissions run on a second direct host queue ordered by GPU fence waits"
             );
-            true
+            2
         }
-        _ => false,
+        _ => 0,
     })
+}
+
+pub(crate) fn on() -> bool {
+    mode() != 0
+}
+
+pub(crate) fn run() -> bool {
+    mode() == 2
 }
 
 thread_local! {
@@ -391,9 +449,18 @@ const FREE: usize = 10;
 const COMPUTE_WAITS: usize = 11;
 const WAITS: usize = 12;
 
-/// Places a submission ([`Plan::place`]): `number` as in [`Ask::number`],
-/// `card` and `steps` as there, `lists` its host lists, `finished` as there.
-pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: usize, finished: u64) {
+/// Places a submission ([`Plan::place`] or [`Plan::place_run`]): `number` as
+/// in [`Ask::number`], `card` and `steps` as there, `lists` its host lists,
+/// `finished` as there, `next_fence` the exact next fence values for `[Direct, Compute]`.
+pub(crate) fn place(
+    probe: Probe,
+    number: u64,
+    card: bool,
+    steps: bool,
+    lists: usize,
+    finished: u64,
+    next_fence: Option<[u64; 2]>,
+) -> Placed {
     let title = probe.title.map(|t| t.0);
     let ask = Ask {
         number,
@@ -407,7 +474,11 @@ pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: u
     };
     let placed = {
         let mut plan = PLAN.lock().unwrap_or_else(|e| e.into_inner());
-        plan.get_or_insert_with(Plan::default).place(&ask, finished)
+        let p = plan.get_or_insert_with(Plan::default);
+        match next_fence {
+            Some(next) if run() => p.place_run(&ask, finished, next),
+            _ => p.place(&ask, finished),
+        }
     };
     let by = match title {
         Some(0) => 0,
@@ -436,6 +507,7 @@ pub(crate) fn place(probe: Probe, number: u64, card: bool, steps: bool, lists: u
             STATS[COMPUTE_WAITS].fetch_add(1, Relaxed);
         }
     }
+    placed
 }
 
 /// For the frame-rate line.
@@ -627,5 +699,17 @@ mod tests {
         assert_eq!(holds_of(0x4, 0x40), STATE);
         assert_eq!(holds_of(0x20 | 0x40 | 0x80, 0x40), STATE);
         assert_eq!(holds_of(0x0, 0x800), 0);
+    }
+
+    #[test]
+    fn place_run_uses_actual_fence_values_and_keeps_card_on_direct() {
+        let mut plan = Plan::default();
+        let t = [0x2000usize];
+        let a = plan.place_run(&Ask { textures: &t, ..ask(1, DIRECT) }, 0, [10, 1]);
+        assert_eq!((a.engine, a.value, a.wait), (Engine::Direct, 10, None));
+        let b = plan.place_run(&Ask { textures: &t, holds: STATE | NOW, ..ask(2, COMPUTE_QUEUE) }, 0, [11, 1]);
+        assert_eq!((b.engine, b.value, b.wait), (Engine::Compute, 1, Some((10, Why::Texture))));
+        let c = plan.place_run(&Ask { card: true, ..ask(3, COMPUTE_QUEUE) }, 0, [11, 2]);
+        assert_eq!((c.engine, c.value), (Engine::Direct, 11));
     }
 }

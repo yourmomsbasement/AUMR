@@ -40,6 +40,12 @@ pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
+    /// Second `DIRECT` host queue for title compute submissions when
+    /// `VICTORY_ASYNC_QUEUE=1`, ordered against `queue` by GPU fence waits.
+    compute_queue: ID3D12CommandQueue,
+    compute_fence: ID3D12Fence,
+    /// The last value signalled on `compute_fence` (written under `submitted`).
+    compute_submitted: std::sync::atomic::AtomicU64,
     /// The last value signalled on `fence`, behind the submission lock.
     submitted: Mutex<u64>,
     event: HANDLE,
@@ -1217,6 +1223,11 @@ fn create() -> windows::core::Result<Host> {
             })?,
         };
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+        let compute_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
+            Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
+            ..Default::default()
+        })?;
+        let compute_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let event = CreateEventW(None, false, false, None)?;
         let rtvs: ID3D12DescriptorHeap =
             device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -1240,6 +1251,9 @@ fn create() -> windows::core::Result<Host> {
             device,
             queue,
             fence,
+            compute_queue,
+            compute_fence,
+            compute_submitted: std::sync::atomic::AtomicU64::new(0),
             submitted: Mutex::new(0),
             event,
             rtvs,
@@ -3539,6 +3553,7 @@ static RELAY_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atom
 /// `completed`: everything ahead of the first flight it has not run. A
 /// later flight never lands before an earlier one, and what follows a
 /// flight (its bottom-of-pipe writes, signals) never before the flight.
+#[cfg(test)]
 fn landable(line: &[Option<u64>], completed: u64) -> usize {
     line.iter().position(|f| f.is_some_and(|f| f > completed)).unwrap_or(line.len())
 }
@@ -3634,6 +3649,9 @@ type Declared = (std::sync::Arc<crate::shadow::Shadow>, Vec<(usize, usize)>);
 struct Sent {
     /// Its number among the submissions started.
     number: u64,
+    /// Which host queue it ran on, and the fence value signalled there.
+    engine: two_queues::Engine,
+    fence: u64,
     card: Option<CardPlan>,
     back: Vec<Declared>,
     /// What was taken off it to be done on the card.
@@ -3649,7 +3667,9 @@ struct Sent {
 /// what is to be done once it has run.
 struct Flight {
     number: u64,
-    /// The value signalled on the host's fence behind it.
+    /// Which host queue it ran on.
+    engine: two_queues::Engine,
+    /// The value signalled on that queue's fence behind it.
     fence: u64,
     lists: Vec<crate::list::Detached>,
     order: Vec<usize>,
@@ -4544,20 +4564,28 @@ fn relay_worker() {
                     line = RELAY_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                let fences: Vec<Option<u64>> = line
+                let fences: Vec<Option<(two_queues::Engine, u64)>> = line
                     .line
                     .iter()
                     .map(|l| match l {
-                        Late::Run(flight) => Some(flight.fence),
+                        Late::Run(flight) => Some((flight.engine, flight.fence)),
                         _ => None,
                     })
                     .collect();
-                // SAFETY: a plain query.
-                let completed = unsafe { host.fence.GetCompletedValue() };
-                let n = landable(&fences, completed);
+                // SAFETY: plain queries.
+                let completed = unsafe { [host.fence.GetCompletedValue(), host.compute_fence.GetCompletedValue()] };
+                let mut n = 0;
+                for item in &fences {
+                    if let Some((eng, val)) = *item
+                        && val > completed[eng as usize]
+                    {
+                        break;
+                    }
+                    n += 1;
+                }
                 if n == 0 {
                     // The first thing is a flight the card has not run.
-                    break Err(fences[0].unwrap_or(0));
+                    break Err(fences[0].unwrap_or((two_queues::Engine::Direct, 0)));
                 }
                 line.settling = true;
                 let items: Vec<Late> = line.line.drain(..n).collect();
@@ -4576,13 +4604,17 @@ fn relay_worker() {
         };
         match next {
             Ok(items) => host.relay_land(items, &mut fetch),
-            Err(target) => {
+            Err((engine, target)) => {
                 let waiting = std::time::Instant::now();
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
+                let fence = match engine {
+                    two_queues::Engine::Direct => &host.fence,
+                    two_queues::Engine::Compute => &host.compute_fence,
+                };
                 // SAFETY: the host's fence and this thread's event.
                 let waited = unsafe {
-                    host.fence.SetEventOnCompletion(target, event).map(|()| {
+                    fence.SetEventOnCompletion(target, event).map(|()| {
                         WaitForSingleObject(event, INFINITE);
                     })
                 };
@@ -6500,7 +6532,8 @@ impl Host {
             *target = *submitted;
             items.push(Late::Run(Box::new(Flight {
                 number: sent.number,
-                fence: *target,
+                engine: sent.engine,
+                fence: sent.fence,
                 lists,
                 order,
                 card: sent.card,
@@ -6579,7 +6612,8 @@ impl Host {
             *target = *submitted;
             items.push(Late::Run(Box::new(Flight {
                 number,
-                fence: *target,
+                engine: sent.engine,
+                fence: sent.fence,
                 lists: Vec::new(),
                 order: Vec::new(),
                 card: sent.card,
@@ -6662,6 +6696,17 @@ impl Host {
                             working(true);
                         }
                         Err(e) => tracing::warn!(error = %e, "submissions sent ahead not waited for"),
+                    }
+                    let comp = self.compute_submitted.load(Ordering::Acquire);
+                    if comp > 0 && self.compute_fence.GetCompletedValue() < comp {
+                        match self.compute_fence.SetEventOnCompletion(comp, self.event) {
+                            Ok(()) => {
+                                working(false);
+                                WaitForSingleObject(self.event, INFINITE);
+                                working(true);
+                            }
+                            Err(e) => tracing::warn!(error = %e, "compute submissions sent ahead not waited for"),
+                        }
                     }
                 }
                 let gpu = waiting.elapsed();
@@ -7170,10 +7215,11 @@ impl Host {
             declared_writes(runs)
         };
         let card = self.card_before(&declared, &picked, flown);
-        if let Some(probe) = probe {
+        let placed = probe.map(|probe| {
             let finished = FINISHED.load(Ordering::Acquire);
-            two_queues::place(probe, this_submission, card.is_some(), own.is_some(), runs.len(), finished);
-        }
+            let next_fence = late.then(|| [*submitted + 1, self.compute_submitted.load(Ordering::Relaxed) + 1]);
+            two_queues::place(probe, this_submission, card.is_some(), own.is_some(), runs.len(), finished, next_fence)
+        });
         // The sends are taken: from here on the references hold what the
         // copies in the lists put.
         for (shadow, at, bytes) in batch.placed.drain(..) {
@@ -7214,27 +7260,63 @@ impl Host {
             if crate::tiled_pool::has_pending() {
                 crate::tiled_pool::flush_global_on(&self.device, &self.queue);
             }
-            crate::texture::gpu_detile_sync_queue(&self.queue);
-            *submitted += 1;
-            #[cfg(feature = "diagnostics")]
-            if let Some([front, behind]) = self.span_lists() {
-                lists.insert(0, Some(front));
-                lists.push(Some(behind));
-                firsts.iter_mut().for_each(|first| *first += 1);
-            }
-            let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
-            // SAFETY: closed lists; the fence is ours.
-            let signalled = unsafe {
-                let mut from = 0;
-                for to in cuts.into_iter().chain([lists.len()]) {
-                    self.queue.ExecuteCommandLists(&lists[from..to]);
-                    from = to;
+            let use_compute = two_queues::run()
+                && placed.is_some_and(|p| p.engine == two_queues::Engine::Compute);
+            let (engine, fence_val, signalled) = if use_compute {
+                let comp_val = self.compute_submitted.fetch_add(1, Ordering::AcqRel) + 1;
+                crate::texture::gpu_detile_sync_queue(&self.compute_queue);
+                #[cfg(feature = "diagnostics")]
+                if let Some([front, behind]) = self.span_lists() {
+                    lists.insert(0, Some(front));
+                    lists.push(Some(behind));
+                    firsts.iter_mut().for_each(|first| *first += 1);
                 }
-                self.queue.Signal(&self.fence, *submitted)
+                let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+                // SAFETY: closed lists; queues and fences are ours.
+                let signalled = unsafe {
+                    if let Some((wait_val, _)) = placed.and_then(|p| p.wait)
+                        && self.fence.GetCompletedValue() < wait_val
+                    {
+                        let _ = self.compute_queue.Wait(&self.fence, wait_val);
+                    }
+                    let mut from = 0;
+                    for to in cuts.into_iter().chain([lists.len()]) {
+                        self.compute_queue.ExecuteCommandLists(&lists[from..to]);
+                        from = to;
+                    }
+                    self.compute_queue.Signal(&self.compute_fence, comp_val)
+                };
+                (two_queues::Engine::Compute, comp_val, signalled)
+            } else {
+                crate::texture::gpu_detile_sync_queue(&self.queue);
+                *submitted += 1;
+                #[cfg(feature = "diagnostics")]
+                if let Some([front, behind]) = self.span_lists() {
+                    lists.insert(0, Some(front));
+                    lists.push(Some(behind));
+                    firsts.iter_mut().for_each(|first| *first += 1);
+                }
+                let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+                // SAFETY: closed lists; queues and fences are ours.
+                let signalled = unsafe {
+                    if two_queues::run()
+                        && let Some((wait_val, _)) = placed.and_then(|p| p.wait)
+                        && self.compute_fence.GetCompletedValue() < wait_val
+                    {
+                        let _ = self.queue.Wait(&self.compute_fence, wait_val);
+                    }
+                    let mut from = 0;
+                    for to in cuts.into_iter().chain([lists.len()]) {
+                        self.queue.ExecuteCommandLists(&lists[from..to]);
+                        from = to;
+                    }
+                    self.queue.Signal(&self.fence, *submitted)
+                };
+                (two_queues::Engine::Direct, *submitted, signalled)
             };
             awake::sent(&self.device);
             #[cfg(feature = "diagnostics")]
-            crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
+            crate::timeline::sent(sending, fence_val, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
             self.card_sent();
             stage.next("submit: noting what is in the air");
             if let Err(e) = signalled {
@@ -7253,6 +7335,8 @@ impl Host {
             crate::copystat::submission_ends(lock);
             let sent = Sent {
                 number: this_submission,
+                engine,
+                fence: fence_val,
                 card,
                 back,
                 own,
