@@ -6196,6 +6196,13 @@ fn readable_texture_cached(
     view: &View,
     cached_tex_copy: &mut Option<crate::descriptor::host::CachedTexCopy>,
 ) {
+    // Placed texture views resolve dynamically via `placed_texture` (including
+    // placed render targets and temporal history buffers whose VA may alias
+    // across frames); always run the full `readable_texture` path for them.
+    if matches!(view, View::Placed(..)) {
+        readable_texture(list, kind, view);
+        return;
+    }
     if !matches!(
         (view, kind),
         (View::Shader(..), ResourceType::Srv) | (View::Unordered(..), ResourceType::Uav)
@@ -6208,21 +6215,12 @@ fn readable_texture_cached(
     }
     const UNORDERED_ACCESS: u32 = 0x8;
     let resolve = || {
-        let placed = crate::descriptor::host::placed_texture(view);
-        let resolved = placed.as_ref().unwrap_or(view);
-        let (resource, first) = match resolved {
-            View::Shader(r, desc) => {
-                let first = match (&placed, desc) {
-                    (Some(_), Some(d)) => crate::resource::first_mip(d),
-                    _ => 0,
-                };
-                (*r, first)
-            }
-            View::Unordered(r, _, _) => (*r, 0),
+        let resource = match view {
+            View::Shader(r, _) | View::Unordered(r, _, _) => *r,
             _ => return None,
         };
         let (copy, twin) = crate::resource::hosted_pair(resource as This)?;
-        Some((copy, twin.is_some(), resource, first))
+        Some((copy, twin.is_some(), resource, 0u32))
     };
     let (copy, has_twin, resource, first) = match cached_tex_copy {
         Some(Some((weak_copy, has_twin, resource, first))) => {
@@ -6230,17 +6228,15 @@ fn readable_texture_cached(
                 (copy, *has_twin, *resource, *first)
             } else {
                 let Some((copy, has_twin, resource, first)) = resolve() else {
-                    *cached_tex_copy = Some(None);
+                    *cached_tex_copy = None;
                     return;
                 };
                 *cached_tex_copy = Some(Some((std::sync::Arc::downgrade(&copy), has_twin, resource, first)));
                 (copy, has_twin, resource, first)
             }
         }
-        Some(None) => return,
-        None => {
+        _ => {
             let Some((copy, has_twin, resource, first)) = resolve() else {
-                *cached_tex_copy = Some(None);
                 return;
             };
             *cached_tex_copy = Some(Some((std::sync::Arc::downgrade(&copy), has_twin, resource, first)));
