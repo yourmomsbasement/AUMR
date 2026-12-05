@@ -968,19 +968,17 @@ fn parallel_ask_guard_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_PARALLEL_ASK_GUARD").is_none_or(|v| v != "0"))
 }
 
-/// Runs `ask_ahead`'s clustered `GetWriteWatch` queries plus `ask_rest`'s
-/// remaining single-range `GetWriteWatch` queries without touching `JOURNAL`
-/// or `GUARDS`. Caller holds `Asking::hold_all()`.
-fn query_kernel_ranges(ranges: &[(usize, usize)]) -> (Vec<(usize, usize)>, Vec<(usize, u16)>) {
+/// Builds sorted page-aligned `pieces` and coalesced `clusters` (slice indices
+/// into `pieces`) for `GetWriteWatch` queries.
+fn prepare_kernel_clusters(ranges: &[(usize, usize)]) -> (Vec<(usize, usize)>, Vec<(usize, usize)>) {
     let mut pieces: Vec<(usize, usize)> = ranges
         .iter()
         .filter(|r| r.0 < r.1 && !published(r.0, r.1))
         .map(|&(start, end)| (start / PAGE, end.div_ceil(PAGE)))
         .collect();
-    let (mut ahead, mut written) = (Vec::new(), Vec::new());
+    let mut clusters: Vec<(usize, usize)> = Vec::new();
     if pieces.len() >= 2 {
         pieces.sort_unstable();
-        let mut clusters: Vec<(usize, usize)> = Vec::new();
         let mut i = 0;
         while i < pieces.len() {
             let first = pieces[i].0;
@@ -996,11 +994,41 @@ fn query_kernel_ranges(ranges: &[(usize, usize)]) -> (Vec<(usize, usize)>, Vec<(
             clusters.push((i, k));
             i = k;
         }
-        for &(a, b) in &clusters {
-            ask_run(&pieces[a..b], &mut ahead, &mut written);
-        }
-        normalize_ahead(&mut ahead);
+    } else if pieces.len() == 1 {
+        clusters.push((0, 1));
     }
+    (pieces, clusters)
+}
+
+/// Executes one kernel cluster `pieces[a..b]` into `(ahead, written)`.
+fn run_kernel_cluster(
+    pieces: &[(usize, usize)],
+    a: usize,
+    b: usize,
+    ahead: &mut Vec<(usize, usize)>,
+    written: &mut Vec<(usize, u16)>,
+) {
+    if b - a >= 2 {
+        ask_run(&pieces[a..b], ahead, written);
+    } else if a < b {
+        let (first, last) = pieces[a];
+        if let Some(pages) = kernel_written(first, last) {
+            written.extend(pages);
+            ahead.push((first, last));
+        }
+    }
+}
+
+/// Runs `ask_ahead`'s clustered `GetWriteWatch` queries plus `ask_rest`'s
+/// remaining single-range `GetWriteWatch` queries without touching `JOURNAL`
+/// or `GUARDS`. Caller holds `Asking::hold_all()`.
+fn query_kernel_ranges(ranges: &[(usize, usize)]) -> (Vec<(usize, usize)>, Vec<(usize, u16)>) {
+    let (pieces, clusters) = prepare_kernel_clusters(ranges);
+    let (mut ahead, mut written) = (Vec::new(), Vec::new());
+    for &(a, b) in &clusters {
+        run_kernel_cluster(&pieces, a, b, &mut ahead, &mut written);
+    }
+    normalize_ahead(&mut ahead);
     let mut todo: Vec<(usize, usize)> = Vec::new();
     for &(first, last) in &pieces {
         if !ahead_contains(&ahead, first, last) {
@@ -1020,10 +1048,11 @@ fn query_kernel_ranges(ranges: &[(usize, usize)]) -> (Vec<(usize, usize)>, Vec<(
     (ahead, written)
 }
 
-/// Coalesces non-published `guarded_ranges` and runs `guard()` on each
-/// contiguous dirty interval without touching `JOURNAL` or `GetWriteWatch`.
-/// Caller holds `Asking::hold_all()`.
-fn query_guarded_ranges(guarded_ranges: &[(usize, usize)]) -> (Vec<(usize, usize)>, Vec<usize>) {
+/// Coalesces non-published `guarded_ranges` into disjoint intervals and splits
+/// already-clean intervals (`guard_ahead`) from those requiring `guard()`
+/// (`dirty_todo`) under a single `GUARDS` lock when `VICTORY_BATCH_GUARD_CLEAN`
+/// is enabled.
+fn prepare_guarded_dirty(guarded_ranges: &[(usize, usize)]) -> (Vec<(usize, usize)>, Vec<(usize, usize)>, bool) {
     let mut guard_todo: Vec<(usize, usize)> = Vec::new();
     for &(start, end) in guarded_ranges {
         if start >= end || published(start, end) {
@@ -1047,50 +1076,52 @@ fn query_guarded_ranges(guarded_ranges: &[(usize, usize)]) -> (Vec<(usize, usize
     }
     let need_materialize = soft().is_none();
     let mut guard_ahead: Vec<(usize, usize)> = Vec::with_capacity(guard_todo.len());
-    let mut guard_pages: Vec<usize> = Vec::new();
     static GUARD_ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let ask_always = *GUARD_ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"));
     let batch_clean = crate::toggled!("VICTORY_BATCH_GUARD_CLEAN")
         && !need_materialize
         && !guard_todo.is_empty()
         && !ask_always;
-    if batch_clean {
-        let mut dirty_todo: Vec<(usize, usize)> = Vec::new();
-        {
-            let g = guards_timed();
-            for (first, last) in guard_todo {
-                let known = PROTECTED.any(first, first + 1)
-                    || g.protected.contains(first)
-                    || g.absent.contains(first)
-                    || g.views.contains(first);
-                if known
-                    && g.clean.all_in(first, last)
-                    && !BESIDE.any(first, last)
-                    && !unsettled(first, last)
-                {
-                    #[cfg(feature = "diagnostics")]
-                    tally(3, 1);
-                    guard_ahead.push((first, last));
-                } else {
-                    dirty_todo.push((first, last));
-                }
-            }
-        }
-        for (first, last) in dirty_todo {
-            if let Some(pages) = guard(first * PAGE, last * PAGE) {
-                guard_pages.extend(pages);
-                guard_ahead.push((first, last));
-            }
-        }
-    } else {
+    let dirty_todo = if batch_clean {
+        let mut dirty: Vec<(usize, usize)> = Vec::new();
+        let g = guards_timed();
         for (first, last) in guard_todo {
-            if need_materialize {
-                materialize(first * PAGE, (last - first) * PAGE);
-            }
-            if let Some(pages) = guard(first * PAGE, last * PAGE) {
-                guard_pages.extend(pages);
+            let known = PROTECTED.any(first, first + 1)
+                || g.protected.contains(first)
+                || g.absent.contains(first)
+                || g.views.contains(first);
+            if known
+                && g.clean.all_in(first, last)
+                && !BESIDE.any(first, last)
+                && !unsettled(first, last)
+            {
+                #[cfg(feature = "diagnostics")]
+                tally(3, 1);
                 guard_ahead.push((first, last));
+            } else {
+                dirty.push((first, last));
             }
+        }
+        dirty
+    } else {
+        guard_todo
+    };
+    (guard_ahead, dirty_todo, need_materialize)
+}
+
+/// Coalesces non-published `guarded_ranges` and runs `guard()` on each
+/// contiguous dirty interval without touching `JOURNAL` or `GetWriteWatch`.
+/// Caller holds `Asking::hold_all()`.
+fn query_guarded_ranges(guarded_ranges: &[(usize, usize)]) -> (Vec<(usize, usize)>, Vec<usize>) {
+    let (mut guard_ahead, dirty_todo, need_materialize) = prepare_guarded_dirty(guarded_ranges);
+    let mut guard_pages: Vec<usize> = Vec::new();
+    for (first, last) in dirty_todo {
+        if need_materialize {
+            materialize(first * PAGE, (last - first) * PAGE);
+        }
+        if let Some(pages) = guard(first * PAGE, last * PAGE) {
+            guard_pages.extend(pages);
+            guard_ahead.push((first, last));
         }
     }
     (guard_ahead, guard_pages)
@@ -1117,22 +1148,97 @@ pub(crate) fn ask_once_with_guarded(ranges: &[(usize, usize)], guarded_ranges: &
     let _all = Asking::hold_all();
     drop(_hold_t);
     let ((mut ahead, mut written), (guard_ahead, guard_pages)) =
-        if do_guarded && !ranges.is_empty() && parallel_ask_guard_on() {
-            let kernel_out: Mutex<(Vec<(usize, usize)>, Vec<(usize, u16)>)> = Mutex::new((Vec::new(), Vec::new()));
-            let guard_out: Mutex<(Vec<(usize, usize)>, Vec<usize>)> = Mutex::new((Vec::new(), Vec::new()));
-            crate::land::each_watch(2, &|idx| {
-                if idx == 0 {
-                    let _kt = crate::draw::phase::span(crate::draw::phase::WATCH_KERNEL_ALL);
-                    *kernel_out.lock().unwrap_or_else(|e| e.into_inner()) = query_kernel_ranges(ranges);
-                } else {
-                    let _gt = crate::draw::phase::span(crate::draw::phase::WATCH_GUARDED_ALL);
-                    *guard_out.lock().unwrap_or_else(|e| e.into_inner()) = query_guarded_ranges(guarded_ranges);
+        if parallel_ask_guard_on() {
+            let (pieces, clusters) = if !ranges.is_empty() {
+                prepare_kernel_clusters(ranges)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+            let n_guard = usize::from(do_guarded);
+            let n_kernel = clusters.len();
+            let total = n_guard + n_kernel;
+            let (mut ahead, mut written, mut guard_ahead, mut guard_pages) =
+                (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+            if total >= 2 {
+                let kernel_out: Mutex<(Vec<(usize, usize)>, Vec<(usize, u16)>)> = Mutex::new((Vec::new(), Vec::new()));
+                let guard_out: Mutex<(Vec<(usize, usize)>, Vec<usize>)> = Mutex::new((Vec::new(), Vec::new()));
+                let pieces_ref = &pieces;
+                let clusters_ref = &clusters;
+                let kernel_out_ref = &kernel_out;
+                let guard_out_ref = &guard_out;
+                // Keep all `VirtualProtect` calls in `query_guarded_ranges` on a
+                // single thread (idx 0) to avoid Windows address-space lock / TLB
+                // shootdown contention, while fanning out `GetWriteWatch` clusters
+                // across the remaining `each_watch` workers concurrently.
+                crate::land::each_watch(total, &|idx| {
+                    if idx < n_guard {
+                        let _gt = crate::draw::phase::span(crate::draw::phase::WATCH_GUARDED_ALL);
+                        *guard_out_ref.lock().unwrap_or_else(|e| e.into_inner()) =
+                            query_guarded_ranges(guarded_ranges);
+                    } else {
+                        let _kt = crate::draw::phase::span(crate::draw::phase::WATCH_KERNEL_ALL);
+                        let (a, b) = clusters_ref[idx - n_guard];
+                        let (mut local_ahead, mut local_written) = (Vec::new(), Vec::new());
+                        run_kernel_cluster(pieces_ref, a, b, &mut local_ahead, &mut local_written);
+                        if !local_ahead.is_empty() || !local_written.is_empty() {
+                            let mut out = kernel_out_ref.lock().unwrap_or_else(|e| e.into_inner());
+                            out.0.extend(local_ahead);
+                            out.1.extend(local_written);
+                        }
+                    }
+                });
+                let (ka, kw) = kernel_out.into_inner().unwrap_or_else(|e| e.into_inner());
+                let (ga, gp) = guard_out.into_inner().unwrap_or_else(|e| e.into_inner());
+                ahead = ka;
+                written = kw;
+                guard_ahead = ga;
+                guard_pages = gp;
+            } else if n_guard == 1 {
+                let _gt = crate::draw::phase::span(crate::draw::phase::WATCH_GUARDED_ALL);
+                (guard_ahead, guard_pages) = query_guarded_ranges(guarded_ranges);
+            } else if n_kernel == 1 {
+                let _kt = crate::draw::phase::span(crate::draw::phase::WATCH_KERNEL_ALL);
+                let (a, b) = clusters[0];
+                run_kernel_cluster(&pieces, a, b, &mut ahead, &mut written);
+            }
+            if !pieces.is_empty() {
+                normalize_ahead(&mut ahead);
+                let mut todo: Vec<(usize, usize)> = Vec::new();
+                for &(first, last) in &pieces {
+                    if !ahead_contains(&ahead, first, last) {
+                        todo.push((first, last));
+                    }
                 }
-            });
-            (
-                kernel_out.into_inner().unwrap_or_else(|e| e.into_inner()),
-                guard_out.into_inner().unwrap_or_else(|e| e.into_inner()),
-            )
+                if todo.len() > 1 {
+                    todo.sort_unstable();
+                    todo.dedup();
+                }
+                if todo.len() >= 2 {
+                    let todo_out: Mutex<(Vec<(usize, usize)>, Vec<(usize, u16)>)> =
+                        Mutex::new((Vec::new(), Vec::new()));
+                    let todo_ref = &todo;
+                    let todo_out_ref = &todo_out;
+                    crate::land::each_watch(todo.len(), &|idx| {
+                        let (first, last) = todo_ref[idx];
+                        if let Some(pages) = kernel_written(first, last) {
+                            let mut out = todo_out_ref.lock().unwrap_or_else(|e| e.into_inner());
+                            out.0.push((first, last));
+                            out.1.extend(pages);
+                        }
+                    });
+                    let (ta, tw) = todo_out.into_inner().unwrap_or_else(|e| e.into_inner());
+                    ahead.extend(ta);
+                    written.extend(tw);
+                } else {
+                    for (first, last) in todo {
+                        if let Some(pages) = kernel_written(first, last) {
+                            written.extend(pages);
+                            ahead.push((first, last));
+                        }
+                    }
+                }
+            }
+            ((ahead, written), (guard_ahead, guard_pages))
         } else {
             let k = if !ranges.is_empty() {
                 let _kt = crate::draw::phase::span(crate::draw::phase::WATCH_KERNEL_ALL);
@@ -3065,6 +3171,11 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             // in beside the guard: it stays.)
             if let Some((from, to)) = run.take() {
                 g = protect(g, from, to);
+                // `protect` may release `GUARDS` (`VICTORY_UNLOCKED_PROTECT`): a fault
+                // can open `block` meanwhile, so never mark it clean unless still protected.
+                if !g.protected.contains(block) || unsettled(block, block + 1) {
+                    continue;
+                }
             }
             if g.clean.contains(block) {
                 continue;

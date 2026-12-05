@@ -332,11 +332,17 @@ pub(crate) fn each(count: usize, f: &(dyn Fn(usize) + Sync)) {
 }
 
 /// [`Pool::each`] on threads kept for the title's bytes under flights' writes
-/// (`VICTORY_UNDER_THREADS`, 6 with this one).
+/// and parallel `refresh_front` (`VICTORY_UNDER_THREADS`, default 8 on 12+
+/// logical CPUs else 6, with this one).
 pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let threads = std::env::var("VICTORY_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6usize);
+        let default = if std::thread::available_parallelism().ok().is_some_and(|n| n.get() >= 12) {
+            8usize
+        } else {
+            6usize
+        };
+        let threads = std::env::var("VICTORY_UNDER_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(default);
         Pool::new("victory-under", threads.clamp(1, 16))
     })
     .each(count, f);
@@ -406,11 +412,16 @@ pub(crate) fn run_aside<R>(bg: impl FnOnce() + Send, fg: impl FnOnce() -> R) -> 
     out
 }
 
-/// Dedicated 2-thread pool for running `GetWriteWatch` and view `guard()`
-/// concurrently inside `watch::ask_once_with_guarded`.
+/// Dedicated pool for running `GetWriteWatch` clusters concurrently with
+/// `query_guarded_ranges` inside `watch::ask_once_with_guarded`
+/// (`VICTORY_WATCH_THREADS`, default 4 with this one).
 pub(crate) fn each_watch(count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
-    POOL.get_or_init(|| Pool::new("victory-watch", 2)).each(count, f);
+    POOL.get_or_init(|| {
+        let threads = std::env::var("VICTORY_WATCH_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4usize);
+        Pool::new("victory-watch", threads.clamp(1, 16))
+    })
+    .each(count, f);
 }
 
 /// Calls `f` with every number below `count`, on this thread and on threads

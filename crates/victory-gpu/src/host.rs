@@ -3446,6 +3446,11 @@ struct Deferred {
     /// Whether any `Step::Placed` was pushed into `copies` (lets
     /// `forward_at_submission` skip scanning ~13K steps when false).
     has_placed: bool,
+    /// Whether any `Step::GpuWrite` was pushed into `copies` (lets
+    /// `Batch::refresh_front` skip rescanning all `Step::Refresh` entries when false).
+    has_gpu_write: bool,
+    /// Whether any `Step::Texture` was pushed into `copies`.
+    has_textures: bool,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -3508,6 +3513,8 @@ impl Deferred {
             return_read_back_buffer(back.into_buffer());
         }
         self.has_placed = false;
+        self.has_gpu_write = false;
+        self.has_textures = false;
         self.budget_zeroed = false;
         self.indirect_readable = 0;
     }
@@ -9407,6 +9414,7 @@ impl HostList {
         deferred.refreshed.remove(&ptr);
         let key = (ptr, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
+            deferred.has_gpu_write = true;
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
         }
     }
@@ -9837,7 +9845,9 @@ impl HostList {
     /// Brings a texture's staging buffer up to date when the list is
     /// submitted, keeping it alive until the list is reset.
     pub(crate) fn defer_texture(&self, staging: std::sync::Arc<crate::texture::Staging>) {
-        self.deferred().copies.push(Step::Texture(staging));
+        let mut deferred = self.deferred();
+        deferred.has_textures = true;
+        deferred.copies.push(Step::Texture(staging));
     }
 
     /// [`HostList::defer_texture`] of a texture whose upload the list's
@@ -9845,6 +9855,7 @@ impl HostList {
     /// (`crate::texture::prelude_uploads`; [`HostList::prelude_uploads`]).
     pub(crate) fn defer_prelude_upload(&self, upload: crate::texture::PreludeUpload) {
         let mut deferred = self.deferred();
+        deferred.has_textures = true;
         deferred.copies.push(Step::Texture(upload.staging()));
         deferred.prelude_uploads.push(upload);
     }
@@ -10884,58 +10895,85 @@ impl Batch {
         self.has_declared = true;
         let n_spans = self.spans.len();
         self.front_ranges.clear();
-        self.front_ranges.resize(n_spans, (usize::MAX, 0));
-        self.front_given.clear();
-        self.front_given.resize(n_spans, 0);
-        let mut part = 1u32;
-        let mut last = (0usize, usize::MAX);
-        for (n, list) in runs.iter().enumerate() {
-            if parts.contains(&n) {
-                part += 1;
+        self.front_active.clear();
+        let any_gpu_write = runs.iter().any(|l| l.deferred().has_gpu_write);
+        if !any_gpu_write {
+            self.front_ranges.reserve(n_spans);
+            self.front_active.reserve(n_spans);
+            for (idx, s) in self.spans.iter().enumerate() {
+                self.front_ranges.push((s.1, s.2));
+                if s.1 < s.2 {
+                    self.front_active.push((idx, s.1, s.2));
+                }
             }
-            for step in &list.deferred().copies {
-                match step {
-                    Step::Refresh(shadow, at, len) => {
-                        let key = std::sync::Arc::as_ptr(shadow) as usize;
-                        let idx = if last.0 == key && last.1 != usize::MAX {
-                            last.1
-                        } else if let Some(&i) = self.spans_at.get(&key) {
-                            last = (key, i);
-                            i
-                        } else {
-                            continue;
-                        };
-                        if self.front_given[idx] != part {
-                            let r = &mut self.front_ranges[idx];
-                            (r.0, r.1) = (r.0.min(*at), r.1.max(*at + *len));
-                        }
+            if wide_textures() {
+                for list in runs {
+                    let deferred = list.deferred();
+                    if !deferred.has_textures {
+                        continue;
                     }
-                    Step::GpuWrite(shadow, address, len) => {
-                        let key = std::sync::Arc::as_ptr(shadow) as usize;
-                        if let Some(&idx) = self.spans_at.get(&key) {
-                            self.front_given[idx] = part;
-                        }
-                        if self.declared_seen.insert((key, *address, *len)) {
-                            let i = *self.declared_places.entry(key).or_insert_with(|| {
-                                self.declared.push((shadow.clone(), Vec::new()));
-                                self.declared.len() - 1
-                            });
-                            self.declared[i].1.push((*address, *address + *len));
-                        }
-                    }
-                    Step::Texture(staging) if wide_textures() => {
-                        if self.texture_due(staging) {
+                    for step in &deferred.copies {
+                        if let Step::Texture(staging) = step
+                            && self.texture_due(staging)
+                        {
                             due.push(staging.clone());
                         }
                     }
-                    _ => {}
                 }
             }
-        }
-        self.front_active.clear();
-        for (idx, &(from, to)) in self.front_ranges.iter().enumerate() {
-            if from < to {
-                self.front_active.push((idx, from, to));
+        } else {
+            self.front_ranges.resize(n_spans, (usize::MAX, 0));
+            self.front_given.clear();
+            self.front_given.resize(n_spans, 0);
+            let mut part = 1u32;
+            let mut last = (0usize, usize::MAX);
+            for (n, list) in runs.iter().enumerate() {
+                if parts.contains(&n) {
+                    part += 1;
+                }
+                for step in &list.deferred().copies {
+                    match step {
+                        Step::Refresh(shadow, at, len) => {
+                            let key = std::sync::Arc::as_ptr(shadow) as usize;
+                            let idx = if last.0 == key && last.1 != usize::MAX {
+                                last.1
+                            } else if let Some(&i) = self.spans_at.get(&key) {
+                                last = (key, i);
+                                i
+                            } else {
+                                continue;
+                            };
+                            if self.front_given[idx] != part {
+                                let r = &mut self.front_ranges[idx];
+                                (r.0, r.1) = (r.0.min(*at), r.1.max(*at + *len));
+                            }
+                        }
+                        Step::GpuWrite(shadow, address, len) => {
+                            let key = std::sync::Arc::as_ptr(shadow) as usize;
+                            if let Some(&idx) = self.spans_at.get(&key) {
+                                self.front_given[idx] = part;
+                            }
+                            if self.declared_seen.insert((key, *address, *len)) {
+                                let i = *self.declared_places.entry(key).or_insert_with(|| {
+                                    self.declared.push((shadow.clone(), Vec::new()));
+                                    self.declared.len() - 1
+                                });
+                                self.declared[i].1.push((*address, *address + *len));
+                            }
+                        }
+                        Step::Texture(staging) if wide_textures() => {
+                            if self.texture_due(staging) {
+                                due.push(staging.clone());
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            for (idx, &(from, to)) in self.front_ranges.iter().enumerate() {
+                if from < to {
+                    self.front_active.push((idx, from, to));
+                }
             }
         }
         drop(scan_mark);
@@ -10980,13 +11018,7 @@ impl Batch {
             let due_ref = &due;
             if parallel_fast || many {
                 const MAX_PARTS: usize = 8;
-                let steal_chunk = if parallel_fast {
-                    if crate::toggled!("VICTORY_FLAT_REFRESH") { 8 } else { 32 }
-                } else if crate::toggled!("VICTORY_FLAT_REFRESH") {
-                    8
-                } else {
-                    16
-                };
+                let steal_chunk = if parallel_fast { 32 } else { 16 };
                 let n_chunks = active_ref.len().div_ceil(steal_chunk);
                 let n_workers = n_chunks.max(due_ref.len()).min(MAX_PARTS);
                 FLUSHES[3].fetch_add(active_ref.len() as u64, Ordering::Relaxed);
