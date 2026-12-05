@@ -190,12 +190,12 @@ pub(super) struct Own {
 }
 
 /// Runs whose pairs are one piece of work.
-const RUNS_AT_A_TIME: usize = 1024;
+const RUNS_AT_A_TIME: usize = 256;
 /// Chunk size for splitting large memcpy moves across worker threads.
 const MOVE_CHUNK: usize = 256 << 10;
-const FAST_MOVE_CHUNK: usize = 128 << 10;
+const FAST_MOVE_CHUNK: usize = 64 << 10;
 /// Minimum total bytes before waking the worker pool in `send::take`.
-const PARALLEL_BYTES_THRESHOLD: u64 = 128 << 10;
+const PARALLEL_BYTES_THRESHOLD: u64 = 32 << 10;
 /// Stack-buffer pairs before flushing to write-combining upload memory so
 /// writes issue contiguous SIMD bursts instead of 8-byte WC partials.
 const WC_PAIR_BUF: usize = 256;

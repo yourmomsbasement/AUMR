@@ -4465,18 +4465,42 @@ impl Shadow {
                 return true;
             };
             let fast = fast_merge_under();
-            let stale: Vec<usize> = {
+            let (stale, page_parts): (Vec<usize>, Vec<u16>) = {
                 let copied = self.copied.lock().unwrap_or_else(|e| e.into_inner());
-                if fast {
+                let pages = if fast {
                     let all_filled = self.unfilled_pages.load(Ordering::Acquire) == 0;
                     stale_pages_in_fast(base, &copied, a, e, &written, all_filled)
                 } else {
                     stale_pages_in(base, &copied, a, e, &written)
+                };
+                if pages.is_empty() {
+                    continue;
+                }
+                let use_parts = crate::toggled!("VICTORY_MERGE_UNDER_PARTS");
+                if use_parts {
+                    let mut known_idx: Vec<usize> = Vec::new();
+                    let mut known_req: Vec<(usize, u64)> = Vec::new();
+                    for (idx, &page) in pages.iter().enumerate() {
+                        let taken = copied[page - base];
+                        if taken != 0 {
+                            known_idx.push(idx);
+                            known_req.push((page, taken));
+                        }
+                    }
+                    drop(copied);
+                    let mut masks = vec![u16::MAX; pages.len()];
+                    if !known_req.is_empty() {
+                        let got = crate::watch::parts_written(&known_req);
+                        for (idx, mask) in known_idx.into_iter().zip(got) {
+                            masks[idx] = mask;
+                        }
+                    }
+                    (pages, masks)
+                } else {
+                    let n = pages.len();
+                    (pages, vec![u16::MAX; n])
                 }
             };
-            if stale.is_empty() {
-                continue;
-            }
             // Lock the reference per-page stripe so `victory-submit` merging one
             // 64 KiB page never blocks `victory-land` landing disjoint pages of
             // the same heap. For non-carded copies, `self.before` holds the snapshot.
@@ -4520,11 +4544,62 @@ impl Shadow {
                 if lo < hi && !over.load(Ordering::Relaxed) {
                     let stripe = stale[i] & (MERGING_STRIPES - 1);
                     let _merging = self.merging[stripe].write().unwrap_or_else(|e| e.into_inner());
-                    // SAFETY: the reference holds the copy's bytes at the
-                    // copy's offsets, and these are in a declared range; the
-                    // per-stripe lock keeps out landing on this 64 KiB page,
-                    // and no two tasks share a page.
-                    let runs = unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) };
+                    let mask = page_parts[i];
+                    let runs: Result<Option<Vec<(usize, usize)>>, ()> = if mask == u16::MAX {
+                        // SAFETY: the reference holds the copy's bytes at the
+                        // copy's offsets, and these are in a declared range; the
+                        // per-stripe lock keeps out landing on this 64 KiB page,
+                        // and no two tasks share a page.
+                        unsafe { self.merge_page_under_writes(lo, hi - lo, held as *mut u8, &left) }
+                    } else {
+                        const PART: usize = PAGE / 16;
+                        let page_base = stale[i] * PAGE;
+                        let mut merged: Vec<(usize, usize)> = Vec::new();
+                        let mut ok = true;
+                        let mut err = false;
+                        let mut bit = 0usize;
+                        while bit < 16 {
+                            if (mask >> bit) & 1 == 0 {
+                                bit += 1;
+                                continue;
+                            }
+                            let b0 = bit;
+                            while bit < 16 && (mask >> bit) & 1 != 0 {
+                                bit += 1;
+                            }
+                            let sub_lo = (page_base + b0 * PART).max(lo);
+                            let sub_hi = (page_base + bit * PART).min(hi);
+                            if sub_lo >= sub_hi {
+                                continue;
+                            }
+                            // SAFETY: sub-range inside `[lo, hi)`, same invariants as above.
+                            match unsafe {
+                                self.merge_page_under_writes(sub_lo, sub_hi - sub_lo, held as *mut u8, &left)
+                            } {
+                                Ok(Some(sub_runs)) => {
+                                    let delta = sub_lo - lo;
+                                    for (r, m) in sub_runs {
+                                        merged.push((r + delta, m));
+                                    }
+                                }
+                                Ok(None) => {
+                                    ok = false;
+                                    break;
+                                }
+                                Err(()) => {
+                                    err = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if err {
+                            Err(())
+                        } else if !ok {
+                            Ok(None)
+                        } else {
+                            Ok(Some(merged))
+                        }
+                    };
                     match runs {
                         Ok(Some(runs)) => {
                             if !runs.is_empty() {
@@ -4559,7 +4634,7 @@ impl Shadow {
             };
             // (Not on the threads of `wide`: the thread that waits there
             // takes whatever work comes, and a landing's takes the lock.)
-            if stale.len() > 2 && under_wide() {
+            if stale.len() >= 2 && under_wide() {
                 crate::land::each_under(stale.len(), &one);
             } else {
                 (0..stale.len()).for_each(one);
@@ -5013,9 +5088,9 @@ impl Shadow {
     fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
         const LONG: usize = 1 << 20;
         // When already running inside `refresh_front`'s parallel worker pool,
-        // avoid nested `wide_each` thread-pool oversubscription on medium
-        // copies (1-4 MiB); only fan out truly huge single buffers (>= 4 MiB).
-        const NESTED_LONG: usize = 4 << 20;
+        // still fan out >= 1 MiB single buffers onto `wide_each` so one large
+        // dirty buffer does not stall the other 7 `refresh_front` workers.
+        const NESTED_LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
         let threshold = if IN_PARALLEL_REFRESH.get() && crate::toggled!("VICTORY_FLAT_REFRESH") {
