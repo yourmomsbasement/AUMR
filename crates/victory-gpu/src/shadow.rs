@@ -6258,10 +6258,33 @@ static BUFFERS: std::sync::RwLock<BTreeMap<(u64, usize), Entry>> = std::sync::Rw
 /// target the buffer's host `ID3D12Resource` instead of emitting a global UAV
 /// barrier.
 pub(crate) fn existing_for_resource(resource: crate::object::This) -> Option<Arc<Shadow>> {
-    let (data, _) = crate::resource::buffer_bytes(resource)?;
-    let map = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
-    map.get(&(data as u64, resource as usize))
-        .and_then(|entry| entry.shadow.clone())
+    let (data, len) = crate::resource::buffer_bytes(resource)?;
+    let addr = data as u64;
+    let end = addr.saturating_add(len.max(1));
+    {
+        let map = BUFFERS.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(shadow) = map
+            .get(&(addr, resource as usize))
+            .and_then(|entry| entry.shadow.clone())
+        {
+            return Some(shadow);
+        }
+        for (_, entry) in map.range(..=(addr, usize::MAX)).rev().take(8) {
+            if let Some(shadow) = &entry.shadow
+                && shadow.start <= addr
+                && shadow.start.saturating_add(shadow.len) >= end
+            {
+                return Some(shadow.clone());
+            }
+        }
+    }
+    let loose = LOOSE.read().unwrap_or_else(|e| e.into_inner());
+    for (_, shadow) in loose.range(..=(addr, u64::MAX)).rev().take(4) {
+        if shadow.start <= addr && shadow.start.saturating_add(shadow.len) >= end {
+            return Some(shadow.clone());
+        }
+    }
+    None
 }
 
 fn buffers() -> std::sync::RwLockWriteGuard<'static, BTreeMap<(u64, usize), Entry>> {

@@ -804,7 +804,49 @@ pub(crate) fn flush_for_freeing() {
 ///
 /// With `VICTORY_ASYNC_BURY` (on by default; `=0` drops synchronously on the
 /// caller), the drained batch is handed to a dedicated reaper thread so COM
-/// `Release` / driver destruction calls never stall the relay thread.
+/// `Release` / driver destruction calls never stall the relay or recording threads.
+#[allow(dead_code)]
+struct DeferredGarbage {
+    uploads: Vec<ID3D12Resource>,
+    kept: Vec<windows::core::IUnknown>,
+    kept_resources: Vec<ID3D12Resource>,
+    kept_shadows: Vec<std::sync::Arc<crate::shadow::Shadow>>,
+    copies: Vec<Step>,
+    prelude_uploads: Vec<crate::texture::PreludeUpload>,
+}
+
+// SAFETY: D3D12 COM objects and `Step` closures are free-threaded and owned exclusively here.
+unsafe impl Send for DeferredGarbage {}
+
+#[allow(dead_code)]
+enum Reap {
+    Retired(Vec<(u64, Retired)>),
+    Deferred(DeferredGarbage),
+}
+
+fn async_bury_tx() -> Option<&'static std::sync::mpsc::Sender<Reap>> {
+    static ASYNC_BURY: OnceLock<bool> = OnceLock::new();
+    let async_bury = *ASYNC_BURY.get_or_init(|| std::env::var_os("VICTORY_ASYNC_BURY").is_none_or(|v| v != "0"));
+    if !async_bury {
+        return None;
+    }
+    static REAPER: OnceLock<Option<std::sync::mpsc::Sender<Reap>>> = OnceLock::new();
+    REAPER
+        .get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Reap>();
+            std::thread::Builder::new()
+                .name("victory-bury".into())
+                .spawn(move || {
+                    while let Ok(batch) = rx.recv() {
+                        drop(batch);
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        })
+        .as_ref()
+}
+
 fn bury(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
     let done: Vec<(u64, Retired)> = {
@@ -815,30 +857,11 @@ fn bury(finished: u64) {
         }
         retired.drain(..n).collect()
     };
-    static ASYNC_BURY: OnceLock<bool> = OnceLock::new();
-    let async_bury = *ASYNC_BURY.get_or_init(|| std::env::var_os("VICTORY_ASYNC_BURY").is_none_or(|v| v != "0"));
-    if async_bury {
-        static REAPER: OnceLock<Option<std::sync::mpsc::Sender<Vec<(u64, Retired)>>>> = OnceLock::new();
-        let tx = REAPER.get_or_init(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<Vec<(u64, Retired)>>();
-            std::thread::Builder::new()
-                .name("victory-bury".into())
-                .spawn(move || {
-                    while let Ok(batch) = rx.recv() {
-                        drop(batch);
-                    }
-                })
-                .ok()
-                .map(|_| tx)
-        });
-        if let Some(tx) = tx
-            && tx.send(done).is_ok()
-        {
-            return;
-        }
+    if let Some(tx) = async_bury_tx()
+        && tx.send(Reap::Retired(done)).is_ok()
+    {
         return;
     }
-    drop(done);
 }
 
 /// Objects [`retire`] dropped at once (no submission was running) and
@@ -3491,13 +3514,31 @@ impl Deferred {
         self.pass_tape = None;
         self.pass_decided = false;
         self.forward = place::forward::Notes::default();
-        self.copies.clear();
         self.close_fills.clear();
-        self.uploads.clear();
-        self.prelude_uploads.clear();
-        self.kept.clear();
-        self.kept_resources.clear();
-        self.kept_shadows.clear();
+        let has_heavy = !self.uploads.is_empty()
+            || !self.kept.is_empty()
+            || !self.kept_resources.is_empty()
+            || !self.kept_shadows.is_empty()
+            || !self.copies.is_empty()
+            || !self.prelude_uploads.is_empty();
+        if has_heavy && let Some(tx) = async_bury_tx() {
+            let garbage = DeferredGarbage {
+                uploads: std::mem::take(&mut self.uploads),
+                kept: std::mem::take(&mut self.kept),
+                kept_resources: std::mem::take(&mut self.kept_resources),
+                kept_shadows: std::mem::take(&mut self.kept_shadows),
+                copies: std::mem::take(&mut self.copies),
+                prelude_uploads: std::mem::take(&mut self.prelude_uploads),
+            };
+            let _ = tx.send(Reap::Deferred(garbage));
+        } else {
+            self.copies.clear();
+            self.uploads.clear();
+            self.prelude_uploads.clear();
+            self.kept.clear();
+            self.kept_resources.clear();
+            self.kept_shadows.clear();
+        }
         self.kept_shadow_ptrs.clear();
         self.bound.clear();
         self.refreshed.clear();
