@@ -1,6 +1,6 @@
 # AUMR Progress Statement
 
-**Current HEAD:** `004d56c7` (branch `work/victory-memory` / `main`)  
+**Current HEAD:** `6baee1d2` (branch `work/victory-memory` / `main`)  
 **Reference Test Hardware:** AMD Ryzen 7 9800X3D (8 physical Zen 5 cores, SMT off) · NVIDIA GeForce RTX 5070 Ti (16 GB VRAM) · Windows 11  
 **Verification Standard:** Every kept change requires passing unit tests, paired A/B benchmarks, zero D3D12 device losses, and visual frame capture verification (`VICTORY_CAPTURE_WORLD=1`) confirming zero rendering artifacts.
 
@@ -59,6 +59,12 @@
 - **Decoupled `PendingQueue`, batched `TELL`, & empty `MADE_DUE` guards (`4ed4b716`, `004d56c7`):** Routed fire-and-forget `WRITE`/`TABLE`/`STALE` texture-queue mutations through a ~15 ns `pending_ops` buffer (`VICTORY_PENDING_QUEUE`, default ON) with CAS `QueueMarks::clear_if` in `TextureQueue::done`, skipped stale `texture_slot_checked` locks when `texture_slot_write` already indicates removal/overwrite, raised `Tells::BATCH` `16 → 128`, and guarded empty `MADE_DUE` locks. Cut `TextureQueue` lock acquisitions per 5 s **`96,827 → 949–1,344`** (**`-98.7%`**), eliminated other-thread queue waits (`355 ms → 0 ms`), cut `telling the queue` **`253 → 66–131 ms`**, and cut `heaps_end` to **`0.50–0.60 ms`**.
 - **Audited correctness & safety fixes (`ed4d41fe`, PRs #2–#7):** Fixed `xasync` detached worker UAF on cancel and `XTaskQueueTerminate(wait=true)` / composite queue ownership, verified faulting 4 KiB subpage protection before retrying restored-page faults, held reclamation exclusion across `KernelWrite` I/O lifetimes, bounded cold-page reclamation scanning to 256 pages/tick with a wrapping `ScanCursor`, and switched tiled-pool upload dedup to exact sorted interval unions.
 
+### 9. Write-Watch Syscall Pruning, Graphics PS Specialization, Async `GpuDetiler`, & −20% Descriptor Tables (`da685f31`..`6baee1d2`)
+- **Skip doomed `GetWriteWatch` syscalls on `PROTECTED` view ranges (`da685f31`):** Added a live `PROTECTED.any(first, last)` guard (`VICTORY_SKIP_KNOWN_VIEW_WATCH`, default ON) at the top of `watch.rs::kernel_written()`. Cut refused `GetWriteWatch` syscalls per frame **`200–205 → 0–4`** (**`-98.5%`**) and total `GetWriteWatch` time **`2.4–2.9 → 1.7–2.0 ms`** (**`-30%`**); `50/50` `watch::` tests passed.
+- **Graphics pixel-shader runtime specialization (`e737d11e`):** Extended `VICTORY_SPECIALIZE=1` (`VICTORY_SPECIALIZE_PS`, default ON) with owned `GraphicsSpecDesc` on `HostPipeline`, disk + `ID3D12PipelineLibrary1` caching, and `maybe_specialize_graphics` in `draw` / `draw_indexed`; `25/25` `specialize::` + `pipeline::` tests passed.
+- **Async pooled `GpuDetiler` with GPU-side consumer queue waits (`d40ab636`, closes #1):** Replaced the single-slot mutex-serialized `GpuDetiler` + per-texture `WaitForSingleObject(INFINITE)` with `MAX_DETILE_FLIGHTS = 16` pooled `DetileFlight` slots, lock-free parallel `memcpy`/recording, GPU-side `consumer_queue.Wait` (`gpu_detile_sync_queue`) on both direct and copy-ahead queues, `Staging::wait_gpu_detile_cpu()` for CPU fallback/zero-fills, and `u64::MAX` device-removed protection. Live paired A/B detiled **2,500+ textures (`2,252+ MB`) with `cpu_waits = 0`**, `prep_p95` **`18.6 → 18.0 ms`**; `9/9` `texture::` tests passed.
+- **−20% multi-threaded `descriptor tables` CPU (`6baee1d2`):** Converted `HOST_WRITTEN` and `TARGETS_AT` from global `Mutex` to `RwLock` with `first_use` fast-exit, added `Weak<HostTexture>` `CachedTexCopy` across `ListView`, `DirectReady`, and `FreshTable` (zero VRAM pinned; `let_go_idle` eviction preserved at `9.39 GB` peak VRAM), keyed `ListViews` by `u64`, and changed `transition_copy`/`ensure_state_copy` to `&Arc<HostTexture>`. Cut all-thread `descriptor tables` **`93.92 / 96.44 ms → 78.08 / 74.63 ms`** (**`-20%`**), `entries: readiness` **`21.87 / 21.31 → 12.27 / 13.67 ms`** (**`-40%`**), `tables: direct entries` **`14.14 / 15.06 → 10.40 / 8.79 ms`** (**`-34%`**), and `T_HIT_CHECK` **`9.26 / 7.66 → 5.08 / 4.66 ms`** (**`-42%`**).
+
 ---
 
 ## Measured PGO Progression
@@ -92,6 +98,6 @@
 
 ## Active Architectural Roadmap
 
-1. **User-Space Commit Bitmap for `watch::guard()`:** Replace per-page `VirtualQuery` (`uncommitted_end`) in `watch::guard()` with a lock-free user-space commit bitmap in `victory-memory` to trim the `4.5 ms` `watch` phase on `victory-submit`.
-2. **Pixel-Shader Runtime Specialization:** Extend `VICTORY_SPECIALIZE` (currently compute-only with persistent disk cache) to graphics pixel shaders with invariant root constants.
-3. **True 2-Frame Pipelined `victory-submit` (`LATE_WAIT` v2):** Overlap frame `N+1` CPU prep with frame `N` GPU execution using hazard-tracked write ranges and double-buffered upload slabs.
+1. **Cutscene Frame-Time Stability (`p95`/`p99`):** Lazy `BUFFER_VIEWS_EPOCH` invalidation (`Shadow::new`), steady-state in-world PSO wait-budget caps (`16 ms` cold / `32 ms` cached, keeping `10 s` for screen passes & bakes), and wider async copy-ahead streaming (`VICTORY_AHEAD_WORKERS`).
+2. **Write-Watch Guard Optimization (`watch_guarded_all`, `2.94 ms`):** Trim `query_guarded_ranges` and replace per-page `VirtualQuery` (`uncommitted_end`) in `watch::guard()` with a lock-free user-space commit bitmap in `victory-memory`.
+3. **PGO-v21 Re-Training & 2-Frame Pipelined `victory-submit` (`LATE_WAIT` v2):** Re-train PGO over post-v20 wins (`skip-watch`, `PS specialization`, `async GpuDetiler`, `−20% descriptor tables`) and overlap frame `N+1` CPU prep with frame `N` GPU execution.

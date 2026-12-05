@@ -3694,7 +3694,7 @@ static FLIGHT_TIMES: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::ato
 
 /// One thing in the line of what waits for the card, in order.
 enum Late {
-    Run(Flight),
+    Run(Box<Flight>),
     /// A bottom-of-pipe write of the flight before it: address, what, bytes.
     Write(usize, crate::queue::Written, usize),
     /// A fence (its address) signalled behind the flights before it.
@@ -6124,7 +6124,7 @@ impl Host {
             let flights: Vec<&Flight> = items
                 .iter()
                 .filter_map(|l| match l {
-                    Late::Run(flight) => Some(flight),
+                    Late::Run(flight) => Some(flight.as_ref()),
                     _ => None,
                 })
                 .collect();
@@ -6484,7 +6484,7 @@ impl Host {
             );
             *flying += order.len();
             *target = *submitted;
-            items.push(Late::Run(Flight {
+            items.push(Late::Run(Box::new(Flight {
                 number: sent.number,
                 fence: *target,
                 lists,
@@ -6495,7 +6495,7 @@ impl Host {
                 texture_back_ranges: sent.texture_back_ranges,
                 sent: std::time::Instant::now(),
                 queued: crate::queue::going(),
-            }));
+            })));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
             *flying >= late_most()
         };
@@ -6519,7 +6519,7 @@ impl Host {
             .get_or_init(|| std::env::var_os("VICTORY_ASYNC_RECYCLE").is_none_or(|v| v != "0"));
         if async_recycle {
             let lag = bury_lag() as usize;
-            let cap = if crate::toggled!("VICTORY_ASYNC_RECYCLE_LAG") { lag + 64 } else { 64 };
+            let cap = lag + 64;
             let need_help = {
                 let mut l = line();
                 let n = l.landed.len();
@@ -6563,7 +6563,7 @@ impl Host {
             );
             *flying += 1;
             *target = *submitted;
-            items.push(Late::Run(Flight {
+            items.push(Late::Run(Box::new(Flight {
                 number,
                 fence: *target,
                 lists: Vec::new(),
@@ -6574,7 +6574,7 @@ impl Host {
                 texture_back_ranges: sent.texture_back_ranges,
                 sent: std::time::Instant::now(),
                 queued: crate::queue::going(),
-            }));
+            })));
             items.extend(sent.writes.into_iter().map(|(at, what, bytes)| Late::Write(at, what, bytes)));
         }
         LATE_STATS[0].fetch_add(1, Ordering::Relaxed);

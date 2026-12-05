@@ -40,6 +40,9 @@ Measured on **AMD Ryzen 7 9800X3D** (8 physical Zen 5 cores, SMT off) · **NVIDI
 | 19-slot `CachedNulls` + `sync_heaps` fast-skip | `34956533` | `sync_heaps` deferred pass **`-70%`** (`1.64–2.09 → 0.41–0.64 ms`), tail wait **`-42%`**, 10-sample in-game med **`44.20 → 38.35 ms`** (`+15.5%` FPS) |
 | Lock-free `VIEWS` SeqLock + `SHAPE_CHUNKS` | `7a6d63f7` | `VIEWS` lock stalls **`1,249 ms → 0 ms`** (`-100%`), **`p99` `72.4 → 56.1 ms`** (`-22.5%`), texture pass **+16% slots in 15% less time** |
 | Decoupled `PendingQueue` + batched `TELL` + `MADE_DUE` guards | `4ed4b716`, `004d56c7` | `TextureQueue` lock acquisitions **`96,827 → 949–1,344`** (`-98.7%`), other-thread wait **`355 → 0 ms`**, `telling` **`253 → 66–131 ms`**, `heaps_end` **`0.50–0.60 ms`** |
+| Skip `GetWriteWatch` on `PROTECTED` views (`VICTORY_SKIP_KNOWN_VIEW_WATCH`) | `da685f31` | Refused `GetWriteWatch` syscalls/frame **`200–205 → 0–4`** (`-98.5%`), total `GetWriteWatch` time **`2.4–2.9 → 1.7–2.0 ms`** (`-30%`) |
+| Async pooled `GpuDetiler` (`MAX_DETILE_FLIGHTS=16` + GPU queue waits) | `d40ab636` | **2,500+ textures (`2,252+ MB`)** detiled with **`cpu_waits = 0`** (closes #1), `prep_p95` **`18.6 → 18.0 ms`** |
+| `Weak<HostTexture>` `CachedTexCopy` + `RwLock` `HOST_WRITTEN`/`TARGETS_AT` | `6baee1d2` | All-thread `descriptor tables` **`-20%`** (`93.9–96.4 → 74.6–78.1 ms`), `entries: readiness` **`-40%`**, `tables: direct entries` **`-34%`**, `T_HIT_CHECK` **`-42%`** |
 
 > Full PGO tables (including Series X 1440p) and verification details are tracked in [PROGRESS.md](PROGRESS.md).
 

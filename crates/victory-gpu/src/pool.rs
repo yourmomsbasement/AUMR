@@ -78,9 +78,7 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     // none kept, the blocks emptied each second were made again within it
     // (about two a second, each waited for, all of run listpool-run2). The
     // card's side is not the PC's memory at all.
-    let shared_limit = if crate::residency::critical_commit() {
-        0
-    } else if bounded && pressure {
+    let shared_limit = if crate::residency::critical_commit() || (bounded && pressure) {
         0
     } else if bounded {
         1
