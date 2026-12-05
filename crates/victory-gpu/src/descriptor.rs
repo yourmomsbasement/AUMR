@@ -1851,7 +1851,7 @@ pub(crate) fn forget(resource: usize) {
 /// whole, or the view of entry `i` if `generation` is still its own.
 /// 100% lock-free on all three kinds (`0` via SeqLock [`VIEW_CHUNKS`],
 /// `CONSTANT` inline, `PLACED` via append-only [`SHAPE_CHUNKS`]).
-fn view_at(i: u32, generation: u32) -> Option<View> {
+pub(crate) fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => read_view_slot(i, generation),
         CONSTANT => Some(constant_of(i, generation)),
@@ -1868,6 +1868,19 @@ pub(crate) fn record_at(handle: u64) -> Option<[u32; 3]> {
     // SAFETY: the handle is a descriptor slot the title passes back.
     let words = unsafe { (handle as *const [u32; 3]).read_unaligned() };
     (words[0] == VIEW_TAG).then_some(words)
+}
+
+/// If `words` is an inline constant buffer view record (`KIND == CONSTANT`),
+/// decodes its `(address, size)` directly with zero table lookups or locks.
+#[inline]
+pub(crate) fn constant_from_words(words: [u32; 3]) -> Option<(u64, u32)> {
+    if words[2] >> KIND_SHIFT != CONSTANT {
+        return None;
+    }
+    match constant_of(words[1], words[2]) {
+        View::Constant(address, size) => Some((address, size)),
+        _ => None,
+    }
 }
 
 /// The view recorded at `handle`, if one is (and its resource is alive).

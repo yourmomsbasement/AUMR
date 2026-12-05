@@ -3234,9 +3234,11 @@ struct Deferred {
     kept_shadow_ptrs: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
-    /// Buffer ranges refreshed since the last title copy (host copy,
-    /// address, bytes): refreshing them again would find the same bytes.
-    refreshed: std::collections::HashSet<(usize, usize, usize), std::hash::BuildHasherDefault<AddressHash>>,
+    /// Active `Step::Refresh` index in `copies` per host copy since the last
+    /// title write or GPU write to that copy: widening in place avoids pushing
+    /// redundant `Step::Refresh` entries (and `Arc::clone`s) for sub-ranges of
+    /// the same shadow within one list.
+    refreshed: std::collections::HashMap<usize, usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Ranges declared written by shaders since the list last wrote title
     /// memory (host copy, address, bytes): declaring them again would
     /// change nothing.
@@ -8881,12 +8883,21 @@ impl HostList {
         len: usize,
     ) {
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
-        if deferred.refreshed.insert(key) {
-            deferred
-                .copies
-                .push(Step::Refresh(shadow.clone(), address, len));
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        if let Some(&idx) = deferred.refreshed.get(&key)
+            && let Some(Step::Refresh(_, at, existing_len)) = deferred.copies.get_mut(idx)
+        {
+            let new_start = (*at).min(address);
+            let new_end = (*at + *existing_len).max(address + len);
+            *at = new_start;
+            *existing_len = new_end - new_start;
+            return;
         }
+        let idx = deferred.copies.len();
+        deferred.refreshed.insert(key, idx);
+        deferred
+            .copies
+            .push(Step::Refresh(shadow.clone(), address, len));
     }
 
     /// Shaders of the list write `[address, address + len)` of a buffer's
@@ -8901,7 +8912,9 @@ impl HostList {
         len: usize,
     ) {
         let mut deferred = self.deferred();
-        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        let ptr = std::sync::Arc::as_ptr(shadow) as usize;
+        deferred.refreshed.remove(&ptr);
+        let key = (ptr, address, len);
         if deferred.gpu_written.insert(key) || !declare_once() {
             deferred.copies.push(Step::GpuWrite(shadow.clone(), address, len));
         }

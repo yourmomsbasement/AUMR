@@ -5037,11 +5037,34 @@ impl State {
             // used-resource list names (descriptor arrays).
             for k in 0..n {
                 let index = first + k;
+                let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32) else {
+                    mark.next(phase::E_LISTED);
+                    host.make_null(index);
+                    continue;
+                };
+                // Inline constant buffer views are never cached in `LIST_VIEWS`;
+                // decode them directly without touching TLS, HashMaps, or `view_at`.
+                if let Some((address, size)) = crate::descriptor::constant_from_words(words) {
+                    mark.next(phase::E_VIEW);
+                    phase::count(phase::C_CONSTANT, 1);
+                    if let Some((buffer, gpu)) = list.place_constants(address as usize, size as usize) {
+                        host.constant_at(index, &buffer, gpu, size);
+                        mark.next(phase::E_CONSTANT);
+                        continue;
+                    }
+                    let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
+                        host.make_null(index);
+                        continue;
+                    };
+                    let slot = (std::ptr::from_ref(heap) as usize, index);
+                    list.defer_constants(to, address as *const u8, size as usize, slot);
+                    host.constant_at(index, &buffer, gpu, size);
+                    mark.next(phase::E_CONSTANT);
+                    continue;
+                }
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
-                if list_views
-                    && let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32)
-                {
+                if list_views {
                     let handled = host.make_listed_with(list, recording, words, index, |listed, view, cached_buf_copy, cached_tex_copy| {
                         mark.next(phase::E_LISTED);
                         phase::count(phase::C_LISTED, 1);
@@ -5091,7 +5114,7 @@ impl State {
                 }
                 mark.next(phase::E_LISTED);
                 let used = group.entry(k);
-                let decoded = crate::descriptor::view(table + u64::from(k) * 32);
+                let decoded = crate::descriptor::view_at(words[1], words[2]);
                 mark.next(phase::E_VIEW);
                 match decoded {
                     Some(View::Constant(address, size)) => {
