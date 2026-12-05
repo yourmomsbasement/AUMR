@@ -5035,6 +5035,7 @@ impl State {
             crate::descriptor::host::copy_batch::begin();
             // The whole range: a shader may index past the entries its
             // used-resource list names (descriptor arrays).
+            crate::descriptor::host::with_listed_table(recording, |listed_table| {
             for k in 0..n {
                 let index = first + k;
                 let Some(words) = crate::descriptor::record_at(table + u64::from(k) * 32) else {
@@ -5065,7 +5066,7 @@ impl State {
                 // A view this list has made before: its descriptor copied,
                 // and nothing more if nothing changed in the list since.
                 if list_views {
-                    let handled = host.make_listed_with(list, recording, words, index, |listed, view, cached_buf_copy, cached_tex_copy| {
+                    let handled = listed_table.make_listed_with(host, list, words, index, |listed, view, cached_buf_copy, cached_tex_copy| {
                         mark.next(phase::E_LISTED);
                         phase::count(phase::C_LISTED, 1);
                         let kind = group
@@ -5170,6 +5171,7 @@ impl State {
                     }
                 }
             }
+            });
             crate::descriptor::host::copy_batch::end();
             made.push((slot, first * 32));
             mark.next(phase::T_MISS);

@@ -3784,6 +3784,8 @@ impl HostHeap {
     /// `listed_view` (TLS lookup + `View::clone`) and `note_listed` (TLS
     /// lookup) calls. Also retains dynamic-slot resources once per recording
     /// on `list` (`VICTORY_LIST_KEEP_ONCE=0` falls back to per-slot `keep_ref`).
+    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn make_listed_with(
         &self,
         list: &crate::host::HostList,
@@ -3800,8 +3802,29 @@ impl HostHeap {
         self.make_listed_inner(Some(list), recording, words, index, f)
     }
 
+    #[cfg(test)]
     fn make_listed_inner(
         &self,
+        list: Option<&crate::host::HostList>,
+        recording: u64,
+        words: [u32; 3],
+        index: u32,
+        f: impl FnOnce(
+            &mut Listed,
+            &View,
+            &mut Option<Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>,
+            &mut Option<CachedTexCopy>,
+        ),
+    ) -> bool {
+        if self.sampler {
+            return false;
+        }
+        with_listed_table(recording, |table| table.make_listed_opt(self, list, words, index, f))
+    }
+
+    fn make_listed_in_views(
+        &self,
+        views: &mut ListViews,
         list: Option<&crate::host::HostList>,
         recording: u64,
         words: [u32; 3],
@@ -3819,41 +3842,7 @@ impl HostHeap {
         let keep_once = list.is_some() && index >= self.count && list_keep_once();
         let key = u64::from(words[2]) << 32 | u64::from(words[1]);
         let mut mark = crate::draw::phase::Mark::sampled();
-        LIST_VIEWS.with(|views| {
-            let mut views = views.borrow_mut();
-            if views.is_none() {
-                *views = Some(match ListViews::new() {
-                    Some(v) => v,
-                    None => return false,
-                });
-            }
-            let Some(views) = views.as_mut() else {
-                return false;
-            };
-            if persist_list_views() {
-                let epoch = LIST_VIEWS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
-                if views.epoch != epoch {
-                    copy_batch::flush();
-                    views.epoch = epoch;
-                    views.made.clear();
-                }
-                let buf_epoch = BUFFER_VIEWS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
-                if views.buf_epoch != buf_epoch {
-                    copy_batch::flush();
-                    views.buf_epoch = buf_epoch;
-                    views.buf_made.clear();
-                }
-                views.recording = recording;
-            } else if views.recording != recording {
-                copy_batch::flush();
-                views.recording = recording;
-                views.made.clear();
-                views.buf_made.clear();
-            }
-            if views.kept_ptrs_recording != recording {
-                views.kept_ptrs.clear();
-                views.kept_ptrs_recording = recording;
-            }
+        {
             let twins = self.twins.get(index as usize).is_some();
             let hit = if views.last_buf {
                 if let Some(m) = views.buf_made.get_mut(&key) {
@@ -4007,7 +3996,7 @@ impl HostHeap {
             mark.next(crate::draw::phase::L_KEEP);
             f(&mut made.listed, &made.view, &mut made.buf_copy, &mut made.tex_copy);
             true
-        })
+        }
     }
 
     /// Makes slot `index` (a dynamic one) the view the record `words` names,
@@ -7867,6 +7856,91 @@ impl ListViews {
 
 thread_local! {
     static LIST_VIEWS: std::cell::RefCell<Option<ListViews>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Per-table borrow of [`LIST_VIEWS`] with epoch and recording checks hoisted
+/// out of the per-entry descriptor-table loop (`draw.rs::tables`).
+pub(crate) struct ListedTable<'a> {
+    views: Option<&'a mut ListViews>,
+    recording: u64,
+}
+
+impl<'a> ListedTable<'a> {
+    #[inline]
+    pub(crate) fn make_listed_with(
+        &mut self,
+        heap: &HostHeap,
+        list: &crate::host::HostList,
+        words: [u32; 3],
+        index: u32,
+        f: impl FnOnce(
+            &mut Listed,
+            &View,
+            &mut Option<Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>,
+            &mut Option<CachedTexCopy>,
+        ),
+    ) -> bool {
+        self.make_listed_opt(heap, Some(list), words, index, f)
+    }
+
+    #[inline]
+    fn make_listed_opt(
+        &mut self,
+        heap: &HostHeap,
+        list: Option<&crate::host::HostList>,
+        words: [u32; 3],
+        index: u32,
+        f: impl FnOnce(
+            &mut Listed,
+            &View,
+            &mut Option<Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>,
+            &mut Option<CachedTexCopy>,
+        ),
+    ) -> bool {
+        let Some(views) = self.views.as_deref_mut() else {
+            return false;
+        };
+        heap.make_listed_in_views(views, list, self.recording, words, index, f)
+    }
+}
+
+/// Borrows this thread's [`ListViews`] once for a descriptor table, checking
+/// invalidation epochs and recording id once up front instead of per entry.
+pub(crate) fn with_listed_table<R>(recording: u64, f: impl FnOnce(&mut ListedTable<'_>) -> R) -> R {
+    LIST_VIEWS.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        if guard.is_none() {
+            *guard = ListViews::new();
+        }
+        if let Some(views) = guard.as_mut() {
+            if persist_list_views() {
+                let epoch = LIST_VIEWS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+                if views.epoch != epoch {
+                    copy_batch::flush();
+                    views.epoch = epoch;
+                    views.made.clear();
+                }
+                let buf_epoch = BUFFER_VIEWS_EPOCH.load(std::sync::atomic::Ordering::Acquire);
+                if views.buf_epoch != buf_epoch {
+                    copy_batch::flush();
+                    views.buf_epoch = buf_epoch;
+                    views.buf_made.clear();
+                }
+                views.recording = recording;
+            } else if views.recording != recording {
+                copy_batch::flush();
+                views.recording = recording;
+                views.made.clear();
+                views.buf_made.clear();
+            }
+            if views.kept_ptrs_recording != recording {
+                views.kept_ptrs.clear();
+                views.kept_ptrs_recording = recording;
+            }
+        }
+        let mut table = ListedTable { views: guard.as_mut(), recording };
+        f(&mut table)
+    })
 }
 
 /// Whether a list makes a view its tables hold once (`VICTORY_LIST_VIEWS=0`:

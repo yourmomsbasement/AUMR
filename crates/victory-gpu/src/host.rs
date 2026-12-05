@@ -247,9 +247,36 @@ fn wait_resident() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_RESIDENT").is_none_or(|v| v != "0"))
 }
 
+/// Whether the current thread's [`WAIT_KIND`] can be exposed to already-in-flight
+/// command lists via a bindless descriptor heap and therefore requires
+/// synchronous `MakeResident` + [`mapped`] (`VICTORY_WAIT_RESIDENT_BINDLESS_ONLY`,
+/// on by default; `=0` waits for every kind).
+///
+/// Post-creation-only buffers (`WINDOW`, `LIST_OWN`, `UPLOAD`, `LIST_UPLOAD`,
+/// `SCRATCH`, `STAGING`, `SEND`, `FETCH`, `CARD_HASH`) are only referenced by
+/// lists submitted *after* creation, which D3D12 guarantees wait for residency.
+fn wait_resident_for_kind() -> bool {
+    if !wait_resident() {
+        return false;
+    }
+    if !crate::toggled!("VICTORY_WAIT_RESIDENT_BINDLESS_ONLY") {
+        return true;
+    }
+    matches!(
+        WAIT_KIND.get(),
+        wait_kind::TEXTURE_BLOCK
+            | wait_kind::TEXTURE
+            | wait_kind::TWIN
+            | wait_kind::ALIAS
+            | wait_kind::BUFFER_BLOCK
+            | wait_kind::TITLE_COPY
+            | wait_kind::VIEW
+    )
+}
+
 /// The flag memory is made with that [`resident`] waits for.
 pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
-    if wait_resident() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
+    if wait_resident_for_kind() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
 }
 
 /// A queue of its own that new memory is waited for with ([`mapped`]).
@@ -273,7 +300,7 @@ unsafe impl Send for Aside {}
 /// path: a tenth of a millisecond to some.
 pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
     static ASIDE: Mutex<Option<Aside>> = Mutex::new(None);
-    if !wait_resident() {
+    if !wait_resident_for_kind() {
         return Ok(());
     }
     let started = std::time::Instant::now();
@@ -351,7 +378,7 @@ static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::A
 
 /// New memory (made with [`not_resident`]) is resident when this returns.
 pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
-    if !wait_resident() {
+    if !wait_resident_for_kind() {
         return Ok(());
     }
     let started = std::time::Instant::now();
