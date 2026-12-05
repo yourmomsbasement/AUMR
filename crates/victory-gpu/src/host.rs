@@ -3089,9 +3089,7 @@ fn forward_at_submission(runs: &[&HostList]) {
         }
         line.written.clone()
     };
-    if crate::toggled!("VICTORY_FAST_FORWARD_SKIP")
-        && !runs.iter().any(|l| l.deferred().has_placed)
-    {
+    if !runs.iter().any(|l| l.deferred().has_placed) {
         return;
     }
     let mut seen = Vec::new();
@@ -3263,12 +3261,8 @@ impl Deferred {
         self.filled.clear();
         self.textures.clear();
         self.writes.clear();
-        if crate::toggled!("VICTORY_READBACK_POOL") {
-            for (buf, _, _) in self.backs.drain(..) {
-                return_read_back_buffer(buf);
-            }
-        } else {
-            self.backs.clear();
+        for (buf, _, _) in self.backs.drain(..) {
+            return_read_back_buffer(buf);
         }
         self.back_wanted.clear();
         self.texture_backs.clear();
@@ -3282,10 +3276,8 @@ impl Drop for Deferred {
     fn drop(&mut self) {
         give_chunks(std::mem::take(&mut self.plane_uploads));
         give_uploads(std::mem::take(&mut self.pooled_uploads));
-        if crate::toggled!("VICTORY_READBACK_POOL") {
-            for (buf, _, _) in self.backs.drain(..) {
-                return_read_back_buffer(buf);
-            }
+        for (buf, _, _) in self.backs.drain(..) {
+            return_read_back_buffer(buf);
         }
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
@@ -6999,28 +6991,12 @@ impl Host {
         if crate::watch::once() {
             if overlap_ask && !waited_for_flights && !swept_settled {
                 if let Some(own) = &own {
-                    if crate::toggled!("VICTORY_DELTA_ASK_EXTEND") {
-                        let (delta_k, delta_g) = batch.extend_copy_spans_delta(&[own.list()]);
-                        if !delta_k.is_empty() || !delta_g.is_empty() {
-                            batch.ranges.extend_from_slice(&delta_k);
-                            batch.guarded_ranges.extend_from_slice(&delta_g);
-                            stage.next("submit: asking the write watch");
-                            crate::watch::ask_once_extend(&delta_k, &delta_g);
-                        }
-                    } else {
-                        batch.extend_copy_spans(&[own.list()]);
-                        let Batch { spans, ranges, guarded_ranges, .. } = &mut batch;
-                        ranges.clear();
-                        guarded_ranges.clear();
-                        for s in spans.iter() {
-                            if s.0.asked_ahead() {
-                                ranges.push((s.1, s.2));
-                            } else if s.0.is_guarded_ahead() {
-                                guarded_ranges.push((s.1, s.2));
-                            }
-                        }
+                    let (delta_k, delta_g) = batch.extend_copy_spans_delta(&[own.list()]);
+                    if !delta_k.is_empty() || !delta_g.is_empty() {
+                        batch.ranges.extend_from_slice(&delta_k);
+                        batch.guarded_ranges.extend_from_slice(&delta_g);
                         stage.next("submit: asking the write watch");
-                        crate::watch::ask_once_extend(&batch.ranges, &batch.guarded_ranges);
+                        crate::watch::ask_once_extend(&delta_k, &delta_g);
                     }
                 }
             } else {
@@ -7920,11 +7896,7 @@ impl HostList {
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        if crate::toggled!("VICTORY_REUSE_DEFERRED") {
-            self.deferred().clear_reuse();
-        } else {
-            *self.deferred() = Deferred::default();
-        }
+        self.deferred().clear_reuse();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -10168,13 +10140,10 @@ impl Batch {
         }
         let mut due = Vec::new();
         let scan_mark = crate::draw::phase::span(crate::draw::phase::RF_SCAN);
-        let fuse_declared = crate::toggled!("VICTORY_FUSE_DECLARED_WRITES");
-        if fuse_declared {
-            self.declared.clear();
-            self.declared_places.clear();
-            self.declared_seen.clear();
-            self.has_declared = true;
-        }
+        self.declared.clear();
+        self.declared_places.clear();
+        self.declared_seen.clear();
+        self.has_declared = true;
         let n_spans = self.spans.len();
         self.front_ranges.clear();
         self.front_ranges.resize(n_spans, (usize::MAX, 0));
@@ -10208,7 +10177,7 @@ impl Batch {
                         if let Some(&idx) = self.spans_at.get(&key) {
                             self.front_given[idx] = part;
                         }
-                        if fuse_declared && self.declared_seen.insert((key, *address, *len)) {
+                        if self.declared_seen.insert((key, *address, *len)) {
                             let i = *self.declared_places.entry(key).or_insert_with(|| {
                                 self.declared.push((shadow.clone(), Vec::new()));
                                 self.declared.len() - 1
@@ -10941,16 +10910,10 @@ impl Host {
 
     /// A buffer in the upload heap, mapped for writing.
     /// A buffer of `size` bytes the card writes and we read (a read back),
-    /// in the state copies into it need. Pooled by power-of-2 bucket when
-    /// `VICTORY_READBACK_POOL` is enabled (default on; `=0` allocates fresh).
+    /// in the state copies into it need, pooled by power-of-2 bucket.
     pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
-        let pooled = crate::toggled!("VICTORY_READBACK_POOL");
-        let width = if pooled {
-            size.max(4096).next_power_of_two()
-        } else {
-            size.max(1)
-        };
-        if pooled && let Some(buf) = take_read_back_buffer(width) {
+        let width = size.max(4096).next_power_of_two();
+        if let Some(buf) = take_read_back_buffer(width) {
             return Some(buf);
         }
         let heap = D3D12_HEAP_PROPERTIES {

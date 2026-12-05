@@ -4599,7 +4599,7 @@ impl State {
             _ => 0u8,
         };
         let cacheable = kind_tag != 0 && crate::toggled!("VICTORY_CACHE_DIRECT_TABLES");
-        let cache_buf = cacheable && crate::toggled!("VICTORY_CACHE_DIRECT_BUF_COPY");
+        let cache_buf = cacheable;
         let tested_before = TESTED_DEPTH.get();
         let quick_key = if cacheable { host.quick_key_at(index, handle) } else { None };
         if let Some(key) = quick_key
@@ -4897,7 +4897,7 @@ impl State {
             phase::count(phase::C_MISS_ENTRIES, u64::from(n));
             let heap_ptr = std::ptr::from_ref(heap) as usize;
             let host_id = host.id();
-            let first = if n <= 64 && crate::toggled!("VICTORY_DYNAMIC_SLAB") {
+            let first = if n <= 64 {
                 const SLAB: u32 = 128;
                 if self.dynamic_slab.0 == heap_ptr
                     && self.dynamic_slab.1 == host_id

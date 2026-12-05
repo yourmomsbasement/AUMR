@@ -28,18 +28,10 @@ use crate::watch::PAGE;
 /// Number of page-striped `merging` locks per `Shadow` (power of two).
 const MERGING_STRIPES: usize = 64;
 
-/// Whether `Shadow::merging` is 64-way striped by 64 KiB title page (`VICTORY_STRIPED_MERGING=0`: single lock).
-fn striped_merging() -> bool {
-    crate::toggled!("VICTORY_STRIPED_MERGING")
-}
-
 /// Returns the sorted deduplicated stripe mask (bit `s` = stripe `s`) for title byte range `[from, to)`.
 fn merging_stripe_mask(from: usize, to: usize) -> u64 {
     if from >= to {
         return 0;
-    }
-    if !striped_merging() {
-        return 1;
     }
     let first = from / PAGE;
     let last = (to - 1) / PAGE;
@@ -784,7 +776,7 @@ pub(crate) fn card_dirty(sent_as: u64) -> Vec<(Arc<Shadow>, Vec<(usize, usize)>)
     };
     let shadows: Vec<Arc<Shadow>> = touched.into_iter().filter_map(|w| w.upgrade()).collect();
     let wide_threshold = if crate::toggled!("VICTORY_FAST_CARD_DIRTY") { 16 } else { 4 };
-    if shadows.len() >= wide_threshold && crate::toggled!("VICTORY_WIDE_CARD_DIRTY") {
+    if shadows.len() >= wide_threshold {
         struct SyncSlots(Vec<std::cell::UnsafeCell<Vec<(usize, usize)>>>);
         // SAFETY: each index `i` is written exclusively by task `i` in `each_under`.
         unsafe impl Sync for SyncSlots {}
@@ -4485,7 +4477,7 @@ impl Shadow {
             let one = |i: usize| {
                 let (lo, hi) = page_of(i);
                 if lo < hi && !over.load(Ordering::Relaxed) {
-                    let stripe = if striped_merging() { stale[i] & (MERGING_STRIPES - 1) } else { 0 };
+                    let stripe = stale[i] & (MERGING_STRIPES - 1);
                     let _merging = self.merging[stripe].write().unwrap_or_else(|e| e.into_inner());
                     // SAFETY: the reference holds the copy's bytes at the
                     // copy's offsets, and these are in a declared range; the
@@ -4701,7 +4693,7 @@ impl Shadow {
     /// fast path when enabled (`VICTORY_FAST_REFRESH`).
     #[inline]
     fn note_clean_span(&self, from: usize, to: usize, at: u64) {
-        if at == 0 || from >= to || !crate::toggled!("VICTORY_CLEAN_SPAN_CACHE") {
+        if at == 0 || from >= to {
             return;
         }
         if self
@@ -4723,14 +4715,12 @@ impl Shadow {
         if full != 0 {
             return full;
         }
-        if crate::toggled!("VICTORY_CLEAN_SPAN_CACHE") {
-            let at = self.clean_span_at.load(Ordering::Acquire);
-            if at != 0 {
-                let cf = self.clean_span_from.load(Ordering::Acquire) as usize;
-                let ct = self.clean_span_to.load(Ordering::Acquire) as usize;
-                if self.clean_span_at.load(Ordering::Acquire) == at && cf <= from && to <= ct {
-                    return at;
-                }
+        let at = self.clean_span_at.load(Ordering::Acquire);
+        if at != 0 {
+            let cf = self.clean_span_from.load(Ordering::Acquire) as usize;
+            let ct = self.clean_span_to.load(Ordering::Acquire) as usize;
+            if self.clean_span_at.load(Ordering::Acquire) == at && cf <= from && to <= ct {
+                return at;
             }
         }
         0
