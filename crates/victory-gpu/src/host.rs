@@ -3672,7 +3672,7 @@ mod relay_tests {
 fn late_most() -> usize {
     static MOST: OnceLock<usize> = OnceLock::new();
     *MOST.get_or_init(|| {
-        std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(256).max(1)
+        std::env::var("VICTORY_LATE_WAIT_LISTS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(512).max(1)
     })
 }
 
@@ -9653,7 +9653,7 @@ static AFTER_SEND: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::
 /// the wait, as the round began there saw what they landed.
 fn heap_sync_first() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_HEAP_SYNC_FIRST"))
+    *ON.get_or_init(|| crate::toggled!("VICTORY_HEAP_SYNC_FIRST"))
 }
 
 /// Since the last frame line, with [`heap_sync_first`]: submissions whose
