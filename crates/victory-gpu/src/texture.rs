@@ -99,6 +99,11 @@ pub(crate) struct Staging {
     /// True when `buffer` is a `D3D12_HEAP_TYPE_GPU_UPLOAD` UAV-capable buffer
     /// eligible for async-compute GPU detiling (`VICTORY_GPU_DETILE`).
     gpu_uav: bool,
+    /// Compute-queue fence value of the most recent async GPU detile writing
+    /// into `buffer` (`0` if none). Synchronized on consumer queues via
+    /// [`gpu_detile_sync_queue`], or on the CPU via [`Self::wait_gpu_detile_cpu`]
+    /// before any CPU fallback / zero-fill writes into `data`.
+    gpu_detile_fence: std::sync::atomic::AtomicU64,
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -1884,6 +1889,9 @@ impl Staging {
         {
             return;
         }
+        // Synchronize any earlier async GPU detile into this staging buffer
+        // before writing CPU-detiled bytes or zero fills into `self.data`.
+        self.wait_gpu_detile_cpu();
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             let (mip, slice) = self.part(i);
             if let Some(ranges) = dirty {
@@ -1947,17 +1955,38 @@ impl Staging {
             };
             jobs.push((self.base + footprint.Offset, params, gx, gy));
         }
-        for (off, len) in zero_fills {
-            // SAFETY: `self.data` is CPU-mapped for `self.bytes` bytes.
-            let linear = unsafe { std::slice::from_raw_parts_mut(self.data.add(off), len) };
-            linear.fill(0);
+        if !zero_fills.is_empty() {
+            // Ensure no prior async GPU detile into `self.buffer` races with
+            // CPU zero fills on `self.data`.
+            self.wait_gpu_detile_cpu();
+            for (off, len) in zero_fills {
+                // SAFETY: `self.data` is CPU-mapped for `self.bytes` bytes.
+                let linear = unsafe { std::slice::from_raw_parts_mut(self.data.add(off), len) };
+                linear.fill(0);
+            }
         }
         if jobs.is_empty() {
             return true;
         }
         let (pat_x, pat_y, _) = self.layout.pattern();
         let dst_gpu_base = unsafe { self.buffer.GetGPUVirtualAddress() };
-        gpu_detile_dispatch(tiled, pat_x, pat_y, dst_gpu_base, &jobs)
+        if let Some(fence_val) = gpu_detile_dispatch(tiled, pat_x, pat_y, &self.buffer, dst_gpu_base, &jobs) {
+            self.gpu_detile_fence
+                .fetch_max(fence_val, std::sync::atomic::Ordering::Release);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Waits on the CPU for any in-flight async GPU detile writing into this
+    /// staging buffer. Only called on CPU fallback or CPU zero-fills — never
+    /// in the normal async GPU detile path.
+    fn wait_gpu_detile_cpu(&self) {
+        let target = self.gpu_detile_fence.load(std::sync::atomic::Ordering::Acquire);
+        if target != 0 {
+            gpu_detile_wait_cpu(target);
+        }
     }
 }
 
@@ -1981,27 +2010,151 @@ fn layout_gpu_detilable(layout: &victory_formats::texture::Layout) -> bool {
         && layout.size <= u32::MAX as u64
 }
 
-static GPU_DETILE_STATS: [std::sync::atomic::AtomicU64; 2] = [
+/// `[0]` = total textures detiled on GPU, `[1]` = total tiled bytes,
+/// `[2]` = CPU waits (only on pool saturation or CPU fallback).
+static GPU_DETILE_STATS: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
 ];
 
+/// Highest fence value signaled on the async-compute detile queue.
+static LATEST_DETILE_FENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Maximum concurrent in-flight GPU detile command lists / upload buffers.
+const MAX_DETILE_FLIGHTS: usize = 16;
+
+/// One self-contained in-flight GPU detile slot. Each flight owns its own
+/// command allocator, command list, tiled/pattern upload buffers, and a
+/// refcounted handle to the destination staging buffer until `fence_val`
+/// completes on the compute queue.
+struct DetileFlight {
+    allocator: ID3D12CommandAllocator,
+    list: ID3D12GraphicsCommandList,
+    tiled_buf: Option<(ID3D12Resource, *mut u8, u64)>,
+    pat_buf: (ID3D12Resource, *mut u8, u64),
+    /// Keeps the destination `Staging.buffer` alive until the compute queue
+    /// finishes writing it, even if `Staging` is dropped early.
+    dst_keep: Option<ID3D12Resource>,
+    fence_val: u64,
+}
+
+// SAFETY: a `DetileFlight` is exclusively owned by either `GpuDetiler::flights`
+// (under its mutex) or a single worker thread preparing its upload & command list.
+unsafe impl Send for DetileFlight {}
+
+impl DetileFlight {
+    fn new(device: &ID3D12Device) -> Option<Self> {
+        // SAFETY: valid device and compute allocator/list descriptors.
+        unsafe {
+            let allocator: ID3D12CommandAllocator =
+                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).ok()?;
+            let list: ID3D12GraphicsCommandList =
+                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None).ok()?;
+            list.Close().ok()?;
+            let pat_buf = GpuDetiler::alloc_upload(device, 4096)?;
+            Some(Self {
+                allocator,
+                list,
+                tiled_buf: None,
+                pat_buf,
+                dst_keep: None,
+                fence_val: 0,
+            })
+        }
+    }
+
+    fn prepare_and_record(
+        &mut self,
+        device: &ID3D12Device,
+        kernel: &crate::kernels::CompiledKernel,
+        tiled: &[u8],
+        pat_x: &[u32],
+        pat_y: &[u32],
+        dst_res: &ID3D12Resource,
+        dst_gpu_base: u64,
+        jobs: &[(u64, crate::kernels::Detile2dParams, u32, u32)],
+    ) -> bool {
+        let need_tiled = (tiled.len() as u64).max(256).next_multiple_of(256);
+        if self.tiled_buf.as_ref().is_none_or(|(_, _, cap)| *cap < need_tiled) {
+            let alloc_sz = need_tiled.max(4 << 20);
+            let Some(buf) = GpuDetiler::alloc_upload(device, alloc_sz) else {
+                return false;
+            };
+            self.tiled_buf = Some(buf);
+        }
+        let pat_bytes = ((pat_x.len() + pat_y.len()) * 4) as u64;
+        if pat_bytes > self.pat_buf.2 {
+            let Some(buf) = GpuDetiler::alloc_upload(device, pat_bytes) else {
+                return false;
+            };
+            self.pat_buf = buf;
+        }
+        let Some((tiled_res, tiled_ptr, _)) = self.tiled_buf.as_ref() else {
+            return false;
+        };
+        // SAFETY: `tiled_ptr` and `pat_buf.1` are persistently mapped for at
+        // least `tiled.len()` and `pat_bytes`, and this flight is idle.
+        unsafe {
+            std::ptr::copy_nonoverlapping(tiled.as_ptr(), *tiled_ptr, tiled.len());
+            let pat_dst = self.pat_buf.1.cast::<u32>();
+            std::ptr::copy_nonoverlapping(pat_x.as_ptr(), pat_dst, pat_x.len());
+            std::ptr::copy_nonoverlapping(pat_y.as_ptr(), pat_dst.add(pat_x.len()), pat_y.len());
+        }
+        // SAFETY: allocator/list are idle (previous fence completed); resources are live.
+        let ok = unsafe {
+            let res: windows::core::Result<()> = (|| {
+                self.allocator.Reset()?;
+                self.list.Reset(&self.allocator, None)?;
+                self.list.SetComputeRootSignature(&kernel.root);
+                self.list.SetPipelineState(&kernel.pso);
+                self.list.SetComputeRootShaderResourceView(1, tiled_res.GetGPUVirtualAddress());
+                self.list.SetComputeRootShaderResourceView(2, self.pat_buf.0.GetGPUVirtualAddress());
+                for &(dst_off, params, gx, gy) in jobs {
+                    self.list.SetComputeRoot32BitConstants(0, 12, (&raw const params).cast(), 0);
+                    self.list.SetComputeRootUnorderedAccessView(3, dst_gpu_base + dst_off);
+                    self.list.Dispatch(gx, gy, 1);
+                }
+                let uav_barrier = D3D12_RESOURCE_BARRIER {
+                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                            pResource: std::mem::ManuallyDrop::new(None),
+                        }),
+                    },
+                };
+                self.list.ResourceBarrier(&[uav_barrier]);
+                self.list.Close()?;
+                Ok(())
+            })();
+            res.is_ok()
+        };
+        if ok {
+            self.dst_keep = Some(dst_res.clone());
+        }
+        ok
+    }
+}
+
+struct GpuDetilerState {
+    flights: std::collections::VecDeque<DetileFlight>,
+    created: usize,
+    fence_val: u64,
+}
+
 struct GpuDetiler {
     device: ID3D12Device,
     queue: ID3D12CommandQueue,
-    allocator: ID3D12CommandAllocator,
-    list: ID3D12GraphicsCommandList,
     fence: ID3D12Fence,
-    fence_val: u64,
-    event: windows::Win32::Foundation::HANDLE,
     kernel: crate::kernels::CompiledKernel,
-    tiled_buf: Option<(ID3D12Resource, *mut u8, u64)>,
-    pat_buf: (ID3D12Resource, *mut u8, u64),
+    state: Mutex<GpuDetilerState>,
 }
 
-// SAFETY: `GpuDetiler` is only ever accessed under its `Mutex`, and all D3D12
-// objects + raw mapped pointers inside it are thread-safe under external locking.
+// SAFETY: D3D12 device, queue, fence, and compiled kernel PSO/root signature
+// are free-threaded; mutable flight pool & fence counter are behind `state`.
 unsafe impl Send for GpuDetiler {}
+unsafe impl Sync for GpuDetiler {}
 
 impl GpuDetiler {
     fn new(device: &ID3D12Device) -> Option<Self> {
@@ -2009,29 +2162,21 @@ impl GpuDetiler {
             Type: D3D12_COMMAND_LIST_TYPE_COMPUTE,
             ..Default::default()
         };
-        // SAFETY: valid device and queue/allocator/list/fence descriptors.
+        // SAFETY: valid device and compute queue/fence descriptors.
         unsafe {
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&qdesc).ok()?;
-            let allocator: ID3D12CommandAllocator =
-                device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).ok()?;
-            let list: ID3D12GraphicsCommandList =
-                device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &allocator, None).ok()?;
-            list.Close().ok()?;
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
-            let event = windows::Win32::System::Threading::CreateEventW(None, false, false, None).ok()?;
             let kernel = crate::kernels::CompiledKernel::new(device, crate::kernels::DETILE_2D_DXIL).ok()?;
-            let pat_buf = Self::alloc_upload(device, 4096)?;
             Some(Self {
                 device: device.clone(),
                 queue,
-                allocator,
-                list,
                 fence,
-                fence_val: 0,
-                event,
                 kernel,
-                tiled_buf: None,
-                pat_buf,
+                state: Mutex::new(GpuDetilerState {
+                    flights: std::collections::VecDeque::new(),
+                    created: 0,
+                    fence_val: 0,
+                }),
             })
         }
     }
@@ -2075,71 +2220,133 @@ impl GpuDetiler {
         }
     }
 
+    /// Waits on the CPU until `self.fence` reaches `target` (or returns
+    /// immediately on `DeviceRemoved` where `GetCompletedValue() == u64::MAX`).
+    fn wait_cpu(&self, target: u64) -> bool {
+        if target == 0 {
+            return true;
+        }
+        // SAFETY: `self.fence` is a live ID3D12Fence.
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        if completed == u64::MAX {
+            return false;
+        }
+        if completed >= target {
+            return true;
+        }
+        GPU_DETILE_STATS[2].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        // SAFETY: `SetEventOnCompletion` with a null event handle blocks synchronously
+        // in D3D12 without allocating or sharing a Win32 event handle across threads.
+        unsafe {
+            self.fence
+                .SetEventOnCompletion(target, windows::Win32::Foundation::HANDLE::default())
+                .is_ok()
+        }
+    }
+
+    /// Acquires an idle `DetileFlight` without holding `self.state` during
+    /// upload copies, command-list recording, or GPU waits.
+    fn acquire_flight(&self) -> Option<DetileFlight> {
+        loop {
+            // SAFETY: `self.fence` is a live ID3D12Fence.
+            let completed = unsafe { self.fence.GetCompletedValue() };
+            if completed == u64::MAX {
+                return None;
+            }
+            let wait_target = {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                // Release `dst_keep` on all completed flights so dropped staging
+                // buffers are freed promptly even while the pool is quiet.
+                for f in &mut st.flights {
+                    if f.fence_val <= completed {
+                        f.dst_keep = None;
+                        f.fence_val = 0;
+                    }
+                }
+                if let Some(pos) = st.flights.iter().position(|f| f.fence_val == 0) {
+                    return st.flights.remove(pos);
+                }
+                if st.created < MAX_DETILE_FLIGHTS {
+                    st.created += 1;
+                    drop(st);
+                    match DetileFlight::new(&self.device) {
+                        Some(flight) => return Some(flight),
+                        None => {
+                            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.created = st.created.saturating_sub(1);
+                            return None;
+                        }
+                    }
+                }
+                st.flights.front().map(|f| f.fence_val).unwrap_or(0)
+            };
+            if wait_target == 0 {
+                // All flights are currently checked out by other workers preparing
+                // their uploads; yield briefly until one submits.
+                std::thread::yield_now();
+            } else if !self.wait_cpu(wait_target) {
+                return None;
+            }
+        }
+    }
+
+    /// Submits an async GPU detile without waiting on the CPU for completion.
+    /// Returns the compute-queue fence value signaled for this dispatch.
     fn dispatch(
-        &mut self,
+        &self,
         tiled: &[u8],
         pat_x: &[u32],
         pat_y: &[u32],
+        dst_res: &ID3D12Resource,
         dst_gpu_base: u64,
         jobs: &[(u64, crate::kernels::Detile2dParams, u32, u32)],
-    ) -> bool {
-        let need_tiled = (tiled.len() as u64).max(256).next_multiple_of(256);
-        if self.tiled_buf.as_ref().is_none_or(|(_, _, cap)| *cap < need_tiled) {
-            let alloc_sz = need_tiled.max(4 << 20);
-            let Some(buf) = Self::alloc_upload(&self.device, alloc_sz) else {
-                return false;
-            };
-            self.tiled_buf = Some(buf);
+    ) -> Option<u64> {
+        let mut flight = self.acquire_flight()?;
+        // Copy tiled bytes + pattern table and record the compute command list
+        // completely outside `self.state` so staging workers run in parallel.
+        if !flight.prepare_and_record(
+            &self.device,
+            &self.kernel,
+            tiled,
+            pat_x,
+            pat_y,
+            dst_res,
+            dst_gpu_base,
+            jobs,
+        ) {
+            flight.dst_keep = None;
+            flight.fence_val = 0;
+            self.state.lock().unwrap_or_else(|e| e.into_inner()).flights.push_front(flight);
+            return None;
         }
-        let pat_bytes = ((pat_x.len() + pat_y.len()) * 4) as u64;
-        if pat_bytes > self.pat_buf.2 {
-            let Some(buf) = Self::alloc_upload(&self.device, pat_bytes) else {
-                return false;
-            };
-            self.pat_buf = buf;
-        }
-        let Some((tiled_res, tiled_ptr, _)) = self.tiled_buf.as_ref() else {
-            return false;
-        };
-        // SAFETY: `tiled_ptr` and `pat_buf.1` are persistently mapped for at least `tiled.len()` and `pat_bytes`.
-        unsafe {
-            std::ptr::copy_nonoverlapping(tiled.as_ptr(), *tiled_ptr, tiled.len());
-            let pat_dst = self.pat_buf.1.cast::<u32>();
-            std::ptr::copy_nonoverlapping(pat_x.as_ptr(), pat_dst, pat_x.len());
-            std::ptr::copy_nonoverlapping(pat_y.as_ptr(), pat_dst.add(pat_x.len()), pat_y.len());
-        }
-        // SAFETY: allocator/list are idle (previous fence completed); resources are live.
-        let ok = unsafe {
-            let res: windows::core::Result<()> = (|| {
-                self.allocator.Reset()?;
-                self.list.Reset(&self.allocator, None)?;
-                self.list.SetComputeRootSignature(&self.kernel.root);
-                self.list.SetPipelineState(&self.kernel.pso);
-                self.list.SetComputeRootShaderResourceView(1, tiled_res.GetGPUVirtualAddress());
-                self.list.SetComputeRootShaderResourceView(2, self.pat_buf.0.GetGPUVirtualAddress());
-                for &(dst_off, params, gx, gy) in jobs {
-                    self.list.SetComputeRoot32BitConstants(0, 12, (&raw const params).cast(), 0);
-                    self.list.SetComputeRootUnorderedAccessView(3, dst_gpu_base + dst_off);
-                    self.list.Dispatch(gx, gy, 1);
-                }
-                self.list.Close()?;
+        let signalled = {
+            let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            // SAFETY: closed compute command list; queue and fence are live.
+            let res: windows::core::Result<u64> = (|| unsafe {
                 use windows::core::Interface;
-                let cmd: ID3D12CommandList = self.list.cast()?;
+                let cmd: ID3D12CommandList = flight.list.cast()?;
                 self.queue.ExecuteCommandLists(&[Some(cmd)]);
-                self.fence_val += 1;
-                self.queue.Signal(&self.fence, self.fence_val)?;
-                if self.fence.GetCompletedValue() < self.fence_val {
-                    self.fence.SetEventOnCompletion(self.fence_val, self.event)?;
-                    windows::Win32::System::Threading::WaitForSingleObject(
-                        self.event,
-                        windows::Win32::System::Threading::INFINITE,
-                    );
-                }
-                Ok(())
+                st.fence_val += 1;
+                let val = st.fence_val;
+                self.queue.Signal(&self.fence, val)?;
+                Ok(val)
             })();
-            res.is_ok()
+            match res {
+                Ok(val) => {
+                    flight.fence_val = val;
+                    st.flights.push_back(flight);
+                    LATEST_DETILE_FENCE.fetch_max(val, std::sync::atomic::Ordering::Release);
+                    Some(val)
+                }
+                Err(_) => {
+                    flight.dst_keep = None;
+                    flight.fence_val = 0;
+                    st.flights.push_front(flight);
+                    None
+                }
+            }
         };
-        if ok {
+        if signalled.is_some() {
             let n = GPU_DETILE_STATS[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             let bytes = GPU_DETILE_STATS[1].fetch_add(tiled.len() as u64, std::sync::atomic::Ordering::Relaxed)
                 + tiled.len() as u64;
@@ -2147,35 +2354,60 @@ impl GpuDetiler {
                 tracing::info!(
                     count = n,
                     mb = bytes >> 20,
+                    cpu_waits = GPU_DETILE_STATS[2].load(std::sync::atomic::Ordering::Relaxed),
                     "gpu detile_2d: async-compute detiled textures in VRAM"
                 );
             }
         }
-        ok
+        signalled
     }
+}
+
+fn gpu_detiler() -> Option<&'static GpuDetiler> {
+    static DETILER: std::sync::OnceLock<Option<GpuDetiler>> = std::sync::OnceLock::new();
+    DETILER
+        .get_or_init(|| {
+            let h = host()?;
+            GpuDetiler::new(&h.device)
+        })
+        .as_ref()
 }
 
 fn gpu_detile_dispatch(
     tiled: &[u8],
     pat_x: &[u32],
     pat_y: &[u32],
+    dst_res: &ID3D12Resource,
     dst_gpu_base: u64,
     jobs: &[(u64, crate::kernels::Detile2dParams, u32, u32)],
-) -> bool {
-    static DETILER: std::sync::OnceLock<Option<Mutex<GpuDetiler>>> = std::sync::OnceLock::new();
-    let Some(detiler) = DETILER
-        .get_or_init(|| {
-            let h = host()?;
-            GpuDetiler::new(&h.device).map(Mutex::new)
-        })
-        .as_ref()
-    else {
-        return false;
+) -> Option<u64> {
+    gpu_detiler()?.dispatch(tiled, pat_x, pat_y, dst_res, dst_gpu_base, jobs)
+}
+
+/// Inserts a GPU-side queue wait on `consumer_queue` for all previously
+/// submitted async GPU detile dispatches (zero CPU wait).
+pub(crate) fn gpu_detile_sync_queue(consumer_queue: &ID3D12CommandQueue) {
+    let target = LATEST_DETILE_FENCE.load(std::sync::atomic::Ordering::Acquire);
+    if target == 0 {
+        return;
+    }
+    let Some(detiler) = gpu_detiler() else {
+        return;
     };
-    detiler
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .dispatch(tiled, pat_x, pat_y, dst_gpu_base, jobs)
+    // SAFETY: `detiler.fence` and `consumer_queue` are live D3D12 objects.
+    unsafe {
+        let completed = detiler.fence.GetCompletedValue();
+        if completed != u64::MAX && completed < target {
+            let _ = consumer_queue.Wait(&detiler.fence, target);
+        }
+    }
+}
+
+/// Waits on the CPU until async GPU detile fence `target` completes.
+fn gpu_detile_wait_cpu(target: u64) {
+    if let Some(detiler) = gpu_detiler() {
+        let _ = detiler.wait_cpu(target);
+    }
 }
 
 /// Whether partial-mip/slice detiling is enabled when `watch::writes` reports
@@ -2693,6 +2925,7 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
         gpu_uav,
+        gpu_detile_fence: std::sync::atomic::AtomicU64::new(0),
     });
     map.insert(resource as usize, s.clone());
     Some(s)
@@ -3174,5 +3407,75 @@ mod allocation_costs {
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
         }
+    }
+
+    #[test]
+    fn async_gpu_detiler_concurrent_multi_flight_matches_cpu_reference() {
+        let Some(h) = super::host() else {
+            return;
+        };
+        if !h.mapped_card_memory() {
+            return;
+        }
+        let detiler = std::sync::Arc::new(super::GpuDetiler::new(&h.device).expect("GpuDetiler::new"));
+        let desc = victory_formats::texture::Desc {
+            dimension: victory_formats::texture::Dimension::Tex2d,
+            width: 128,
+            height: 128,
+            depth: 1,
+            mips: 3,
+            samples: 1,
+            element_bytes: 4,
+            block: 1,
+            swizzle: victory_formats::texture::Swizzle::SW_64KB_S,
+        };
+        let layout = victory_formats::texture::Layout::new(&desc).unwrap();
+        let (pat_x, pat_y, _) = layout.pattern();
+        // 4 worker threads x 6 textures = 24 concurrent async dispatches (> MAX_DETILE_FLIGHTS = 16)
+        // exercising flight pool growth, recycling, repeated refreshes, and bit-exactness.
+        std::thread::scope(|s| {
+            let mut handles = Vec::new();
+            for tid in 0..4u8 {
+                let detiler = detiler.clone();
+                let layout = layout.clone();
+                handles.push(s.spawn(move || {
+                    for iter in 0..6u8 {
+                        let seed = tid.wrapping_mul(31).wrapping_add(iter.wrapping_mul(7)).wrapping_add(1);
+                        let tiled: Vec<u8> = (0..layout.size as usize)
+                            .map(|i| ((i as u32).wrapping_mul(17).wrapping_add(u32::from(seed)) & 0xff) as u8)
+                            .collect();
+                        let mut jobs = Vec::new();
+                        let mut cpu_ref = Vec::new();
+                        let mut off = 0u64;
+                        for mip in 0..desc.mips {
+                            let m = &layout.mips[mip as usize];
+                            let pitch = (m.width * desc.element_bytes).next_multiple_of(256);
+                            let len = (pitch * m.height) as usize;
+                            let mut linear = vec![0u8; len];
+                            layout.detile(&tiled, mip, 0, &mut linear, pitch as usize, len).unwrap();
+                            let (params, gx, gy) =
+                                crate::kernels::Detile2dParams::for_subresource(&layout, mip, 0, pitch).unwrap();
+                            jobs.push((off, params, gx, gy));
+                            cpu_ref.push((off as usize, len, linear));
+                            off = (off + len as u64).next_multiple_of(512);
+                        }
+                        let (dst_buf, dst_ptr) = h.mapped_card_buffer(off.next_multiple_of(256), true).expect("ReBAR UAV");
+                        let dst_gpu = unsafe { dst_buf.GetGPUVirtualAddress() };
+                        let fence_val = detiler
+                            .dispatch(&tiled, pat_x, pat_y, &dst_buf, dst_gpu, &jobs)
+                            .expect("async dispatch");
+                        assert!(detiler.wait_cpu(fence_val));
+                        for (sub_off, len, expected) in cpu_ref {
+                            // SAFETY: GPU detile fence completed; ReBAR buffer is CPU-mapped.
+                            let got = unsafe { std::slice::from_raw_parts(dst_ptr.add(sub_off), len) };
+                            assert_eq!(got, &expected[..], "mismatch tid={tid} iter={iter} off={sub_off}");
+                        }
+                    }
+                }));
+            }
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
     }
 }

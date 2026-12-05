@@ -7229,6 +7229,7 @@ impl Host {
             if crate::tiled_pool::has_pending() {
                 crate::tiled_pool::flush_global_on(&self.device, &self.queue);
             }
+            crate::texture::gpu_detile_sync_queue(&self.queue);
             *submitted += 1;
             #[cfg(feature = "diagnostics")]
             if let Some([front, behind]) = self.span_lists() {
@@ -7291,6 +7292,7 @@ impl Host {
         #[cfg(not(feature = "diagnostics"))]
         let groups = [&lists[..]];
         submitting(2, runs.len());
+        crate::texture::gpu_detile_sync_queue(&self.queue);
         for (i, group) in groups.iter().enumerate() {
             *submitted += 1;
             let started = std::time::Instant::now();

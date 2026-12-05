@@ -273,6 +273,7 @@ impl Worker {
                 job.record(&self.list);
             }
             self.list.Close()?;
+            super::gpu_detile_sync_queue(&self.queue);
             self.queue.ExecuteCommandLists(&[Some(self.list.cast()?)]);
             self.queue.Signal(&self.fence, value)?;
             // (Without an event: this waits.)
