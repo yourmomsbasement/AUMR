@@ -4122,6 +4122,17 @@ impl State {
                             d.Width.abs_diff(w * 2) <= 1 && u64::from(d.Height).abs_diff(u64::from(h) * 2) <= 1
                         })
                 })
+                .or_else(|| {
+                    // Half-res depth (`R32_FLOAT`, e.g. 1280x720 matching the
+                    // half-res reflections UAV) when full-res depth is not bound
+                    // to `CS_RayMiss`.
+                    scan(ResourceType::Srv, &|d| {
+                        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32_FLOAT;
+                        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+                            && (depth_like(d) || d.Format == DXGI_FORMAT_R32_FLOAT)
+                            && half == Some((d.Width, d.Height))
+                    })
+                })
             }),
             Role::Radiance | Role::Air => image,
         };
