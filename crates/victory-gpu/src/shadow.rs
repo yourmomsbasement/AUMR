@@ -4700,6 +4700,109 @@ impl Shadow {
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
         }
+        let at = lo - self.start as usize;
+        // Fast read-only AVX2 pre-scan for carded copies: avoids copying the
+        // entire 64 KiB page into `TITLE` when 99%+ of blocks match `held`.
+        if self.card.is_some()
+            && !crate::host::upcheck::on()
+            && crate::safecopy::on()
+            && lo.is_multiple_of(4)
+            && n >= 256
+            && n.is_multiple_of(32)
+            && n <= PAGE
+            && crate::toggled!("VICTORY_MERGE_DIFF_MASK")
+        {
+            let can_fast = if crate::watch::soft().is_some() {
+                !crate::watch::has_soft(lo, n)
+            } else {
+                crate::watch::materialize(lo, n);
+                true
+            };
+            if can_fast {
+                let records = n / 32;
+                let words = records.div_ceil(64);
+                let mut bits = [0u64; PAGE / 32 / 64];
+                // SAFETY: `held.add(at)` holds `n` bytes; `safecopy::on()` checked.
+                let scan = unsafe {
+                    crate::safecopy::diff_mask(lo as *const u8, held.add(at).cast_const(), records, &mut bits[..words])
+                };
+                match scan {
+                    Some(false) => {
+                        MERGED[0].fetch_add(1, Ordering::Relaxed);
+                        return Ok(Some(Vec::new()));
+                    }
+                    Some(true) => {
+                        return TITLE.with_borrow_mut(|title| {
+                            title.resize(PAGE, 0);
+                            MERGED[0].fetch_add(1, Ordering::Relaxed);
+                            // SAFETY: the caller's.
+                            let held_slice = unsafe { std::slice::from_raw_parts_mut(held.add(at), n) };
+                            let mut all_runs: Vec<(usize, usize)> = Vec::new();
+                            let words_mode = crate::host::words_under();
+                            let mut rec = 0usize;
+                            while rec < records {
+                                let w = bits[rec / 64] >> (rec % 64);
+                                if w == 0 {
+                                    rec = (rec / 64 + 1) * 64;
+                                    continue;
+                                }
+                                rec += w.trailing_zeros() as usize;
+                                if rec >= records {
+                                    break;
+                                }
+                                let r0 = rec;
+                                while rec < records && (bits[rec / 64] >> (rec % 64)) & 1 != 0 {
+                                    rec += 1;
+                                }
+                                let sub_off = r0 * 32;
+                                let sub_len = (rec - r0) * 32;
+                                let sub_title = &mut title[..sub_len];
+                                if !crate::host::read_into((lo + sub_off) as *const u8, sub_title) {
+                                    return Ok(None);
+                                }
+                                let sub_held = &mut held_slice[sub_off..sub_off + sub_len];
+                                let runs = if words_mode {
+                                    word_runs(lo + sub_off, sub_title, sub_held)
+                                } else {
+                                    changed_runs(sub_title, sub_held)
+                                };
+                                let own = |&&(r, m): &&(usize, usize)| {
+                                    !words_mode || !crate::host::goes_as_words(at + sub_off + r, m)
+                                };
+                                let copies = runs.iter().filter(own).count() as i64;
+                                if copies > 0 && left.fetch_sub(copies, Ordering::Relaxed) < copies {
+                                    return Err(());
+                                }
+                                for &(r, m) in &runs {
+                                    if m == 4 {
+                                        // SAFETY: `r + 4 <= sub_len`.
+                                        unsafe {
+                                            let v = sub_title.as_ptr().add(r).cast::<u32>().read_unaligned();
+                                            sub_held.as_mut_ptr().add(r).cast::<u32>().write_unaligned(v);
+                                        }
+                                    } else if m == 8 {
+                                        // SAFETY: `r + 8 <= sub_len`.
+                                        unsafe {
+                                            let v = sub_title.as_ptr().add(r).cast::<u64>().read_unaligned();
+                                            sub_held.as_mut_ptr().add(r).cast::<u64>().write_unaligned(v);
+                                        }
+                                    } else {
+                                        sub_held[r..r + m].copy_from_slice(&sub_title[r..r + m]);
+                                    }
+                                    let (abs_r, abs_m) = (sub_off + r, m);
+                                    match all_runs.last_mut() {
+                                        Some((prev_r, prev_m)) if *prev_r + *prev_m == abs_r => *prev_m += abs_m,
+                                        _ => all_runs.push((abs_r, abs_m)),
+                                    }
+                                }
+                            }
+                            Ok(Some(all_runs))
+                        });
+                    }
+                    None => {}
+                }
+            }
+        }
         TITLE.with_borrow_mut(|title| {
             title.resize(PAGE, 0);
             let title = &mut title[..n];
@@ -4707,7 +4810,6 @@ impl Shadow {
                 return Ok(None);
             }
             MERGED[0].fetch_add(1, Ordering::Relaxed);
-            let at = lo - self.start as usize;
             // SAFETY: the caller's.
             let held = unsafe { std::slice::from_raw_parts_mut(held.add(at), n) };
             if self.card.is_some() {

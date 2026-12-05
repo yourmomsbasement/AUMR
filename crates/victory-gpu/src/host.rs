@@ -10397,6 +10397,9 @@ struct Batch {
     /// `ahead` holds everything the submission refreshes
     /// ([`Batch::refresh_front`]).
     front: bool,
+    /// When `front` ran with no `Step::GpuWrite` in the submission, every
+    /// `Step::Refresh` up to the first `title_written` is already covered.
+    front_all_covered: bool,
     /// Per copy the submission refreshes, the span of all its refreshes, in
     /// the order the copies first come ([`Batch::copy_spans`]); where each
     /// copy (by address) is in it.
@@ -10667,6 +10670,7 @@ impl Batch {
         self.fills.clear();
         self.ahead.clear();
         self.front = false;
+        self.front_all_covered = false;
         self.spans.clear();
         self.spans_at.clear();
         self.ranges.clear();
@@ -10787,6 +10791,9 @@ impl Batch {
     }
 
     fn add(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        if self.front_all_covered {
+            return;
+        }
         let end = address + len;
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         if self.last_ahead.0 == key && self.last_ahead.1 <= address && end <= self.last_ahead.2 {
@@ -10874,6 +10881,7 @@ impl Batch {
         self.flush();
         self.ahead.clear();
         self.front_ranges.clear();
+        self.front_all_covered = false;
         self.last_ahead = (0, 0, 0);
         self.textures.clear();
     }
@@ -10978,6 +10986,7 @@ impl Batch {
         }
         drop(scan_mark);
         self.front = true;
+        self.front_all_covered = !any_gpu_write;
         self.ahead.clear();
         self.last_ahead = (0, 0, 0);
         FLUSHES[0].fetch_add(1, Ordering::Relaxed);

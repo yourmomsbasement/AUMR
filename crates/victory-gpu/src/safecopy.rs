@@ -233,6 +233,42 @@ std::arch::global_asm!(
     "vzeroupper",
     "xor eax, eax",
     "ret",
+    ".globl victory_safe_diff_mask",
+    ".globl victory_safe_diff_mask_at",
+    ".globl victory_safe_diff_mask_after",
+    ".globl victory_safe_diff_mask_failed",
+    // rcx title memory, rdx held copy (read-only), r8 records of 32 bytes,
+    // r9 a bit per record (zeroed by the caller). Pure leaf using only volatile
+    // registers; eax = 0 on fault, 1 if all equal, 2 if any record differed.
+    "victory_safe_diff_mask:",
+    "xor r10d, r10d",
+    "mov r11d, 1",
+    "test r8, r8",
+    "jz 3f",
+    "2:",
+    "victory_safe_diff_mask_at:",
+    "vmovdqu ymm0, ymmword ptr [rcx]",
+    "victory_safe_diff_mask_after:",
+    "vpcmpeqb ymm1, ymm0, ymmword ptr [rdx]",
+    "vpmovmskb eax, ymm1",
+    "cmp eax, -1",
+    "je 4f",
+    "bts qword ptr [r9], r10",
+    "mov r11d, 2",
+    "4:",
+    "add rcx, 32",
+    "add rdx, 32",
+    "inc r10",
+    "cmp r10, r8",
+    "jb 2b",
+    "3:",
+    "vzeroupper",
+    "mov eax, r11d",
+    "ret",
+    "victory_safe_diff_mask_failed:",
+    "vzeroupper",
+    "xor eax, eax",
+    "ret",
 );
 
 unsafe extern "system" {
@@ -256,6 +292,10 @@ unsafe extern "system" {
     fn victory_safe_diff_at();
     fn victory_safe_diff_after();
     fn victory_safe_diff_failed();
+    fn victory_safe_diff_mask(title: *const u8, held: *const u8, records: usize, bits: *mut u64) -> u32;
+    fn victory_safe_diff_mask_at();
+    fn victory_safe_diff_mask_after();
+    fn victory_safe_diff_mask_failed();
 }
 
 /// The records of 32 bytes at `title` (`records` of them) that differ from
@@ -494,6 +534,26 @@ pub(crate) unsafe fn diff_copy(dst: *mut u8, src: *const u8, len: usize) -> Opti
     }
 }
 
+/// Read-only AVX2 pre-scan comparing `records` 32-byte blocks of `title`
+/// against `held` without modifying `held`, setting bit `k` in `bits` for each
+/// differing 32-byte block. Returns:
+/// - `None` if a fault occurred reading `title`
+/// - `Some(false)` if every block matched (`bits` all zero)
+/// - `Some(true)` if at least one 32-byte block differed
+///
+/// # Safety
+/// `held` must be valid for `records * 32` bytes and `bits` must be zeroed
+/// with at least `records.div_ceil(64)` words; [`on`] must have been called.
+pub(crate) unsafe fn diff_mask(title: *const u8, held: *const u8, records: usize, bits: &mut [u64]) -> Option<bool> {
+    assert!(bits.len() >= records.div_ceil(64));
+    // SAFETY: faults reading `title` leave via `failing_exit`; `held` and `bits` are ours.
+    match unsafe { victory_safe_diff_mask(title, held, records, bits.as_mut_ptr()) } {
+        0 => None,
+        1 => Some(false),
+        _ => Some(true),
+    }
+}
+
 /// For the fault handler: where a fault at instruction `at` is to go on, if
 /// it is [`copy`]'s.
 pub(crate) fn failing_exit(at: usize) -> Option<usize> {
@@ -512,6 +572,10 @@ pub(crate) fn failing_exit(at: usize) -> Option<usize> {
     let (from, to) = (victory_safe_diff_at as *const () as usize, victory_safe_diff_after as *const () as usize);
     if (from..to).contains(&at) {
         return Some(victory_safe_diff_failed as *const () as usize);
+    }
+    let (from, to) = (victory_safe_diff_mask_at as *const () as usize, victory_safe_diff_mask_after as *const () as usize);
+    if (from..to).contains(&at) {
+        return Some(victory_safe_diff_mask_failed as *const () as usize);
     }
     let (from, to) = (victory_safe_merge_at as *const () as usize, victory_safe_merge_after as *const () as usize);
     (from..to).contains(&at).then_some(victory_safe_merge_failed as *const () as usize)
@@ -941,6 +1005,39 @@ mod tests {
         unsafe {
             VirtualProtect(src.0.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old);
             assert_eq!(diff_copy(dst.as_mut_ptr(), src.0, 8192), None);
+            VirtualProtect(src.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
+        }
+    }
+
+    #[test]
+    fn diff_mask_prescans_readonly_and_handles_faults() {
+        assert!(on());
+        let src = Pages::new(2 << 12);
+        src.fill();
+        let held = unsafe { std::slice::from_raw_parts(src.0, src.1) }.to_vec();
+        let held_orig = held.clone();
+        let records = src.1 / 32;
+        let mut bits = vec![0u64; records.div_ceil(64)];
+        // All equal -> Some(false), bits untouched.
+        assert_eq!(unsafe { diff_mask(src.0, held.as_ptr(), records, &mut bits) }, Some(false));
+        assert!(bits.iter().all(|&w| w == 0));
+        // Mutate records 2 and 130 (bytes 77 and 4165).
+        unsafe {
+            *src.0.add(77) ^= 0x55;
+            *src.0.add(4165) ^= 0xAA;
+        }
+        assert_eq!(unsafe { diff_mask(src.0, held.as_ptr(), records, &mut bits) }, Some(true));
+        assert_eq!(bits[0], 1u64 << 2);
+        assert_eq!(bits[1], 0);
+        assert_eq!(bits[2], 1u64 << (130 - 128));
+        // Read-only: held was never modified.
+        assert_eq!(held, held_orig);
+        // Faulting page returns None cleanly.
+        bits.fill(0);
+        let mut old = 0;
+        unsafe {
+            VirtualProtect(src.0.add(4096).cast(), 4096, PAGE_NOACCESS, &mut old);
+            assert_eq!(diff_mask(src.0, held.as_ptr(), records, &mut bits), None);
             VirtualProtect(src.0.add(4096).cast(), 4096, PAGE_READWRITE, &mut old);
         }
     }
