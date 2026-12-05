@@ -1376,21 +1376,31 @@ pub(crate) fn ask_once_epoch() -> u64 {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
-    let mut j = journal_mut();
-    if !j.kept || len == 0 {
-        return;
+    let mut others_written = Vec::new();
+    {
+        let mut j = journal_mut();
+        if !j.kept || len == 0 {
+            return;
+        }
+        let now = next_asking();
+        // What is copied from now on counts as copied after these writes (fork
+        // PR 410): answers older than the writes in them made every refresh
+        // until the next asking copy the pages again.
+        j.ahead_asked = now;
+        for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
+            j.note(page, WHOLE, now);
+        }
+        for (_, others) in elsewhere(at, len) {
+            for other in others {
+                j.note(other / PAGE, WHOLE, now);
+                others_written.push(other);
+            }
+        }
     }
-    let now = next_asking();
-    // What is copied from now on counts as copied after these writes (fork
-    // PR 410): answers older than the writes in them made every refresh
-    // until the next asking copy the pages again.
-    j.ahead_asked = now;
-    for page in at / PAGE..at.saturating_add(len).div_ceil(PAGE) {
-        j.note(page, WHOLE, now);
-    }
-    for (_, others) in elsewhere(at, len) {
-        for other in others {
-            j.note(other / PAGE, WHOLE, now);
+    if crate::toggled!("VICTORY_ALIAS_TEXTURE_NOTIFY") {
+        crate::descriptor::host::remapped(at, len);
+        for other in others_written {
+            crate::descriptor::host::remapped(other, BLOCK);
         }
     }
 }
@@ -1401,31 +1411,60 @@ pub(crate) fn wrote_batch(ranges: &[(usize, usize)]) {
     if ranges.is_empty() {
         return;
     }
-    let mut j = journal_mut();
-    if !j.kept {
-        return;
-    }
-    let now = next_asking();
-    j.ahead_asked = now;
-    let mut last_page = usize::MAX;
-    for &(at, len) in ranges {
-        if len == 0 {
-            continue;
+    let notify_alias = crate::toggled!("VICTORY_ALIAS_TEXTURE_NOTIFY");
+    let mut others_written = Vec::new();
+    {
+        let mut j = journal_mut();
+        if !j.kept {
+            return;
         }
-        let first = at / PAGE;
-        let end = at.saturating_add(len).div_ceil(PAGE);
-        if first != last_page || end != first + 1 {
-            for page in first..end {
-                if page != last_page {
-                    j.note(page, WHOLE, now);
-                    last_page = page;
+        let now = next_asking();
+        j.ahead_asked = now;
+        let mut last_page = usize::MAX;
+        for &(at, len) in ranges {
+            if len == 0 {
+                continue;
+            }
+            let first = at / PAGE;
+            let end = at.saturating_add(len).div_ceil(PAGE);
+            if first != last_page || end != first + 1 {
+                for page in first..end {
+                    if page != last_page {
+                        j.note(page, WHOLE, now);
+                        last_page = page;
+                    }
+                }
+            }
+            for (_, others) in elsewhere(at, len) {
+                for other in others {
+                    j.note(other / PAGE, WHOLE, now);
+                    if notify_alias {
+                        others_written.push(other);
+                    }
                 }
             }
         }
-        for (_, others) in elsewhere(at, len) {
-            for other in others {
-                j.note(other / PAGE, WHOLE, now);
+    }
+    if notify_alias {
+        for &(at, len) in ranges {
+            if len != 0 {
+                crate::descriptor::host::remapped(at, len);
             }
+        }
+        for other in others_written {
+            crate::descriptor::host::remapped(other, BLOCK);
+        }
+    }
+}
+
+/// Notifies bindless texture slots at `[at, at + len)` and at any aliased VAs
+/// showing the same physical pages (`elsewhere`), so streamed/copied texture
+/// updates through another VA never wait 4-16 frames for periodic re-hashing.
+fn remapped_with_elsewhere(at: usize, len: usize) {
+    crate::descriptor::host::remapped(at, len);
+    if len != 0 && crate::toggled!("VICTORY_ALIAS_TEXTURE_NOTIFY") {
+        for other in elsewhere(at, len).into_iter().flat_map(|(_, others)| others) {
+            crate::descriptor::host::remapped(other, BLOCK);
         }
     }
 }
@@ -3443,7 +3482,7 @@ pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
             g.kernel.push((first, last));
         }
     }
-    crate::descriptor::host::remapped(at, len);
+    remapped_with_elsewhere(at, len);
     KernelWrite(first, if len == 0 { first } else { last }, activity)
 }
 
@@ -3452,9 +3491,14 @@ impl Drop for KernelWrite {
         if self.0 == self.1 {
             return;
         }
-        let mut g = guards();
-        if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
-            g.kernel.swap_remove(i);
+        {
+            let mut g = guards();
+            if let Some(i) = g.kernel.iter().position(|&r| r == (self.0, self.1)) {
+                g.kernel.swap_remove(i);
+            }
+        }
+        if crate::toggled!("VICTORY_ALIAS_TEXTURE_NOTIFY") {
+            remapped_with_elsewhere(self.0 * BLOCK, (self.1 - self.0) * BLOCK);
         }
     }
 }
@@ -3894,9 +3938,9 @@ fn allocation_end(at: usize, inside: usize) -> usize {
 /// Tells what keeps track of what title memory shows; the guards, with no
 /// block of the range known unmapped.
 fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static, Guards> {
-    // A placed texture there arrives, goes or changes with no descriptor
-    // written.
-    crate::descriptor::host::remapped(at, len);
+    // A placed texture there (or at an aliased VA sharing its physical pages)
+    // arrives, goes or changes with no descriptor written.
+    remapped_with_elsewhere(at, len);
     // The views the runtime told us of there are no longer what it shows.
     crate::inplace::views_gone(at, len);
     // And nothing stays in place over it.
