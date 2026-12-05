@@ -117,6 +117,16 @@ pub(crate) fn moment() -> u64 {
     (crate::frame::current() << 32) | ((coarse_ms() / 100) & 0xffff_ffff)
 }
 
+/// Notes in `used` that an object was used at this [`moment`], storing only
+/// when the value changed so threads sharing the object leave its cache line
+/// in shared state within the same tenth of a second.
+pub(crate) fn note_used(used: &std::sync::atomic::AtomicU64) {
+    let now = moment();
+    if used.load(Ordering::Relaxed) != now {
+        used.store(now, Ordering::Relaxed);
+    }
+}
+
 /// Whether `moment` lies at least `ms` milliseconds and `frames` frames
 /// back. Both: at seconds per frame, what every frame uses is not touched
 /// for seconds, and at many frames per second not for many frames. (A title
@@ -3156,6 +3166,9 @@ struct Deferred {
     forward: place::forward::Notes,
     /// Destination, source, bytes.
     copies: Vec<Step>,
+    /// Table constant-view fills from GPU-read-only memory, offloaded from the
+    /// submitting thread to the recording thread in [`HostList::close`].
+    close_fills: Vec<(usize, usize, usize)>,
     uploads: Vec<ID3D12Resource>,
     /// Standalone upload footprints kept through this list's fence (movie planes).
     plane_uploads: Vec<(Chunk, u64)>,
@@ -3249,6 +3262,7 @@ impl Deferred {
         self.pass_decided = false;
         self.forward = place::forward::Notes::default();
         self.copies.clear();
+        self.close_fills.clear();
         self.uploads.clear();
         self.prelude_uploads.clear();
         self.kept.clear();
@@ -7584,13 +7598,78 @@ impl Host {
         first_error
     }
 
+    /// Thread-local RTV/DSV descriptor rings so concurrent recording threads
+    /// never contend on the shared `next_rtv`/`next_dsv` atomics or write into
+    /// adjacent slots of a shared descriptor heap.
+    fn thread_target_slot(&self, is_dsv: bool) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
+        const TL_RTVS: u32 = 32;
+        const TL_DSVS: u32 = 8;
+        struct ThreadTargets {
+            device: usize,
+            _rtvs: ID3D12DescriptorHeap,
+            _dsvs: ID3D12DescriptorHeap,
+            rtv_start: usize,
+            dsv_start: usize,
+            next_rtv: u32,
+            next_dsv: u32,
+        }
+        thread_local! {
+            static TARGET_VIEWS: std::cell::RefCell<Option<ThreadTargets>> = const { std::cell::RefCell::new(None) };
+        }
+        let dev_ptr = self.device.as_raw() as usize;
+        TARGET_VIEWS.with_borrow_mut(|slot| {
+            if slot.as_ref().is_none_or(|t| t.device != dev_ptr) {
+                let make = |ty, count| -> windows::core::Result<ID3D12DescriptorHeap> {
+                    let desc = D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: ty,
+                        NumDescriptors: count,
+                        ..Default::default()
+                    };
+                    // SAFETY: live device, valid heap descriptor.
+                    unsafe { self.device.CreateDescriptorHeap(&desc) }
+                };
+                let (Ok(rtvs), Ok(dsvs)) = (
+                    make(D3D12_DESCRIPTOR_HEAP_TYPE_RTV, TL_RTVS),
+                    make(D3D12_DESCRIPTOR_HEAP_TYPE_DSV, TL_DSVS),
+                ) else {
+                    return None;
+                };
+                // SAFETY: live heaps just created.
+                let (rtv_start, dsv_start) = unsafe {
+                    (
+                        rtvs.GetCPUDescriptorHandleForHeapStart().ptr,
+                        dsvs.GetCPUDescriptorHandleForHeapStart().ptr,
+                    )
+                };
+                *slot = Some(ThreadTargets {
+                    device: dev_ptr,
+                    _rtvs: rtvs,
+                    _dsvs: dsvs,
+                    rtv_start,
+                    dsv_start,
+                    next_rtv: 0,
+                    next_dsv: 0,
+                });
+            }
+            let t = slot.as_mut()?;
+            if is_dsv {
+                let idx = t.next_dsv % TL_DSVS;
+                t.next_dsv = t.next_dsv.wrapping_add(1);
+                Some(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: t.dsv_start + (idx * self.dsv_size) as usize })
+            } else {
+                let idx = t.next_rtv % TL_RTVS;
+                t.next_rtv = t.next_rtv.wrapping_add(1);
+                Some(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: t.rtv_start + (idx * self.rtv_size) as usize })
+            }
+        })
+    }
+
     /// A host render target view of `resource`, valid until it is recorded.
     pub(crate) fn rtv(
         &self,
         resource: Option<&ID3D12Resource>,
         desc: Option<&D3D12_RENDER_TARGET_VIEW_DESC>,
     ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        let slot = self.next_rtv.fetch_add(1, Ordering::Relaxed) % RTV_RING;
         if let (Some(r), Some(d)) = (resource, desc) {
             // SAFETY: a live resource.
             let own = unsafe { r.GetDesc() }.Format.0 as u32;
@@ -7599,8 +7678,12 @@ impl Host {
         // SAFETY: a slot of our heap and a live resource, or none with a
         // description (a typed null view).
         unsafe {
-            let mut handle = self.rtvs.GetCPUDescriptorHandleForHeapStart();
-            handle.ptr += (slot * self.rtv_size) as usize;
+            let handle = self.thread_target_slot(false).unwrap_or_else(|| {
+                let slot = self.next_rtv.fetch_add(1, Ordering::Relaxed) % RTV_RING;
+                let mut h = self.rtvs.GetCPUDescriptorHandleForHeapStart();
+                h.ptr += (slot * self.rtv_size) as usize;
+                h
+            });
             self.device
                 .CreateRenderTargetView(resource, desc.map(|d| d as *const _), handle);
             handle
@@ -7613,11 +7696,14 @@ impl Host {
         resource: &ID3D12Resource,
         desc: Option<&D3D12_DEPTH_STENCIL_VIEW_DESC>,
     ) -> D3D12_CPU_DESCRIPTOR_HANDLE {
-        let slot = self.next_dsv.fetch_add(1, Ordering::Relaxed) % RTV_RING;
         // SAFETY: a slot of our heap and a live resource.
         unsafe {
-            let mut handle = self.dsvs.GetCPUDescriptorHandleForHeapStart();
-            handle.ptr += (slot * self.dsv_size) as usize;
+            let handle = self.thread_target_slot(true).unwrap_or_else(|| {
+                let slot = self.next_dsv.fetch_add(1, Ordering::Relaxed) % RTV_RING;
+                let mut h = self.dsvs.GetCPUDescriptorHandleForHeapStart();
+                h.ptr += (slot * self.dsv_size) as usize;
+                h
+            });
             self.device
                 .CreateDepthStencilView(resource, desc.map(|d| d as *const _), handle);
             handle
@@ -7781,6 +7867,7 @@ impl HostList {
         self.batches_common();
         self.card_budget_out();
         self.take_coming();
+        self.run_close_fills();
         if gpu_samples::pass_profile_on() {
             if let Some(tape) = self.deferred().pass_tape.as_mut() {
                 tape.close(&self.list);
@@ -8604,11 +8691,29 @@ impl HostList {
         Some(gpu)
     }
 
+    /// Executes any `close_fills` held for this list's close (offloading
+    /// GPU-read-only constant-view copies from the submitting thread onto the
+    /// parallel recording thread).
+    fn run_close_fills(&self) {
+        let fills = std::mem::take(&mut self.deferred().close_fills);
+        for (dst, src, len) in fills {
+            crate::port::filled(src, len);
+            copy_mapped(dst as *mut u8, src as *const u8, len, false);
+        }
+    }
+
     /// As [`HostList::defer_fill`], for upload memory that only `slot` (a
     /// title heap's address, and the slot) shows.
     pub(crate) fn defer_constants(&self, dst: *mut u8, src: *const u8, len: usize, slot: (usize, u32)) {
+        static FILL_CLOSE: OnceLock<bool> = OnceLock::new();
+        let fill_close = *FILL_CLOSE.get_or_init(|| std::env::var_os("VICTORY_FILL_CLOSE").is_none_or(|v| v != "0"));
         let mut deferred = self.deferred();
-        let src = forwarded_source(&deferred, src as usize, len);
+        let orig = src as usize;
+        let src = forwarded_source(&deferred, orig, len);
+        if fill_close && src == orig && crate::shadow::is_gpu_readonly(src as u64, len as u64) {
+            deferred.close_fills.push((dst as usize, src, len));
+            return;
+        }
         deferred
             .copies
             .push(Step::Fill(dst as usize, src, len, Some(card_steps::FillTo::Slot(slot.0, slot.1))));
@@ -9176,6 +9281,7 @@ impl HostList {
                 *us += s.elapsed();
             }
         };
+        self.run_close_fills();
         for (i, step) in self.deferred().copies.iter().enumerate() {
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;

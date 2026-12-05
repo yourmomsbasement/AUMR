@@ -60,6 +60,9 @@ pub(crate) fn room(memory: Option<[u64; 4]>) {
     if let Ok(mut pool) = TEXTURES.try_lock() {
         pool.reclaim(tick, limit, true);
     }
+    if let Ok(mut pool) = SMALL_TEXTURES.try_lock() {
+        pool.reclaim(tick, limit.min(4), true);
+    }
     if let Ok(mut pool) = STAGING.try_lock() {
         let staging_limit = if crate::residency::critical_commit() {
             0
@@ -376,6 +379,9 @@ struct Upload(ID3D12Resource, *mut u8);
 unsafe impl Send for Upload {}
 
 static TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
+/// Separate 64 MiB blocks for 4 KiB-aligned small textures so they never
+/// fragment the large-texture blocks.
+static SMALL_TEXTURES: Mutex<Pool<ID3D12Heap>> = Mutex::new(Pool::new(SPARE_KEPT));
 static STAGING: Mutex<Pool<Upload>> = Mutex::new(Pool::new(STAGING_KEPT));
 
 fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
@@ -388,13 +394,15 @@ static HELD: AtomicU64 = AtomicU64::new(0);
 /// Bytes of the texture blocks no texture holds: the card's memory in use
 /// by us that new textures take first.
 pub(crate) fn texture_room() -> u64 {
-    (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+    let blocks = lock(&TEXTURES).blocks() + lock(&SMALL_TEXTURES).blocks();
+    (blocks as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 2] {
-    [lock(&TEXTURES).blocks() as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
+    let tex_blocks = lock(&TEXTURES).blocks() + lock(&SMALL_TEXTURES).blocks();
+    [tex_blocks as u64 * (BLOCK >> 20), lock(&STAGING).blocks() as u64 * (BLOCK >> 20)]
 }
 
 /// Part of a block of mapped upload memory, back in the pool when dropped.
@@ -453,6 +461,7 @@ struct Reclaim {
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Kind {
     Texture,
+    SmallTexture,
     /// The card's side of a title buffer's copy ([`card_buffer`]).
     Card,
     /// The CPU's side of a title buffer's copy ([`shared_buffer`]).
@@ -497,6 +506,10 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
                 Kind::Texture => {
                     HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
                     lock(&TEXTURES).give(gone.piece, now());
+                }
+                Kind::SmallTexture => {
+                    HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
+                    lock(&SMALL_TEXTURES).give(gone.piece, now());
                 }
                 Kind::Card => lock(&CARD_BUFFERS).give(gone.piece, now()),
                 Kind::Shared => lock(&SHARED_BUFFERS).give(gone.piece, now()),
@@ -698,79 +711,102 @@ pub(crate) unsafe fn texture(
     if !on() {
         return None;
     }
-    // Small textures lie at multiples of 4 KiB where the host allows it
-    // (the top mip is 64 KiB at most) and [`small_placement`] says so: 64 KiB
-    // each otherwise.
+    const SMALL_MOST: u64 = 128 << 10;
+    let place = |d: &D3D12_RESOURCE_DESC, info: D3D12_RESOURCE_ALLOCATION_INFO, small: bool| -> Option<ID3D12Resource> {
+        let pool = if small { &SMALL_TEXTURES } else { &TEXTURES };
+        let kind = if small { Kind::SmallTexture } else { Kind::Texture };
+        #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
+        let (piece, heap, again) = lock(pool).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
+            let desc = D3D12_HEAP_DESC {
+                SizeInBytes: BLOCK,
+                Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                Alignment: 0,
+                Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES
+                    | D3D12_HEAP_FLAG_CREATE_NOT_ZEROED
+                    | crate::host::not_resident(),
+            };
+            let _kind = crate::host::waiting_for(crate::host::wait_kind::TEXTURE_BLOCK);
+            let mut heap: Option<ID3D12Heap> = None;
+            // SAFETY: plain creation.
+            if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
+                crate::residency::allocation_error(&e);
+                tracing::warn!(error = %e, "no block of texture memory");
+            }
+            if let Some(h) = &heap
+                && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+            {
+                tracing::warn!(error = %e, "a block of texture memory is not resident");
+                return None;
+            }
+            heap
+        })?;
+        let mut made: Option<ID3D12Resource> = None;
+        // SAFETY: the piece is no one else's; the heap lives while a piece of
+        // it is taken.
+        let result = unsafe { device.CreatePlacedResource(&heap, piece.start, d, state, None, &mut made) };
+        match (result, made) {
+            (Ok(()), Some(made)) => {
+                HELD.fetch_add(piece.len, Ordering::Relaxed);
+                give_back_with(&made, piece, kind);
+                made_now(&made);
+                #[cfg(feature = "diagnostics")]
+                {
+                    crate::book::made(&made, || "a texture in a block".into());
+                    where_the_card_reads(&heap, &made, piece);
+                    crate::book::block(&heap, &made, piece.start, BLOCK);
+                    crate::book::note(made.as_raw() as usize, || {
+                        let block = lock(pool).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
+                        let (submission, since) = block.unwrap_or_default();
+                        format!(
+                            "; piece {:#x}+{:#x} of block {} {:#x} made {:.1} s before it at submission {submission}, used before: {again}, made at submissions {:?}",
+                            piece.start,
+                            piece.len,
+                            piece.block,
+                            heap.as_raw() as usize,
+                            now().saturating_sub(since) as f64 / 1e3,
+                            crate::host::submissions()
+                        )
+                    });
+                }
+                Some(made)
+            }
+            _ => {
+                lock(pool).give(piece, now());
+                None
+            }
+        }
+    };
     // SAFETY: the caller's description.
     let mut d = unsafe { *desc };
-    d.Alignment = if small_placement() { u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT) } else { 0 };
-    // SAFETY: plain queries.
-    let mut info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    if info.SizeInBytes == u64::MAX || info.Alignment != d.Alignment {
-        d.Alignment = 0;
-        info = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
-    }
-    if info.SizeInBytes == u64::MAX {
+    d.Alignment = 0;
+    // SAFETY: plain query.
+    let whole = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+    if whole.SizeInBytes == u64::MAX {
         return None;
     }
-    #[cfg_attr(not(feature = "diagnostics"), allow(unused_variables))]
-    let (piece, heap, again) = lock(&TEXTURES).take_ripe(info.SizeInBytes, info.Alignment.max(1), now(), Ripe::now(), || {
-        let desc = D3D12_HEAP_DESC {
-            SizeInBytes: BLOCK,
-            Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
-            Alignment: 0,
-            Flags: D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES | crate::host::not_resident(),
-        };
-        let _kind = crate::host::waiting_for(crate::host::wait_kind::TEXTURE_BLOCK);
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        if let Err(e) = unsafe { device.CreateHeap(&desc, &mut heap) } {
-            crate::residency::allocation_error(&e);
-            tracing::warn!(error = %e, "no block of texture memory");
-        }
-        if let Some(h) = &heap
-            && let Err(e) = crate::host::resident(device, h).and_then(|()| crate::host::mapped(device))
+    // Small textures (<= 128 KiB at default alignment) are placed on 4 KiB in
+    // their own pool where the host allows it and it actually saves space,
+    // falling back to default alignment if CreatePlacedResource refuses.
+    if small_placement()
+        && whole.SizeInBytes <= SMALL_MOST
+        && d.SampleDesc.Count == 1
+        && d.Layout == D3D12_TEXTURE_LAYOUT_UNKNOWN
+        && d.Dimension != D3D12_RESOURCE_DIMENSION_BUFFER
+        && (d.Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)).0 == 0
+    {
+        d.Alignment = u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT);
+        // SAFETY: plain query.
+        let small = unsafe { device.GetResourceAllocationInfo(0, &[d]) };
+        if small.SizeInBytes != u64::MAX
+            && small.Alignment == u64::from(D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT)
+            && small.SizeInBytes < whole.SizeInBytes
+            && let Some(made) = place(&d, small, true)
         {
-            tracing::warn!(error = %e, "a block of texture memory is not resident");
-            return None;
+            return Some(made);
         }
-        heap
-    })?;
-    let mut made: Option<ID3D12Resource> = None;
-    // SAFETY: the piece is no one else's; the heap lives while a piece of
-    // it is taken.
-    let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
-    match (result, made) {
-        (Ok(()), Some(made)) => {
-            HELD.fetch_add(piece.len, Ordering::Relaxed);
-            give_back_with(&made, piece, Kind::Texture);
-            made_now(&made);
-            #[cfg(feature = "diagnostics")]
-            {
-                crate::book::made(&made, || "a texture in a block".into());
-                where_the_card_reads(&heap, &made, piece);
-                crate::book::block(&heap, &made, piece.start, BLOCK);
-                crate::book::note(made.as_raw() as usize, || {
-                    let block = lock(&TEXTURES).blocks.get(piece.block).and_then(Option::as_ref).map(|b| (b.made, b.since));
-                    let (submission, since) = block.unwrap_or_default();
-                    format!(
-                        "; piece {:#x}+{:#x} of block {} {:#x} made {:.1} s before it at submission {submission}, used before: {again}, made at submissions {:?}",
-                        piece.start,
-                        piece.len,
-                        piece.block,
-                        heap.as_raw() as usize,
-                        now().saturating_sub(since) as f64 / 1e3,
-                        crate::host::submissions()
-                    )
-                });
-            }
-            Some(made)
-        }
-        _ => {
-            lock(&TEXTURES).give(piece, now());
-            None
-        }
+        d.Alignment = 0;
     }
+    place(&d, whole, false)
 }
 
 /// Whether the two sides of title buffers' copies are cut from blocks

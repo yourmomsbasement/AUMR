@@ -950,7 +950,7 @@ fn upload_from_inner(
         // A draw samples it through a table: kept and checked from here on.
         staging.once.store(false, Relaxed);
     }
-    staging.used.store(crate::host::moment(), Relaxed);
+    crate::host::note_used(&staging.used);
     // Levels on demand: a view of the texture now starts at another
     // level, or another texture now starts inside its span, with no byte
     // of its memory changed. The levels are judged anew: detiled again at

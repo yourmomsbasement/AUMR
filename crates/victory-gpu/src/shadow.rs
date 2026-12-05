@@ -2405,6 +2405,44 @@ fn is_write_combined(start: u64, len: u64) -> bool {
         && (p & (memory_props::GPU_COHERENT | memory_props::GPU_NOCACHE)) == 0
 }
 
+/// Whether `[start, start + len)` is enclosed by a `GPU_READONLY` title region
+/// with no overlapping `GPU_RW` region (thread-local cached by `PROPS_GEN`).
+pub(crate) fn is_gpu_readonly(start: u64, len: u64) -> bool {
+    if len == 0 || !xmem_hints() {
+        return false;
+    }
+    let end = start.saturating_add(len);
+    thread_local! {
+        static CACHE: std::cell::RefCell<(u64, Vec<(u64, u64, u8)>)> = const { std::cell::RefCell::new((0, Vec::new())) };
+    }
+    let props_gen = PROPS_GEN.load(Ordering::Acquire);
+    CACHE.with_borrow_mut(|(cached_gen, regions)| {
+        if *cached_gen != props_gen {
+            let all = MEMORY_PROPS.read().unwrap_or_else(|e| e.into_inner());
+            regions.clear();
+            regions.extend(
+                all.iter()
+                    .copied()
+                    .filter(|&(_, _, p)| p & (memory_props::GPU_READONLY | memory_props::GPU_RW) != 0),
+            );
+            *cached_gen = props_gen;
+        }
+        let mut ro = false;
+        for &(from, to, props) in regions.iter() {
+            if to <= start || from >= end {
+                continue;
+            }
+            if props & memory_props::GPU_RW != 0 {
+                return false;
+            }
+            if from <= start && end <= to && props & memory_props::GPU_READONLY != 0 {
+                ro = true;
+            }
+        }
+        ro
+    })
+}
+
 /// Whether Xbox GDK `xmem.h` memory property hints (`GPU_READONLY`,
 /// `CPU_NOACCESS`, `GPU_OPTIMAL`, `GPU_COHERENT`, `GPU_NOCACHE`) are active
 /// (`VICTORY_XMEM_HINTS=0` disables; on by default).
@@ -6831,7 +6869,7 @@ pub(crate) fn exact(address: u64, len: u64) -> Option<Arc<Shadow>> {
     let now = *tick;
     if let Some((shadow, used)) = map.get_mut(&(address, len)) {
         *used = now;
-        shadow.used.store(crate::host::moment(), Ordering::Relaxed);
+        crate::host::note_used(&shadow.used);
         return Some(shadow.clone());
     }
     if map.len() >= MANY {
