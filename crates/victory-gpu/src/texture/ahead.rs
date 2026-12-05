@@ -431,7 +431,7 @@ mod tests {
         };
         let to = D3D12_TEXTURE_COPY_LOCATION {
             // SAFETY: a borrowed pointer the location never releases.
-            pResource: unsafe { std::mem::transmute_copy(&back) },
+            pResource: unsafe { std::mem::transmute_copy(&back.resource) },
             Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: footprint },
         };
@@ -446,11 +446,8 @@ mod tests {
             list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
             list.close();
             host.execute(&[&list]);
-            let mut data = std::ptr::null_mut();
-            back.Map(0, None, Some(&mut data)).unwrap();
-            let seen = std::slice::from_raw_parts(data.cast::<u8>(), pitch * rows);
+            let seen = std::slice::from_raw_parts(back.as_ptr(), pitch * rows);
             assert!(seen == expected.as_slice(), "level 0's blocks");
-            back.Unmap(0, None);
         }
     }
 

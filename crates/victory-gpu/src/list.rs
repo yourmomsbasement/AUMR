@@ -1448,7 +1448,7 @@ fn read_back(
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
     let mut to = dst;
-    to.resource = buffer.as_raw().cast_const().cast();
+    to.resource = buffer.resource.as_raw().cast_const().cast();
     to.footprint = footprint;
     let host_box = (!source_box.is_null()).then(|| source_box.cast::<D3D12_BOX>());
     #[cfg(feature = "diagnostics")]

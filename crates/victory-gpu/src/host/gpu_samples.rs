@@ -43,7 +43,7 @@ impl Pair {
         (frequency != 0).then_some(())?;
         Some(Self {
             heap: heap?,
-            buffer: host.read_back_buffer(16)?,
+            buffer: host.read_back_buffer(16)?.resource,
             frequency,
         })
     }
@@ -175,7 +175,7 @@ impl Tape {
         (frequency != 0).then_some(())?;
         Some(Self {
             heap: heap?,
-            buffer: host.read_back_buffer(u64::from(TAPE_SLOTS) * 8)?,
+            buffer: host.read_back_buffer(u64::from(TAPE_SLOTS) * 8)?.resource,
             frequency,
         })
     }

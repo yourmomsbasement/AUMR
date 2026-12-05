@@ -774,6 +774,10 @@ pub(crate) fn flush_for_freeing() {
 /// Drops what waited for submissions up to `finished` ([`bury_lag`]). The
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
+///
+/// With `VICTORY_ASYNC_BURY` (on by default; `=0` drops synchronously on the
+/// caller), the drained batch is handed to a dedicated reaper thread so COM
+/// `Release` / driver destruction calls never stall the relay thread.
 fn bury(finished: u64) {
     let finished = finished.saturating_sub(bury_lag());
     let done: Vec<(u64, Retired)> = {
@@ -784,6 +788,29 @@ fn bury(finished: u64) {
         }
         retired.drain(..n).collect()
     };
+    static ASYNC_BURY: OnceLock<bool> = OnceLock::new();
+    let async_bury = *ASYNC_BURY.get_or_init(|| std::env::var_os("VICTORY_ASYNC_BURY").is_none_or(|v| v != "0"));
+    if async_bury {
+        static REAPER: OnceLock<Option<std::sync::mpsc::Sender<Vec<(u64, Retired)>>>> = OnceLock::new();
+        let tx = REAPER.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Vec<(u64, Retired)>>();
+            std::thread::Builder::new()
+                .name("victory-bury".into())
+                .spawn(move || {
+                    while let Ok(batch) = rx.recv() {
+                        drop(batch);
+                    }
+                })
+                .ok()
+                .map(|_| tx)
+        });
+        if let Some(tx) = tx
+            && tx.send(done).is_ok()
+        {
+            return;
+        }
+        return;
+    }
     drop(done);
 }
 
@@ -3226,7 +3253,7 @@ struct Deferred {
     /// has run: the host buffer the list copies the texels into, the title
     /// memory they go to, the bytes of a row, the rows, the title's row
     /// pitch.
-    backs: Vec<(ID3D12Resource, usize, [usize; 3])>,
+    backs: Vec<(ReadBackBuffer, usize, [usize; 3])>,
     /// Title textures of the kinds copied back ([`crate::texback`]) that
     /// the list's shaders write, copied when the list closes.
     back_wanted: Vec<crate::texback::Target>,
@@ -3293,7 +3320,9 @@ impl Deferred {
             return_read_back_buffer(buf);
         }
         self.back_wanted.clear();
-        self.texture_backs.clear();
+        for back in self.texture_backs.drain(..) {
+            return_read_back_buffer(back.into_buffer());
+        }
         self.has_placed = false;
         self.budget_zeroed = false;
         self.indirect_readable = 0;
@@ -3307,37 +3336,53 @@ impl Drop for Deferred {
         for (buf, _, _) in self.backs.drain(..) {
             return_read_back_buffer(buf);
         }
+        for back in self.texture_backs.drain(..) {
+            return_read_back_buffer(back.into_buffer());
+        }
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+    }
+}
+
+/// A pooled `D3D12_HEAP_TYPE_READBACK` buffer kept persistently mapped for
+/// its lifetime so read-back landing never calls `Map`/`Unmap` per frame.
+pub(crate) struct ReadBackBuffer {
+    pub(crate) resource: ID3D12Resource,
+    mapped: usize,
+    width: u64,
+}
+
+impl ReadBackBuffer {
+    pub(crate) fn as_ptr(&self) -> *const u8 {
+        self.mapped as *const u8
     }
 }
 
 /// Pooled D3D12 readback buffers (`VICTORY_READBACK_POOL`, default on).
 /// Returned only when a `HostList`'s `Deferred` is cleared/dropped after its
 /// GPU fence has landed.
-static READBACK_POOL: Mutex<(u64, Vec<(u64, ID3D12Resource)>)> = Mutex::new((0, Vec::new()));
+static READBACK_POOL: Mutex<(u64, Vec<ReadBackBuffer>)> = Mutex::new((0, Vec::new()));
 
-fn take_read_back_buffer(width: u64) -> Option<ID3D12Resource> {
+fn take_read_back_buffer(width: u64) -> Option<ReadBackBuffer> {
     let mut pool = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner());
-    let pos = pool.1.iter().position(|&(w, _)| w == width)?;
-    let (w, buf) = pool.1.swap_remove(pos);
-    pool.0 = pool.0.saturating_sub(w);
+    let pos = pool.1.iter().position(|b| b.width == width)?;
+    let buf = pool.1.swap_remove(pos);
+    pool.0 = pool.0.saturating_sub(buf.width);
     Some(buf)
 }
 
-fn return_read_back_buffer(buf: ID3D12Resource) {
-    const MAX_COUNT: usize = 24;
+fn return_read_back_buffer(buf: ReadBackBuffer) {
+    const MAX_COUNT: usize = 32;
     const MAX_BYTES: u64 = 64 << 20;
     const MAX_ONE: u64 = 16 << 20;
-    // SAFETY: live readback buffer.
-    let width = unsafe { buf.GetDesc() }.Width;
+    let width = buf.width;
     if width == 0 || width > MAX_ONE {
         return;
     }
     let mut pool = READBACK_POOL.lock().unwrap_or_else(|e| e.into_inner());
     if pool.1.len() < MAX_COUNT && pool.0 + width <= MAX_BYTES {
         pool.0 += width;
-        pool.1.push((width, buf));
+        pool.1.push(buf);
     }
 }
 
@@ -5044,30 +5089,29 @@ fn read_backs(list: &HostList) {
         crate::texback::land(back);
     }
     for (buffer, at, [row, rows, pitch]) in &list.deferred().backs {
-        let mut data = std::ptr::null_mut();
-        // SAFETY: a read-back buffer of ours, written by the list that has
-        // run; the title's destination holds every row (checked when the
-        // copy was recorded).
+        let from = buffer.as_ptr();
+        if from.is_null() {
+            continue;
+        }
+        // SAFETY: a persistently mapped read-back buffer of ours, written by
+        // the list that has run; the title's destination holds every row
+        // (checked when the copy was recorded).
         unsafe {
-            if buffer.Map(0, None, Some(&mut data)).is_ok() && !data.is_null() {
-                let from = data.cast::<u8>().cast_const();
-                for line in 0..*rows {
-                    std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
-                }
-                // The walls trace: what the title is handed (one row of at
-                // most 24 values: its 5x1 and 1x1 float targets).
-                if walls_trace() && *rows == 1 && *row <= 96 {
-                    let mut values = [0f32; 24];
-                    std::ptr::copy_nonoverlapping(from, values.as_mut_ptr().cast::<u8>(), *row & !3);
-                    tracing::info!(
-                        frame = crate::frame::current(),
-                        to = format_args!("{:#x}", *at),
-                        bytes = *row,
-                        values = ?&values[..*row / 4],
-                        "walls trace: a read-back lands in title memory"
-                    );
-                }
-                buffer.Unmap(0, None);
+            for line in 0..*rows {
+                std::ptr::copy_nonoverlapping(from.add(line * row.next_multiple_of(256)), (*at as *mut u8).add(line * pitch), *row);
+            }
+            // The walls trace: what the title is handed (one row of at
+            // most 24 values: its 5x1 and 1x1 float targets).
+            if walls_trace() && *rows == 1 && *row <= 96 {
+                let mut values = [0f32; 24];
+                std::ptr::copy_nonoverlapping(from, values.as_mut_ptr().cast::<u8>(), *row & !3);
+                tracing::info!(
+                    frame = crate::frame::current(),
+                    to = format_args!("{:#x}", *at),
+                    bytes = *row,
+                    values = ?&values[..*row / 4],
+                    "walls trace: a read-back lands in title memory"
+                );
             }
         }
     }
@@ -8867,7 +8911,7 @@ impl HostList {
     /// from `buffer` (rows 256-byte pitched, see `PlacedFootprint::host_rows`)
     /// to title memory at `dst`, pitched `pitch`. The buffer lives until
     /// the list is reset.
-    pub(crate) fn defer_read_back(&self, buffer: ID3D12Resource, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
+    pub(crate) fn defer_read_back(&self, buffer: ReadBackBuffer, dst: *mut u8, [row, rows, pitch]: [usize; 3]) {
         self.deferred().backs.push((buffer, dst as usize, [row, rows, pitch]));
     }
 
@@ -11100,8 +11144,8 @@ impl Host {
 
     /// A buffer in the upload heap, mapped for writing.
     /// A buffer of `size` bytes the card writes and we read (a read back),
-    /// in the state copies into it need, pooled by power-of-2 bucket.
-    pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ID3D12Resource> {
+    /// persistently mapped and pooled by power-of-2 bucket.
+    pub(crate) fn read_back_buffer(&self, size: u64) -> Option<ReadBackBuffer> {
         let width = size.max(4096).next_power_of_two();
         if let Some(buf) = take_read_back_buffer(width) {
             return Some(buf);
@@ -11136,7 +11180,17 @@ impl Host {
             )
         };
         match made {
-            Ok(()) => buffer,
+            Ok(()) => {
+                let resource = buffer?;
+                let mut data = std::ptr::null_mut();
+                // SAFETY: freshly created read-back buffer; kept mapped for
+                // its lifetime (valid in D3D12 for READBACK heaps).
+                if unsafe { resource.Map(0, None, Some(&mut data)) }.is_err() || data.is_null() {
+                    tracing::warn!(size, "read-back buffer could not be mapped");
+                    return None;
+                }
+                Some(ReadBackBuffer { resource, mapped: data as usize, width })
+            }
             Err(e) => {
                 tracing::warn!(error = %e, size, "no read-back buffer");
                 None

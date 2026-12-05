@@ -1061,7 +1061,8 @@ fn query_guarded_ranges(guarded_ranges: &[(usize, usize)]) -> (Vec<(usize, usize
             for (first, last) in guard_todo {
                 let known = PROTECTED.any(first, first + 1)
                     || g.protected.contains(first)
-                    || g.absent.contains(first);
+                    || g.absent.contains(first)
+                    || g.views.contains(first);
                 if known
                     && g.clean.all_in(first, last)
                     && !BESIDE.any(first, last)
@@ -2647,6 +2648,9 @@ struct Guards {
     /// one opens them all. (A write's range can be huge, `fread`'s, so only
     /// these are looked up.)
     aliased: Blocks,
+    /// Blocks known to be view memory (even while temporarily open/resting),
+    /// avoiding repeated `VirtualQuery` kernel syscalls on resting hot blocks.
+    views: Blocks,
     /// Blocks opened by a write fault, when ([`rest`]), and how long they
     /// rest for being written again and again ([`hot`]; zero if not).
     opened: std::collections::HashMap<usize, (std::time::Instant, std::time::Duration), std::hash::BuildHasherDefault<PageHash>>,
@@ -2711,6 +2715,7 @@ static GUARDS: Mutex<Guards> = Mutex::new(Guards {
     kernel: Vec::new(),
     changing: Vec::new(),
     aliased: Blocks::new(),
+    views: Blocks::new(),
     opened: std::collections::HashMap::with_hasher(std::hash::BuildHasherDefault::new()),
 });
 
@@ -2944,7 +2949,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     let known = !ask_always
         && (PROTECTED.any(first, first + 1) || {
             let g = guards_timed();
-            let is_known = g.protected.contains(first) || g.absent.contains(first);
+            let is_known = g.protected.contains(first) || g.absent.contains(first) || g.views.contains(first);
             if is_known {
                 held_g = Some(g);
             }
@@ -2960,6 +2965,9 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // takes the block out of the set, and it is looked at as any other.
     let rest = rest();
     let mut g = held_g.unwrap_or_else(guards_timed);
+    if !known {
+        g.views.insert_all(first..last);
+    }
     if g.clean.all_in(first, last) && !BESIDE.any(first, last) && !unsettled(first, last) {
         // Nothing written, mapped or new since the range was last taken.
         #[cfg(feature = "diagnostics")]
@@ -2990,6 +2998,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     tally(4, 1);
     for &(block, view) in &came {
         if g.absent.remove(block) && !view {
+            g.views.remove(block);
             g.foreign.insert(block);
         }
     }
@@ -3910,6 +3919,10 @@ pub fn title_memory_freed(at: usize, len: usize) {
     for block in foreign {
         g.foreign.remove(&block);
     }
+    let views: Vec<usize> = g.views.range(first..end).collect();
+    for block in views {
+        g.views.remove(block);
+    }
     // (Memory that is still a view is not freed by that call, which fails:
     // it must not stay read-only.)
     open(&mut g, at, end * BLOCK);
@@ -3965,6 +3978,10 @@ fn title_memory_changed(at: usize, len: usize) -> std::sync::MutexGuard<'static,
     let aliased: Vec<usize> = g.aliased.range(range.clone()).collect();
     for block in aliased {
         g.unalias(block);
+    }
+    let views: Vec<usize> = g.views.range(range.clone()).collect();
+    for block in views {
+        g.views.remove(block);
     }
     // What the title wrote again and again there was another page ([`hot`]).
     if hot().is_some() || cfg!(test) {

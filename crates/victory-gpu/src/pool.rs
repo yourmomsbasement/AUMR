@@ -1222,12 +1222,9 @@ mod tests {
                 list.Reset(&allocator, None).unwrap();
             };
             run(1, &cpu, &card);
-            run(2, &card, &back);
-            let mut read = std::ptr::null_mut();
-            back.Map(0, None, Some(&mut read)).unwrap();
-            let read: *const u8 = read.cast();
+            run(2, &card, &back.resource);
+            let read: *const u8 = back.as_ptr();
             assert!((0..N).all(|i| *read.add(i) == (i * 7) as u8), "the bytes came back through the card's side");
-            back.Unmap(0, None);
             assert!(device.GetDeviceRemovedReason().is_ok());
         }
         // Back when the last reference goes.
