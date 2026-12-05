@@ -33,6 +33,13 @@ pub(crate) fn on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SPECIALIZE").is_some_and(|v| v == "1"))
 }
 
+/// Whether graphics pixel-shader specialization is enabled alongside compute
+/// specialization (`VICTORY_SPECIALIZE_PS=0` disables; ON by default when
+/// `VICTORY_SPECIALIZE=1`).
+pub(crate) fn ps_on() -> bool {
+    on() && crate::toggled!("VICTORY_SPECIALIZE_PS")
+}
+
 /// Whether persistent disk caching of specialized DXIL + guard keys is enabled
 /// (`VICTORY_SPECIALIZE_CACHE=0` disables; ON by default when `VICTORY_SPECIALIZE=1`).
 fn cache_on() -> bool {
@@ -181,6 +188,8 @@ struct CompileJob {
     generic_samplers: usize,
     overrides: Vec<(u8, u32, u32)>,
     total_consts: usize,
+    /// `Some((vs_dxil, graphics_desc))` for pixel-shader specialization; `None` for compute.
+    graphics: Option<(Vec<u8>, Arc<crate::pipeline::host::GraphicsSpecDesc>)>,
 }
 
 static SLOTS: OnceLock<RwLock<HashMap<usize, Arc<Mutex<SlotState>>>>> = OnceLock::new();
@@ -261,28 +270,91 @@ fn run_compile_job(job: CompileJob) {
         set_slot_state(job.pipeline_id, SlotState::Disabled);
         return;
     };
-    let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
-        pRootSignature: std::mem::ManuallyDrop::new(Some(job.root.clone())),
-        CS: D3D12_SHADER_BYTECODE {
-            pShaderBytecode: dxil.as_ptr().cast(),
-            BytecodeLength: dxil.len(),
-        },
-        ..Default::default()
-    };
-    let pso_res: windows::core::Result<ID3D12PipelineState> = if !job.root_blob.is_empty() && cache_on() {
-        let lib_name = crate::pipeline::library::name("compute-spec", &job.root_blob, &[&dxil], "");
-        crate::pipeline::library::pipeline(
-            &lib_name,
-            // SAFETY: `desc` points to live `dxil` and `job.root`.
-            |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
-            // SAFETY: `desc` points to live `dxil` and `job.root`.
-            || unsafe { device.CreateComputePipelineState(&desc) },
-        )
+    let pso_res: windows::core::Result<ID3D12PipelineState> = if let Some((vs_dxil, gspec)) = job.graphics {
+        let inputs: Vec<D3D12_INPUT_ELEMENT_DESC> = gspec
+            .input_descs
+            .iter()
+            .map(|(name, sem_idx, fmt, slot, off, class, step)| D3D12_INPUT_ELEMENT_DESC {
+                SemanticName: windows::core::PCSTR(name.as_ptr().cast()),
+                SemanticIndex: *sem_idx,
+                Format: *fmt,
+                InputSlot: *slot,
+                AlignedByteOffset: *off,
+                InputSlotClass: *class,
+                InstanceDataStepRate: *step,
+            })
+            .collect();
+        let desc = D3D12_GRAPHICS_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(job.root.clone())),
+            VS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: vs_dxil.as_ptr().cast(),
+                BytecodeLength: vs_dxil.len(),
+            },
+            PS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: dxil.as_ptr().cast(),
+                BytecodeLength: dxil.len(),
+            },
+            BlendState: gspec.blend,
+            SampleMask: gspec.sample_mask,
+            RasterizerState: gspec.rasterizer,
+            DepthStencilState: gspec.depth,
+            InputLayout: D3D12_INPUT_LAYOUT_DESC {
+                pInputElementDescs: inputs.as_ptr(),
+                NumElements: inputs.len() as u32,
+            },
+            IBStripCutValue: gspec.strip_cut,
+            PrimitiveTopologyType: gspec.topology,
+            NumRenderTargets: gspec.num_render_targets,
+            RTVFormats: gspec.rtv_formats,
+            DSVFormat: gspec.dsv_format,
+            SampleDesc: gspec.samples,
+            ..Default::default()
+        };
+        let res = if !job.root_blob.is_empty() && cache_on() {
+            let lib_name = crate::pipeline::library::name(
+                "graphics-ps-spec",
+                &job.root_blob,
+                &[&vs_dxil, &dxil],
+                &gspec.state_key,
+            );
+            crate::pipeline::library::pipeline(
+                &lib_name,
+                // SAFETY: `desc` points to live `vs_dxil`, `dxil`, `inputs`, and `job.root`.
+                |library, name| unsafe { library.LoadGraphicsPipeline(name, &desc) },
+                // SAFETY: `desc` points to live `vs_dxil`, `dxil`, `inputs`, and `job.root`.
+                || unsafe { device.CreateGraphicsPipelineState(&desc) },
+            )
+        } else {
+            // SAFETY: `desc` points to live `vs_dxil`, `dxil`, `inputs`, and `job.root`.
+            unsafe { device.CreateGraphicsPipelineState(&desc) }
+        };
+        let _ = std::mem::ManuallyDrop::into_inner(desc.pRootSignature);
+        res
     } else {
-        // SAFETY: `desc` points to live `dxil` and `job.root`.
-        unsafe { device.CreateComputePipelineState(&desc) }
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::ManuallyDrop::new(Some(job.root.clone())),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: dxil.as_ptr().cast(),
+                BytecodeLength: dxil.len(),
+            },
+            ..Default::default()
+        };
+        let res = if !job.root_blob.is_empty() && cache_on() {
+            let lib_name = crate::pipeline::library::name("compute-spec", &job.root_blob, &[&dxil], "");
+            crate::pipeline::library::pipeline(
+                &lib_name,
+                // SAFETY: `desc` points to live `dxil` and `job.root`.
+                |library, name| unsafe { library.LoadComputePipeline(name, &desc) },
+                // SAFETY: `desc` points to live `dxil` and `job.root`.
+                || unsafe { device.CreateComputePipelineState(&desc) },
+            )
+        } else {
+            // SAFETY: `desc` points to live `dxil` and `job.root`.
+            unsafe { device.CreateComputePipelineState(&desc) }
+        };
+        let _ = std::mem::ManuallyDrop::into_inner(desc.pRootSignature);
+        res
     };
-    let _ = std::mem::ManuallyDrop::into_inner(desc.pRootSignature);
     match pso_res {
         Ok(pso) => {
             if !from_cache {
@@ -328,11 +400,23 @@ pub(crate) fn maybe_bind(
     host_pipeline: &mut usize,
     read_const: impl Fn(u8, u32) -> Option<u32>,
 ) -> bool {
-    if !on() || !p.compute {
+    if !on() {
         return false;
     }
-    let Some(stage) = p.stages.first() else {
+    let stage = if p.compute {
+        p.stages.first()
+    } else if ps_on() && p.graphics_spec.is_some() {
+        p.stages.get(1)
+    } else {
+        None
+    };
+    let Some(stage) = stage else {
         return false;
+    };
+    let graphics_info = || -> Option<(Vec<u8>, Arc<crate::pipeline::host::GraphicsSpecDesc>)> {
+        let gspec = p.graphics_spec.as_ref()?.clone();
+        let vs_dxil = p.stages.first()?.translated().host.dxil.clone();
+        Some((vs_dxil, gspec))
     };
     let slot = {
         let map = slots().read().unwrap_or_else(|e| e.into_inner());
@@ -359,6 +443,7 @@ pub(crate) fn maybe_bind(
                     generic_samplers: 0,
                     overrides: cached.overrides,
                     total_consts: cached.total_consts,
+                    graphics: graphics_info(),
                 });
                 SlotState::Compiling
             } else {
@@ -484,6 +569,7 @@ pub(crate) fn maybe_bind(
                     generic_samplers: t.host.samplers.len(),
                     overrides,
                     total_consts,
+                    graphics: graphics_info(),
                 };
                 if worker().try_send(job).is_ok() {
                     *guard = SlotState::Compiling;

@@ -5177,6 +5177,7 @@ impl State {
             if let Some(viewport) = frontend {
                 viewports(list, &[viewport]);
             }
+            self.maybe_specialize_graphics(list);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list
@@ -5338,6 +5339,33 @@ impl State {
         true
     }
 
+    fn maybe_specialize_graphics(&mut self, list: &HostList) {
+        if !crate::specialize::ps_on() {
+            return;
+        }
+        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+            return;
+        };
+        if p.graphics_spec.is_none() {
+            return;
+        }
+        let mut hp = self.host_pipeline;
+        {
+            let roots = self.roots_ref(false);
+            crate::specialize::maybe_bind(
+                self.pipeline as usize,
+                list,
+                &p,
+                &mut hp,
+                |slot, dword| match roots.get(usize::from(slot)) {
+                    Some(Root::Constants(c)) => c.get(dword as usize).copied(),
+                    _ => None,
+                },
+            );
+        }
+        self.host_pipeline = hp;
+    }
+
     pub(crate) fn draw_indexed(
         &mut self,
         list: &HostList,
@@ -5363,6 +5391,7 @@ impl State {
         if ran {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
+            self.maybe_specialize_graphics(list);
             // SAFETY: an open list with everything set.
             unsafe {
                 list.list

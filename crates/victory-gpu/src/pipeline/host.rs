@@ -467,6 +467,32 @@ impl Launch {
     }
 }
 
+/// Owned graphics pipeline state needed by `crate::specialize` to compile a
+/// specialized pixel-shader PSO sharing the generic pipeline's root signature
+/// and vertex shader. Only populated when `VICTORY_SPECIALIZE=1`.
+pub(crate) struct GraphicsSpecDesc {
+    pub(crate) blend: D3D12_BLEND_DESC,
+    pub(crate) sample_mask: u32,
+    pub(crate) rasterizer: D3D12_RASTERIZER_DESC,
+    pub(crate) depth: D3D12_DEPTH_STENCIL_DESC,
+    pub(crate) input_descs: Vec<(
+        std::ffi::CString,
+        u32,
+        DXGI_FORMAT,
+        u32,
+        u32,
+        D3D12_INPUT_CLASSIFICATION,
+        u32,
+    )>,
+    pub(crate) strip_cut: D3D12_INDEX_BUFFER_STRIP_CUT_VALUE,
+    pub(crate) topology: D3D12_PRIMITIVE_TOPOLOGY_TYPE,
+    pub(crate) num_render_targets: u32,
+    pub(crate) rtv_formats: [DXGI_FORMAT; 8],
+    pub(crate) dsv_format: DXGI_FORMAT,
+    pub(crate) samples: DXGI_SAMPLE_DESC,
+    pub(crate) state_key: String,
+}
+
 pub(crate) struct HostPipeline {
     /// A compute pipeline (else graphics).
     pub(crate) compute: bool,
@@ -476,9 +502,12 @@ pub(crate) struct HostPipeline {
     pub(crate) launch: Option<Launch>,
     pub(crate) pso: ID3D12PipelineState,
     pub(crate) root: ID3D12RootSignature,
-    /// Serialized root signature bytes (populated for compute pipelines so
-    /// specialized PSOs can key into `pipeline::library`).
+    /// Serialized root signature bytes (populated when `VICTORY_SPECIALIZE=1`
+    /// so specialized PSOs can key into `pipeline::library`).
     pub(crate) root_blob: Vec<u8>,
+    /// Graphics state snapshot for pixel-shader runtime specialization
+    /// (`VICTORY_SPECIALIZE=1`; `None` for compute, mesh, rect-GS, or depth-bounds PSOs).
+    pub(crate) graphics_spec: Option<Arc<GraphicsSpecDesc>>,
     /// Vertex, then pixel stage, or the compute stage.
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
@@ -763,6 +792,7 @@ impl HostPipeline {
                 pso,
                 root,
                 root_blob: root_blob.to_vec(),
+                graphics_spec: None,
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -837,6 +867,7 @@ impl HostPipeline {
                 pso,
                 root,
                 root_blob: Vec::new(),
+                graphics_spec: None,
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
@@ -948,13 +979,52 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host graphics state"
         );
+        let graphics_spec = if crate::specialize::ps_on()
+            && !depth_bounds
+            && rect_gs.is_none()
+            && bound.len() == 2
+        {
+            let input_descs = g
+                .inputs
+                .iter()
+                .zip(&g.names)
+                .map(|(e, name)| {
+                    (
+                        name.clone(),
+                        e.SemanticIndex,
+                        e.Format,
+                        e.InputSlot,
+                        e.AlignedByteOffset,
+                        e.InputSlotClass,
+                        e.InstanceDataStepRate,
+                    )
+                })
+                .collect();
+            Some(Arc::new(GraphicsSpecDesc {
+                blend: desc.BlendState,
+                sample_mask: desc.SampleMask,
+                rasterizer: desc.RasterizerState,
+                depth: desc.DepthStencilState,
+                input_descs,
+                strip_cut: desc.IBStripCutValue,
+                topology: desc.PrimitiveTopologyType,
+                num_render_targets: desc.NumRenderTargets,
+                rtv_formats: desc.RTVFormats,
+                dsv_format: desc.DSVFormat,
+                samples: desc.SampleDesc,
+                state_key: state.clone(),
+            }))
+        } else {
+            None
+        };
         Some(HostPipeline {
             compute: false,
             mesh: false,
             launch: None,
             pso,
             root,
-            root_blob: Vec::new(),
+            root_blob: if graphics_spec.is_some() { root_blob } else { Vec::new() },
+            graphics_spec,
             stages: bound,
             name: format!("{shaders:?}"),
             slots: g.slots(),
