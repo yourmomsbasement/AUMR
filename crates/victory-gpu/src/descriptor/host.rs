@@ -3839,8 +3839,7 @@ impl HostHeap {
                 views.kept_ptrs_recording = recording;
             }
             let twins = self.twins.get(index as usize).is_some();
-            let fast_lookup = crate::toggled!("VICTORY_FAST_LISTED_LOOKUP");
-            let hit = if fast_lookup && views.last_buf {
+            let hit = if views.last_buf {
                 if let Some(m) = views.buf_made.get_mut(&key) {
                     Some(m)
                 } else if let Some(m) = views.made.get_mut(&key) {
@@ -4226,7 +4225,7 @@ impl HostHeap {
             std::mem::replace(&mut *slot, resource.cloned())
         };
         if let Some(old) = old {
-            if index >= self.count && crate::toggled!("VICTORY_FAST_DYNAMIC_KEEP") {
+            if index >= self.count {
                 drop(old);
             } else {
                 crate::draw::phase::count(crate::draw::phase::C_RETIRED, 1);
@@ -4256,7 +4255,7 @@ impl HostHeap {
         // are exclusively owned per command list and only released after that
         // list's GPU fence has completed (`State::tables_done`).
         if let Some(old) = old {
-            if index >= self.count && crate::toggled!("VICTORY_FAST_DYNAMIC_KEEP") {
+            if index >= self.count {
                 drop(old);
             } else {
                 crate::draw::phase::count(crate::draw::phase::C_RETIRED, 1);
