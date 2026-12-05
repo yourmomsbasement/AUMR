@@ -134,6 +134,28 @@ pub(crate) fn current() -> u64 {
     FRAME.load(Ordering::Relaxed)
 }
 
+/// The first presented frame that executed 500+ draws (3D world entry).
+static WORLD_ENTRY: AtomicU64 = AtomicU64::new(u64::MAX);
+static PRESENTED: AtomicU64 = AtomicU64::new(0);
+static LAST_DRAWN: AtomicU64 = AtomicU64::new(0);
+
+/// Records presented frame number and cumulative draw count on every present
+/// (in both release and diagnostics builds) so steady-state budgets can tell
+/// startup/menus apart from active 3D world & cutscene frames.
+pub(crate) fn note_present(frame: u64, drawn: u64) {
+    PRESENTED.store(frame, Ordering::Relaxed);
+    let before = LAST_DRAWN.swap(drawn, Ordering::Relaxed);
+    if drawn.saturating_sub(before) >= 500 {
+        let _ = WORLD_ENTRY.compare_exchange(u64::MAX, frame, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
+/// Whether at least `warmup` frames have been presented since the first 3D world frame.
+pub(crate) fn in_steady_world(warmup: u64) -> bool {
+    let first = WORLD_ENTRY.load(Ordering::Relaxed);
+    first != u64::MAX && PRESENTED.load(Ordering::Relaxed) >= first.saturating_add(warmup)
+}
+
 /// For tests of what is done once a frame.
 #[cfg(test)]
 pub(crate) fn test_advance() {

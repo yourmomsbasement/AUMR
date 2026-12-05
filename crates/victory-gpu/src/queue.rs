@@ -1050,6 +1050,7 @@ extern "system" fn present(
             }
         }
     }
+    crate::frame::note_present(frame, crate::draw::drawn());
     #[cfg(all(windows, feature = "diagnostics"))]
     {
         crate::capture::frame_drew(frame, crate::draw::drawn());

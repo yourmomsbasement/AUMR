@@ -4655,7 +4655,9 @@ impl State {
                 buf_epoch = crate::descriptor::host::buffer_views_epoch();
                 let bc = crate::descriptor::host::buffer_copy(&view);
                 readable_buffer(list, u.kind, bc.as_ref());
-                cached_bc = Some(bc);
+                if bc.is_some() {
+                    cached_bc = Some(bc);
+                }
             } else if fast_direct && kind_tag != 4 && is_tex {
                 tex_epoch = crate::descriptor::host::list_views_epoch();
                 readable_texture_cached(list, u.kind, &view, &mut cached_tex_copy);
@@ -4831,33 +4833,41 @@ impl State {
                     entries_vec: &'a mut Vec<Option<FreshEntry>>,
                     k_idx: usize,
                     handle: u64,
-                ) -> &'a mut FreshEntry {
+                ) -> Option<&'a mut FreshEntry> {
                     if entries_vec.len() <= k_idx {
                         entries_vec.resize_with(k_idx + 1, || None);
                     }
-                    entries_vec[k_idx].get_or_insert_with(|| match crate::descriptor::view(handle) {
-                        Some(view) => {
-                            let vk = view_kind(&view);
-                            if crate::descriptor::host::is_pure_buffer_view(&view) {
-                                let bc = crate::descriptor::host::buffer_copy(&view);
-                                FreshEntry::Buffer(bc, vk)
-                            } else {
-                                FreshEntry::Texture(view, vk, None)
+                    if entries_vec[k_idx].is_none() {
+                        let resolved = match crate::descriptor::view(handle) {
+                            Some(view) => {
+                                let vk = view_kind(&view);
+                                if crate::descriptor::host::is_pure_buffer_view(&view) {
+                                    // Never pin an unbacked `None` buffer lookup across
+                                    // `Shadow::new` when `VICTORY_BUFFER_VIEWS_LAZY_INVAL` is on.
+                                    let bc = crate::descriptor::host::buffer_copy(&view)?;
+                                    FreshEntry::Buffer(Some(bc), vk)
+                                } else {
+                                    FreshEntry::Texture(view, vk, None)
+                                }
                             }
-                        }
-                        None => FreshEntry::Empty,
-                    })
+                            None => FreshEntry::Empty,
+                        };
+                        entries_vec[k_idx] = Some(resolved);
+                    }
+                    entries_vec[k_idx].as_mut()
                 }
                 for u in entries.iter().filter(|u| u.kind != ResourceType::Cbv) {
                     let handle = table + u64::from(u.table_offset_dwords) * 4;
                     if u.table_offset_dwords % 8 == 0 {
                         let k_idx = (u.table_offset_dwords / 8) as usize;
-                        match resolve_fresh_entry(&mut known.entries, k_idx, handle) {
-                            FreshEntry::Buffer(bc, _) => readable_buffer(list, u.kind, bc.as_ref()),
-                            FreshEntry::Texture(view, _, tex_copy) => {
-                                readable_texture_cached(list, u.kind, view, tex_copy)
+                        if let Some(entry) = resolve_fresh_entry(&mut known.entries, k_idx, handle) {
+                            match entry {
+                                FreshEntry::Buffer(bc, _) => readable_buffer(list, u.kind, bc.as_ref()),
+                                FreshEntry::Texture(view, _, tex_copy) => {
+                                    readable_texture_cached(list, u.kind, view, tex_copy)
+                                }
+                                FreshEntry::Empty => {}
                             }
-                            FreshEntry::Empty => {}
                         }
                     } else if let Some(view) = crate::descriptor::view(handle) {
                         readable(list, u.kind, &view);
@@ -4868,12 +4878,14 @@ impl State {
                         continue;
                     }
                     let handle = table + u64::from(k) * 32;
-                    match resolve_fresh_entry(&mut known.entries, k as usize, handle) {
-                        FreshEntry::Buffer(bc, Some(kind)) => readable_buffer(list, *kind, bc.as_ref()),
-                        FreshEntry::Texture(view, Some(kind), tex_copy) => {
-                            readable_texture_cached(list, *kind, view, tex_copy)
+                    if let Some(entry) = resolve_fresh_entry(&mut known.entries, k as usize, handle) {
+                        match entry {
+                            FreshEntry::Buffer(bc, Some(kind)) => readable_buffer(list, *kind, bc.as_ref()),
+                            FreshEntry::Texture(view, Some(kind), tex_copy) => {
+                                readable_texture_cached(list, *kind, view, tex_copy)
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
                 let depth = TESTED_DEPTH.get().1;

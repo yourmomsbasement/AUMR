@@ -3683,7 +3683,9 @@ impl Shadow {
         let pages = (start + len).div_ceil(PAGE as u64) - start / PAGE as u64;
         LIVE[0].fetch_add(1, Ordering::Relaxed);
         LIVE[1].fetch_add(len, Ordering::Relaxed);
-        crate::descriptor::host::invalidate_buffer_list_views();
+        if !crate::toggled!("VICTORY_BUFFER_VIEWS_LAZY_INVAL") {
+            crate::descriptor::host::invalidate_buffer_list_views();
+        }
         Shadow {
             landings: Mutex::default(),
             landing: Default::default(),

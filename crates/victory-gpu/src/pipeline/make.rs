@@ -231,17 +231,96 @@ pub(crate) fn hashes(p: &Pending) -> String {
 /// Signalled whenever a worker has made a pipeline.
 static DONE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
-/// Waiting allowed per title frame, over all threads.
+/// Explicit `VICTORY_PIPELINE_WAIT_MS` override, if set by the user.
+fn explicit_wait_budget() -> Option<Duration> {
+    static EXPLICIT: OnceLock<Option<Duration>> = OnceLock::new();
+    *EXPLICIT.get_or_init(|| {
+        std::env::var("VICTORY_PIPELINE_WAIT_MS")
+            .ok()
+            .and_then(|value| value.trim().parse::<u64>().ok())
+            .map(|millis| {
+                tracing::info!(millis, "host pipeline wait budget per frame (explicit override)");
+                Duration::from_millis(millis)
+            })
+    })
+}
+
+/// Waiting allowed per title frame during menus, loading, and initial world entry.
 fn wait_budget() -> Duration {
     static BUDGET: OnceLock<Duration> = OnceLock::new();
     *BUDGET.get_or_init(|| {
-        let millis = std::env::var("VICTORY_PIPELINE_WAIT_MS")
+        if let Some(explicit) = explicit_wait_budget() {
+            return explicit;
+        }
+        tracing::info!(
+            startup_ms = 500u64,
+            world_cold_ms = world_wait_budget().as_millis() as u64,
+            world_cached_ms = cached_wait_budget().as_millis() as u64,
+            "host pipeline wait budgets per frame"
+        );
+        Duration::from_millis(500)
+    })
+}
+
+/// Steady-state in-world/cutscene wait budget per frame for cold (uncached)
+/// non-screen pipelines (`VICTORY_PIPELINE_WORLD_WAIT_MS`, default 16 ms).
+/// Keeps camera-cut shader compiles asynchronous instead of stalling 150-500 ms.
+fn world_wait_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis = std::env::var("VICTORY_PIPELINE_WORLD_WAIT_MS")
             .ok()
-            .and_then(|value| value.trim().parse::<u64>().ok())
-            .unwrap_or(500);
-        tracing::info!(millis, "host pipeline wait budget per frame");
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(16);
         Duration::from_millis(millis)
     })
+}
+
+/// Steady-state in-world/cutscene wait budget per frame for non-screen pipelines
+/// known to be in the on-disk library (`VICTORY_PIPELINE_CACHED_WAIT_MS`, default 32 ms).
+fn cached_wait_budget() -> Duration {
+    static BUDGET: OnceLock<Duration> = OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        let millis = std::env::var("VICTORY_PIPELINE_CACHED_WAIT_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(32);
+        Duration::from_millis(millis)
+    })
+}
+
+/// Number of frames after entering the 3D world before switching from the 500 ms
+/// startup budget to the steady-state cutscene/gameplay wait budget.
+const WORLD_WARMUP_FRAMES: u64 = 60;
+
+fn in_steady_world() -> bool {
+    crate::frame::in_steady_world(WORLD_WARMUP_FRAMES)
+}
+
+fn select_wait_budget(
+    screen: bool,
+    steady_world: bool,
+    cached_in_library: bool,
+    explicit: Option<Duration>,
+    startup: Duration,
+    world_cold: Duration,
+    world_cached: Duration,
+    screen_wait: Duration,
+) -> Duration {
+    if screen {
+        return screen_wait;
+    }
+    if let Some(override_budget) = explicit {
+        return override_budget;
+    }
+    if !steady_world {
+        return startup;
+    }
+    if cached_in_library {
+        world_cached
+    } else {
+        world_cold
+    }
 }
 
 /// As [`wait_budget`], for passes over the screen (`VICTORY_SCREEN_WAIT_MS`,
@@ -334,7 +413,18 @@ fn shared_budget() -> bool {
 /// Waits for `p` while frame `frame` has budget left.
 fn wait(p: &Pending, frame: u64) {
     let screen = p.screen && screens_first();
-    let budget = if screen { screen_budget() } else { wait_budget() };
+    let steady = !screen && in_steady_world();
+    let cached = steady && super::library::wanted_early(&p.key);
+    let budget = select_wait_budget(
+        screen,
+        steady,
+        cached,
+        explicit_wait_budget(),
+        wait_budget(),
+        world_wait_budget(),
+        cached_wait_budget(),
+        screen_budget(),
+    );
     if budget.is_zero() {
         return;
     }
@@ -743,5 +833,25 @@ mod tests {
         assert!(Arc::ptr_eq(&queue.pop(true, 1).unwrap(), &screen));
         assert!(queue.pop(true, 1).is_none());
         assert!(Arc::ptr_eq(&queue.pop(false, 1).unwrap(), &world));
+    }
+
+    #[test]
+    fn steady_world_caps_cold_and_cached_waits_without_affecting_screen_or_startup() {
+        let startup = Duration::from_millis(500);
+        let cold = Duration::from_millis(16);
+        let cached = Duration::from_millis(32);
+        let screen = Duration::from_millis(10_000);
+        // Startup / menus keep full 500 ms budget.
+        assert_eq!(select_wait_budget(false, false, false, None, startup, cold, cached, screen), startup);
+        assert_eq!(select_wait_budget(false, false, true, None, startup, cold, cached, screen), startup);
+        // Steady-state world/cutscenes cap cold shaders to 16 ms and cached shaders to 32 ms.
+        assert_eq!(select_wait_budget(false, true, false, None, startup, cold, cached, screen), cold);
+        assert_eq!(select_wait_budget(false, true, true, None, startup, cold, cached, screen), cached);
+        // Screen passes & bakes always keep full screen budget.
+        assert_eq!(select_wait_budget(true, true, false, None, startup, cold, cached, screen), screen);
+        // Explicit VICTORY_PIPELINE_WAIT_MS override always takes precedence for non-screen passes.
+        let explicit = Some(Duration::from_millis(250));
+        assert_eq!(select_wait_budget(false, true, false, explicit, startup, cold, cached, screen), Duration::from_millis(250));
+        assert_eq!(select_wait_budget(true, true, false, explicit, startup, cold, cached, screen), screen);
     }
 }
