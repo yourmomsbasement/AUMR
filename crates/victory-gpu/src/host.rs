@@ -2799,7 +2799,158 @@ struct CardWork {
     taken: u32,
     /// Plans made and not done with (`Host::card_done`).
     out: u32,
+    /// In-flight GPU fetch ring ([`inflight_fetch`], [`CARD_FETCH`]), if on
+    /// and created.
+    inflight: Option<CardInflight>,
 }
+
+/// What the in-flight GPU fetch needs ([`inflight_fetch`], [`CARD_FETCH`]).
+struct CardInflight {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+    /// Persistently mapped shared buffer `(resource, ptr, bytes)`: dword 0 is
+    /// the monotonic ticket counter, followed by one dword per dword of
+    /// `CardWork::differs`.
+    table: (ID3D12Resource, usize, u64),
+    /// Persistently mapped shared ring buffer `(resource, ptr, slots)` of
+    /// [`INFLIGHT_SLOT`]-byte slots where changed 64 KiB pieces land.
+    fetched: (ID3D12Resource, usize, u32),
+    /// Every ticket below `landed` belongs to a landed flight and may be
+    /// overwritten. Raised by the relay thread; read when recording compare lists.
+    landed: u32,
+    /// Ranges brought by a fallback fetch `(shadow, lo, hi, max_sent_as)` whose
+    /// bytes are newer than slots of flights already in the air.
+    brought: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize, u64)>,
+}
+
+/// Whether flagged 64 KiB pieces are fetched inside their own flight by
+/// [`CARD_FETCH`] (`VICTORY_INFLIGHT_FETCH=0` disables and uses the post-flight
+/// copy list).
+fn inflight_fetch() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_INFLIGHT_FETCH").is_none_or(|v| v != "0"))
+}
+
+const INFLIGHT_FETCH_BYTES: u64 = 64 << 20;
+const INFLIGHT_SLOT: u64 = 65552;
+const INFLIGHT_NONE: u32 = 0xffff_ffff;
+
+fn inflight_slots(bytes: u64) -> u32 {
+    let wanted = (bytes >> 16).clamp(1, 1 << 15);
+    1u32 << (63 - wanted.leading_zeros())
+}
+
+fn inflight_piece_from(span: &crate::shadow::CardSpan, i: u32) -> usize {
+    let lo = (span.first + i) as usize * 65536;
+    let lo = lo.saturating_sub(span.skew as usize);
+    lo & !15
+}
+
+fn inflight_gets_slot(k: u32, floor: u32, slots: u32) -> bool {
+    k.wrapping_sub(floor) < slots
+}
+
+fn inflight_raise(landed: u32, k: u32) -> u32 {
+    let next = k.wrapping_add(1);
+    if (next.wrapping_sub(landed) as i32) > 0 { next } else { landed }
+}
+
+fn fallback_fetched_mark(inflight: bool, after: u64, landed: Option<u64>) -> u64 {
+    match (inflight, landed) {
+        (false, _) => after,
+        (true, Some(landed)) => landed.min(after),
+        (true, None) => 0,
+    }
+}
+
+/// Since the last frame-rate line, with [`inflight_fetch`]: pieces merged from
+/// in-flight slots, their bytes, landings that overflowed the ring, and total
+/// fallback landings.
+static INFLIGHT_STATS: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::AtomicU64::new(0) }; 4];
+
+fn inflight_tickets_landed(plans: &[(&CardPlan, u64)]) {
+    let mut work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(work) = work.as_mut() else {
+        return;
+    };
+    let dwords = (work.differs.2 / 4) as usize;
+    let Some(inflight) = work.inflight.as_mut() else {
+        return;
+    };
+    // SAFETY: persistently mapped ticket table; these plans' fetches have run.
+    let table = unsafe { std::slice::from_raw_parts((inflight.table.1 as *const u32).add(1), dwords) };
+    for &(plan, _) in plans.iter().filter(|(p, _)| p.inflight) {
+        for r in plan.ranges.iter().filter(|r| r.compared && !r.picked) {
+            for p in 0..r.span.pieces {
+                if let Some(&k) = table.get((r.at + p) as usize)
+                    && k != INFLIGHT_NONE
+                {
+                    inflight.landed = inflight_raise(inflight.landed, k);
+                }
+            }
+        }
+    }
+    if let Some(last) = plans.iter().map(|(p, _)| p.sent_as).max() {
+        inflight.brought.retain(|b| b.3 > last);
+    }
+}
+
+/// In-flight GPU fetch shader: runs right behind [`CARD_COMPARE`] inside the
+/// same flight, claiming a ring-buffer ticket for each piece whose bit 0 in
+/// `differs` is set and copying the 64 KiB piece into `fetched`.
+pub(crate) const CARD_FETCH: &str = r#"
+#define RS "RootConstants(num32BitConstants=8, b0), SRV(t0), UAV(u0), UAV(u1), UAV(u2)"
+#define SLOT 65552u
+#define NONE 0xffffffffu
+cbuffer Span : register(b0) {
+    uint first;    // the first piece
+    uint skew;     // where the copy starts in its piece 0
+    uint size;     // the copy's buffer, in bytes (a multiple of 64 KiB)
+    uint pieces;
+    uint out_at;   // the first piece's dword in `differs`, in bytes
+    uint landed;   // every ticket below it is landed
+    uint slots;    // slots of `fetched`
+    uint groups;   // groups dispatched
+};
+ByteAddressBuffer now : register(t0);
+RWByteAddressBuffer differs : register(u0);
+RWByteAddressBuffer table : register(u1);
+RWByteAddressBuffer fetched : register(u2);
+groupshared uint ticket;
+[RootSignature(RS)]
+[numthreads(64, 1, 1)]
+void main(uint3 group : SV_GroupID, uint t : SV_GroupIndex) {
+    [loop]
+    for (uint i = group.x; i < pieces; i += groups) {
+        if (t == 0u) {
+            uint entry = NONE;
+            if ((differs.Load(out_at + i * 4u) & 1u) != 0u) {
+                uint k;
+                table.InterlockedAdd(0u, 1u, k);
+                entry = k;
+            }
+            table.Store(4u + out_at + i * 4u, entry);
+            ticket = entry;
+        }
+        GroupMemoryBarrierWithGroupSync();
+        uint k = ticket;
+        GroupMemoryBarrierWithGroupSync();
+        if (k != NONE && (k - landed) < slots) {
+            uint piece = first + i;
+            uint lo = piece * 65536u;
+            lo = lo > skew ? lo - skew : 0u;
+            uint hi = min((piece + 1u) * 65536u - skew, size);
+            lo = lo & ~15u;
+            hi = (hi + 15u) & ~15u;
+            uint into = (k % slots) * SLOT;
+            [loop]
+            for (uint at = lo + t * 16u; at < hi; at += 1024u) {
+                fetched.Store4(into + (at - lo), now.Load4(at));
+            }
+        }
+    }
+}
+"#;
 
 // SAFETY: D3D12 objects (free-threaded) and persistent mappings, used only
 // under the submission lock.
@@ -3075,6 +3226,10 @@ struct CardPlan {
     looks: Option<upcheck::Looks>,
     /// With [`send`]: the memory its sends come from.
     sends: Option<send::Memory>,
+    /// Whether the compare list fetched flagged pieces in-flight via [`CARD_FETCH`].
+    inflight: bool,
+    /// `CardInflight::landed` value passed to [`CARD_FETCH`] for this plan.
+    inflight_landed: u32,
 }
 
 /// One piece of submission-time work, in recorded order.
@@ -4876,6 +5031,18 @@ fn late_line(frames: f64) {
             );
         }
     }
+    if inflight_fetch() {
+        let f: Vec<f64> = INFLIGHT_STATS.iter().map(|s| s.swap(0, Ordering::Relaxed) as f64 / frames).collect();
+        if f[0] > 0.0 || f[3] > 0.0 {
+            tracing::info!(
+                "in-flight card fetches per frame (VICTORY_INFLIGHT_FETCH=1): {:.1} pieces ({:.2} MB) merged without a second GPU wait; {:.2} ring overflows, {:.2} fallback fetches",
+                f[0],
+                f[1] / (1 << 20) as f64,
+                f[2],
+                f[3],
+            );
+        }
+    }
     crate::land::log(frames);
     if place::on() {
         let t: Vec<f64> = place::STATS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64 / frames).collect();
@@ -5478,7 +5645,77 @@ impl Host {
                 fetched: None,
                 taken: 0,
                 out: 0,
+                inflight: if inflight_fetch() { self.make_card_inflight(RESULTS) } else { None },
             })
+        }
+    }
+
+    /// Creates [`CardInflight`] for `results` bytes of compare flags; returns
+    /// `None` (falling back to post-flight copies) if compilation or allocation fails.
+    fn make_card_inflight(&self, results: u64) -> Option<CardInflight> {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        use windows::Win32::Graphics::Direct3D::ID3DBlob;
+        let made = (|| -> windows::core::Result<CardInflight> {
+            let mut code: Option<ID3DBlob> = None;
+            // SAFETY: static HLSL source and entry-point strings; out blob is ours.
+            unsafe {
+                D3DCompile(
+                    CARD_FETCH.as_ptr().cast(),
+                    CARD_FETCH.len(),
+                    windows::core::s!("card fetch in flight"),
+                    None,
+                    None,
+                    windows::core::s!("main"),
+                    windows::core::s!("cs_5_1"),
+                    0,
+                    0,
+                    &mut code,
+                    None,
+                )?;
+            }
+            let code = code.ok_or_else(windows::core::Error::empty)?;
+            let slots = inflight_slots(INFLIGHT_FETCH_BYTES);
+            let (table, table_data) = self.shared_buffer(4 + results).ok_or_else(windows::core::Error::empty)?;
+            name(&table, || "card fetch in flight: tickets".into());
+            let fetched_bytes = u64::from(slots) * INFLIGHT_SLOT;
+            let (fetched, fetched_data) = self.shared_buffer(fetched_bytes).ok_or_else(windows::core::Error::empty)?;
+            name(&fetched, || "card fetch in flight: pieces".into());
+            // SAFETY: fresh mapping; nothing on the GPU references it yet.
+            unsafe { table_data.cast::<u32>().write_volatile(0) };
+            // SAFETY: compiled DXBC blob with embedded root signature.
+            unsafe {
+                let bytes = std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
+                let root: ID3D12RootSignature = self.device.CreateRootSignature(0, bytes)?;
+                let pso: ID3D12PipelineState = self.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: bytes.as_ptr().cast(),
+                        BytecodeLength: bytes.len(),
+                    },
+                    ..Default::default()
+                })?;
+                Ok(CardInflight {
+                    root,
+                    pso,
+                    table: (table, table_data as usize, 4 + results),
+                    fetched: (fetched, fetched_data as usize, slots),
+                    landed: 0,
+                    brought: Vec::new(),
+                })
+            }
+        })();
+        match made {
+            Ok(inflight) => {
+                tracing::info!(
+                    slots = inflight.fetched.2,
+                    "in-flight card fetch enabled (VICTORY_INFLIGHT_FETCH=1)"
+                );
+                Some(inflight)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "in-flight card fetch unavailable; using post-flight fetch");
+                None
+            }
         }
     }
 
@@ -5698,6 +5935,8 @@ impl Host {
             sent_as,
             looks,
             sends: own.map(send::Own::memory),
+            inflight: false,
+            inflight_landed: 0,
         };
         let mut at = work.taken;
         for (shadow, ranges) in &declared {
@@ -5800,6 +6039,64 @@ impl Host {
                     }
                     if compare_passes > 0 {
                         CARD_PASSES[2].fetch_add(compare_passes, Ordering::Relaxed);
+                    }
+                    // In-flight GPU fetch (`VICTORY_INFLIGHT_FETCH`): behind the
+                    // compare passes, copy flagged 64 KiB pieces straight into
+                    // the persistently mapped ring buffer in the same flight.
+                    if flown && let Some(inflight) = &work.inflight {
+                        let any_fetch = plan.ranges.iter().any(|r| r.compared && !r.picked);
+                        if any_fetch {
+                            list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                                Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                                Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                    UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                        pResource: std::mem::ManuallyDrop::new(None),
+                                    }),
+                                },
+                            }]);
+                            list.SetComputeRootSignature(&inflight.root);
+                            list.SetPipelineState(&inflight.pso);
+                            list.SetComputeRootUnorderedAccessView(2, work.differs.0.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(3, inflight.table.0.GetGPUVirtualAddress());
+                            list.SetComputeRootUnorderedAccessView(4, inflight.fetched.0.GetGPUVirtualAddress());
+                            let mut every = true;
+                            let mut last_fetch_shadow = 0usize;
+                            let mut last_fetch_size = 0u32;
+                            for r in plan.ranges.iter().filter(|r| r.compared && !r.picked) {
+                                let ptr = Arc::as_ptr(&r.shadow) as usize;
+                                let size = if ptr == last_fetch_shadow {
+                                    last_fetch_size
+                                } else {
+                                    let (Some((_, Some(_), _)), sz) = (r.shadow.card_sides(), r.shadow.card_hash_size()) else {
+                                        every = false;
+                                        continue;
+                                    };
+                                    list.SetComputeRootShaderResourceView(1, r.shadow.buffer.GetGPUVirtualAddress());
+                                    last_fetch_shadow = ptr;
+                                    last_fetch_size = sz as u32;
+                                    last_fetch_size
+                                };
+                                let groups = r.span.pieces.clamp(1, 65535);
+                                let constants = [
+                                    r.span.first,
+                                    r.span.skew,
+                                    size,
+                                    r.span.pieces,
+                                    r.at * 4,
+                                    inflight.landed,
+                                    inflight.fetched.2,
+                                    groups,
+                                ];
+                                list.SetComputeRoot32BitConstants(0, 8, constants.as_ptr().cast(), 0);
+                                list.Dispatch(groups, 1, 1);
+                            }
+                            plan.inflight = every;
+                            plan.inflight_landed = inflight.landed;
+                        } else {
+                            plan.inflight = true;
+                            plan.inflight_landed = inflight.landed;
+                        }
                     }
                     if let Some(s) = &plan._timings[2] { s.end(list); }
                     list.Close()?;
@@ -5925,6 +6222,13 @@ impl Host {
     /// there is one.
     fn relay_card_back(&self, plans: &[(&CardPlan, u64)], fetch: &mut Option<RelayFetch>, meanwhile: &mut dyn FnMut()) {
         use crate::land;
+        if inflight_fetch() && !upcheck::on() {
+            let landed = self.relay_card_inflight(plans);
+            inflight_tickets_landed(plans);
+            if landed {
+                return;
+            }
+        }
         let gathering = std::time::Instant::now();
         let differs = {
             let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
@@ -6027,12 +6331,15 @@ impl Host {
         if pieces.is_empty() {
             // Nothing to fetch: every send so far is older than the next
             // fetch, if that goes to the queue the sends went to.
-            let after = match fetch.as_ref().is_some_and(|f| f.queue.is_some()) {
+            let after = match inflight_fetch() || fetch.as_ref().is_some_and(|f| f.queue.is_some()) {
                 true => behind,
                 false => *QUEUE_ORDER.lock().unwrap_or_else(|e| e.into_inner()),
             };
             crate::shadow::relay_fetched(after);
             return;
+        }
+        if inflight_fetch() {
+            INFLIGHT_STATS[3].fetch_add(1, Ordering::Relaxed);
         }
         let Some(f) = fetch.as_mut() else {
             fail(format_args!("no list, fence or event to fetch what shaders wrote to the card's memory (VICTORY_RELAY=1)"));
@@ -6098,6 +6405,13 @@ impl Host {
             Ok(after) => after,
             Err(e) => fail(format_args!("what shaders wrote to the card's memory could not be fetched ({e}, VICTORY_RELAY=1)")),
         };
+        if inflight_fetch()
+            && copy_queue.is_none()
+            && after > 1
+            && let Some(inflight) = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner()).as_mut().and_then(|w| w.inflight.as_mut())
+        {
+            inflight.brought.extend(pieces.iter().map(|(shadow, lo, hi, _)| (shadow.clone(), *lo, *hi, after - 1)));
+        }
         let us = waiting.elapsed().as_micros() as u64;
         RELAY_STATS[3].fetch_add(us, Ordering::Relaxed);
         {
@@ -6197,8 +6511,158 @@ impl Host {
                 pieces.iter().map(|(shadow, lo, hi, _)| (shadow.id(), shadow.span().0 as usize + lo, hi - lo)),
             );
         }
-        // Sends up to `after` are of no use to any later merge.
-        crate::shadow::relay_fetched(after);
+        // Sends up to `after` are of no use to any later merge; with in-flight
+        // fetches only sends up to these plans' highest `sent_as` may be dropped.
+        let landed = plans.iter().map(|(p, _)| p.sent_as).max();
+        crate::shadow::relay_fetched(fallback_fetched_mark(inflight_fetch(), after, landed));
+    }
+
+    /// [`Host::relay_card_back`] fast path for [`inflight_fetch`]: merges the
+    /// flagged 64 KiB pieces that [`CARD_FETCH`] already copied into the
+    /// persistently mapped ring buffer during each flight, with zero second
+    /// command list or GPU wait. Returns `false` (nothing merged) on ring
+    /// overflow or uncompared ranges so the caller falls back cleanly.
+    fn relay_card_inflight(&self, plans: &[(&CardPlan, u64)]) -> bool {
+        use crate::land;
+        use std::sync::Arc;
+        let gathering = std::time::Instant::now();
+        type Piece = (Arc<crate::shadow::Shadow>, usize, usize, usize, u64);
+        let mut pieces: Vec<Piece> = Vec::new();
+        {
+            let work = CARD_WORK.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(work) = work.as_ref() else {
+                return false;
+            };
+            let Some(inflight) = &work.inflight else {
+                return false;
+            };
+            let dwords = (work.differs.2 / 4) as usize;
+            // SAFETY: persistently mapped compare flags and ticket table; these
+            // plans' GPU work has completed and their dwords are not reused
+            // until `card_done`.
+            let (differs, table) = unsafe {
+                (
+                    std::slice::from_raw_parts(work.differs.1 as *const u32, dwords),
+                    std::slice::from_raw_parts((inflight.table.1 as *const u32).add(1), dwords),
+                )
+            };
+            let slots = inflight.fetched.2;
+            for &(plan, _) in plans {
+                plan.picked_found(differs);
+                if plan.ranges.iter().all(|r| r.picked) {
+                    continue;
+                }
+                if !plan.inflight || plan.ranges.iter().any(|r| !r.picked && !r.compared) {
+                    return false;
+                }
+                let mut tickets: std::collections::HashMap<(usize, u32), u32> = std::collections::HashMap::new();
+                let mut flags: Vec<(usize, u32, bool)> = Vec::new();
+                for r in plan.ranges.iter().filter(|r| !r.picked) {
+                    let copy = Arc::as_ptr(&r.shadow) as usize;
+                    for p in 0..r.span.pieces {
+                        let at = (r.at + p) as usize;
+                        let (Some(&flag), Some(&entry)) = (differs.get(at), table.get(at)) else {
+                            return false;
+                        };
+                        let flagged = torn::flagged(flag);
+                        if flagged {
+                            if entry == INFLIGHT_NONE {
+                                return false;
+                            }
+                            if !inflight_gets_slot(entry, plan.inflight_landed, slots) {
+                                INFLIGHT_STATS[2].fetch_add(1, Ordering::Relaxed);
+                                return false;
+                            }
+                            tickets.insert((copy, r.span.first + p), entry);
+                        }
+                        flags.push((copy, r.span.first + p, flagged));
+                    }
+                }
+                let fetched = flagged_pieces(&flags);
+                let mut seen = std::collections::HashSet::new();
+                for r in plan.ranges.iter().filter(|r| !r.picked) {
+                    let copy = Arc::as_ptr(&r.shadow) as usize;
+                    for p in 0..r.span.pieces {
+                        let piece = r.span.first + p;
+                        if fetched.binary_search(&(copy, piece)).is_err() {
+                            continue;
+                        }
+                        let (lo, hi) = r.shadow.card_piece(&r.span, p);
+                        if lo >= hi || !seen.insert((copy, lo, hi)) {
+                            continue;
+                        }
+                        let from = inflight_piece_from(&r.span, p);
+                        let Some(&k) = tickets.get(&(copy, piece)) else {
+                            return false;
+                        };
+                        if lo < from || (hi - from) as u64 > INFLIGHT_SLOT {
+                            return false;
+                        }
+                        let slot = inflight.fetched.1 + (k % slots) as usize * INFLIGHT_SLOT as usize;
+                        let newer: Vec<(usize, usize)> = inflight
+                            .brought
+                            .iter()
+                            .filter(|b| b.3 >= plan.sent_as && Arc::ptr_eq(&b.0, &r.shadow) && b.1 < hi && b.2 > lo)
+                            .map(|b| (b.1, b.2))
+                            .collect();
+                        for (a, b) in crate::shadow::outside(lo, hi, newer) {
+                            pieces.push((r.shadow.clone(), a, b, slot + (a - from), plan.sent_as));
+                        }
+                    }
+                }
+            }
+        }
+        land::spent(land::stat::GATHER, gathering);
+        let bytes: u64 = pieces.iter().map(|(_, lo, hi, _, _)| (hi - lo) as u64).sum();
+        let merging = std::time::Instant::now();
+        let _merging = crate::timeline::span("landing: merging in-flight fetched pieces");
+        let written = if pieces.is_empty() {
+            0
+        } else if land::on() {
+            let titles: Vec<(usize, usize)> =
+                pieces.iter().map(|(shadow, lo, hi, _, _)| (shadow.span().0 as usize + lo, hi - lo)).collect();
+            let jobs = land::jobs(&titles);
+            let put = std::sync::atomic::AtomicU64::new(0);
+            land::each(jobs.len(), &|j| {
+                let working = std::time::Instant::now();
+                let mut notes = land::Notes::default();
+                for run in pieces[jobs[j].clone()].chunk_by(|a, b| Arc::ptr_eq(&a.0, &b.0) && a.4 == b.4) {
+                    let addressed: Vec<(usize, usize, usize)> =
+                        run.iter().map(|(_, lo, hi, at, _)| (*lo, *hi, *at)).collect();
+                    // SAFETY: in-flight ring slots were written by the completed
+                    // flight and are not reused until `inflight_tickets_landed`.
+                    put.fetch_add(unsafe { run[0].0.land_card(&addressed, run[0].4, &mut notes) }, Ordering::Relaxed);
+                }
+                notes.flush();
+                land::spent(land::stat::CARD_ALL, working);
+            });
+            land::count(land::stat::JOBS, jobs.len() as u64);
+            put.into_inner()
+        } else {
+            let mut title = Vec::new();
+            let mut written = 0u64;
+            for (shadow, lo, hi, at, after) in &pieces {
+                // SAFETY: inside the persistently mapped ring slot.
+                let gpu = unsafe { std::slice::from_raw_parts(*at as *const u8, hi - lo) };
+                let merged = shadow.card_merge_relay(*lo, gpu, *after, &mut title);
+                shadow.walls_merged(gpu.len(), merged);
+                written += merged as u64;
+            }
+            written
+        };
+        land::spent(land::stat::CARD, merging);
+        for &(plan, _) in plans {
+            for r in plan.ranges.iter().filter(|r| !r.picked) {
+                crate::shadow::CARD_STATS[2].fetch_add(u64::from(r.span.pieces), Ordering::Relaxed);
+            }
+        }
+        COPY_BACK[1].fetch_add(written, Ordering::Relaxed);
+        INFLIGHT_STATS[0].fetch_add(pieces.len() as u64, Ordering::Relaxed);
+        INFLIGHT_STATS[1].fetch_add(bytes, Ordering::Relaxed);
+        if let Some(last) = plans.iter().map(|(p, _)| p.sent_as).max() {
+            crate::shadow::relay_fetched(last);
+        }
+        true
     }
 
     /// [`relay`], on the thread that lands flights: `items` are the first
