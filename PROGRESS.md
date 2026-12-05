@@ -1,6 +1,6 @@
 # AUMR Progress Statement
 
-**Current HEAD:** `6baee1d2` (branch `work/victory-memory` / `main`)  
+**Current HEAD:** `8203a5f9` (branch `work/victory-memory` / `main`)  
 **Reference Test Hardware:** AMD Ryzen 7 9800X3D (8 physical Zen 5 cores, SMT off) · NVIDIA GeForce RTX 5070 Ti (16 GB VRAM) · Windows 11  
 **Verification Standard:** Every kept change requires passing unit tests, paired A/B benchmarks, zero D3D12 device losses, and visual frame capture verification (`VICTORY_CAPTURE_WORLD=1`) confirming zero rendering artifacts.
 
@@ -65,6 +65,11 @@
 - **Async pooled `GpuDetiler` with GPU-side consumer queue waits (`d40ab636`, closes #1):** Replaced the single-slot mutex-serialized `GpuDetiler` + per-texture `WaitForSingleObject(INFINITE)` with `MAX_DETILE_FLIGHTS = 16` pooled `DetileFlight` slots, lock-free parallel `memcpy`/recording, GPU-side `consumer_queue.Wait` (`gpu_detile_sync_queue`) on both direct and copy-ahead queues, `Staging::wait_gpu_detile_cpu()` for CPU fallback/zero-fills, and `u64::MAX` device-removed protection. Live paired A/B detiled **2,500+ textures (`2,252+ MB`) with `cpu_waits = 0`**, `prep_p95` **`18.6 → 18.0 ms`**; `9/9` `texture::` tests passed.
 - **−20% multi-threaded `descriptor tables` CPU (`6baee1d2`):** Converted `HOST_WRITTEN` and `TARGETS_AT` from global `Mutex` to `RwLock` with `first_use` fast-exit, added `Weak<HostTexture>` `CachedTexCopy` across `ListView`, `DirectReady`, and `FreshTable` (zero VRAM pinned; `let_go_idle` eviction preserved at `9.39 GB` peak VRAM), keyed `ListViews` by `u64`, and changed `transition_copy`/`ensure_state_copy` to `&Arc<HostTexture>`. Cut all-thread `descriptor tables` **`93.92 / 96.44 ms → 78.08 / 74.63 ms`** (**`-20%`**), `entries: readiness` **`21.87 / 21.31 → 12.27 / 13.67 ms`** (**`-40%`**), `tables: direct entries` **`14.14 / 15.06 → 10.40 / 8.79 ms`** (**`-34%`**), and `T_HIT_CHECK` **`9.26 / 7.66 → 5.08 / 4.66 ms`** (**`-42%`**).
 
+### 10. Audit Cleanup, Cutscene Frame Stability, & Visual Correctness Fixes (`2c6236df`..`8203a5f9`)
+- **Codebase audit & dead-code cleanup (`2c6236df`, `c1917c1f`, `898755e3`):** Removed `−572` net lines of superseded legacy fallbacks (`HostList::prelude`, `Batch::touches`, 11 retired internal A/B toggles, duplicate `make_listed`), boxed `Late::Run(Box<Flight>)` (shrinking `Late` from `1,760 → 40` bytes), and resolved all `--tests`, `--release`, and `diag` warnings and clippy lints.
+- **Cutscene frame-time stability (`9f235d31`):** Added lazy `BUFFER_VIEWS_EPOCH` invalidation (`VICTORY_BUFFER_VIEWS_LAZY_INVAL`) so newly streamed `Shadow::new` buffers stop wiping cached descriptor views (without pinning `None` lookups), scaled `VICTORY_AHEAD_WORKERS` (`2..=4`), and capped steady-state in-world PSO wait budgets (`16 ms` cold / `32 ms` cached after 60 world warmup frames, keeping `500 ms` during menus/loading and `10 s` for screen passes & bakes). Cut 2×150 s `--release` `frame_ms_p95` **`64.7 / 59.5 → 53.0 / 59.3 ms`** (**`-9.6%`**) and `frame_ms_p99` **`72.7 / 103.5 → 59.9 / 81.0 ms`** (**`-20.0%`**) with `prep_p95` **`18.3 / 17.7 ms`** and **0 device losses**.
+- **`View::Placed` ghosting fix & aliased-page bindless texture notification (`41685b68`, `8203a5f9`):** Fixed a regression in `readable_texture_cached` where `View::Placed(..)` views (placed render targets and temporal history buffers) returned early before `placed_texture` / `ensure_state_copy` and stopped pinning `Some(None)` texture lookups, completely eliminating cross-cut ghosting across 312 visually verified frames (`verify-placed-fix`, `diag` `p50=33.9 ms`, `0` device losses). Also propagated `watch.rs` writes (`kernel_writing`, `title_memory_changed`, `wrote`, `wrote_batch`) to aliased physical-page VAs (`VICTORY_ALIAS_TEXTURE_NOTIFY`).
+
 ---
 
 ## Measured PGO Progression
@@ -98,6 +103,6 @@
 
 ## Active Architectural Roadmap
 
-1. **Cutscene Frame-Time Stability (`p95`/`p99`):** Lazy `BUFFER_VIEWS_EPOCH` invalidation (`Shadow::new`), steady-state in-world PSO wait-budget caps (`16 ms` cold / `32 ms` cached, keeping `10 s` for screen passes & bakes), and wider async copy-ahead streaming (`VICTORY_AHEAD_WORKERS`).
-2. **Write-Watch Guard Optimization (`watch_guarded_all`, `2.94 ms`):** Trim `query_guarded_ranges` and replace per-page `VirtualQuery` (`uncommitted_end`) in `watch::guard()` with a lock-free user-space commit bitmap in `victory-memory`.
-3. **PGO-v21 Re-Training & 2-Frame Pipelined `victory-submit` (`LATE_WAIT` v2):** Re-train PGO over post-v20 wins (`skip-watch`, `PS specialization`, `async GpuDetiler`, `−20% descriptor tables`) and overlap frame `N+1` CPU prep with frame `N` GPU execution.
+1. **Write-Watch Guard Optimization (`watch_guarded_all`, `2.94 ms`):** Trim `query_guarded_ranges` and replace per-page `VirtualQuery` (`uncommitted_end`) in `watch::guard()` with a lock-free user-space commit bitmap in `victory-memory`.
+2. **PGO-v21 Re-Training:** Re-train PGO over all post-v20 wins (`skip-watch`, `PS specialization`, `async GpuDetiler`, `−20% descriptor tables`, cutscene stability, and `View::Placed` fix).
+3. **2-Frame Pipelined `victory-submit` (`LATE_WAIT` v2):** Overlap frame `N+1` CPU prep with frame `N` GPU execution.
