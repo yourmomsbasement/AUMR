@@ -8062,13 +8062,13 @@ impl HostList {
         wanted: u32,
     ) -> Option<(&'static ID3D12Resource, u32)> {
         let copy = crate::resource::host_copy(resource)?;
-        self.transition_copy(copy, wanted)
+        self.transition_copy(&copy, wanted)
     }
 
     /// Same as [`HostList::transition`], reusing an already-fetched host copy.
     pub(crate) fn transition_copy(
         &self,
-        copy: std::sync::Arc<crate::resource::HostTexture>,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
         wanted: u32,
     ) -> Option<(&'static ID3D12Resource, u32)> {
         // SAFETY: as in `crate::resource::host_resource`; the list's states
@@ -8076,9 +8076,9 @@ impl HostList {
         let texture: &'static ID3D12Resource = unsafe { &*std::ptr::from_ref(&copy.texture) };
         let wanted = legal_for(copy.flags(), wanted);
         let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
-        match states.entry(std::sync::Arc::as_ptr(&copy) as usize) {
+        match states.entry(std::sync::Arc::as_ptr(copy) as usize) {
             std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert((wanted, wanted, copy));
+                v.insert((wanted, wanted, copy.clone()));
                 self.changed_something();
                 None
             }

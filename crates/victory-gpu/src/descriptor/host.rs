@@ -3790,12 +3790,18 @@ impl HostHeap {
         recording: u64,
         words: [u32; 3],
         index: u32,
-        f: impl FnOnce(&mut Listed, &View, &mut Option<Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>),
+        f: impl FnOnce(
+            &mut Listed,
+            &View,
+            &mut Option<Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>,
+            &mut Option<CachedTexCopy>,
+        ),
     ) -> bool {
         if self.sampler {
             return false;
         }
         let keep_once = index >= self.count && list_keep_once();
+        let key = u64::from(words[2]) << 32 | u64::from(words[1]);
         let mut mark = crate::draw::phase::Mark::sampled();
         LIST_VIEWS.with(|views| {
             let mut views = views.borrow_mut();
@@ -3835,18 +3841,18 @@ impl HostHeap {
             let twins = self.twins.get(index as usize).is_some();
             let fast_lookup = crate::toggled!("VICTORY_FAST_LISTED_LOOKUP");
             let hit = if fast_lookup && views.last_buf {
-                if let Some(m) = views.buf_made.get_mut(&words) {
+                if let Some(m) = views.buf_made.get_mut(&key) {
                     Some(m)
-                } else if let Some(m) = views.made.get_mut(&words) {
+                } else if let Some(m) = views.made.get_mut(&key) {
                     views.last_buf = false;
                     Some(m)
                 } else {
                     None
                 }
-            } else if let Some(m) = views.made.get_mut(&words) {
+            } else if let Some(m) = views.made.get_mut(&key) {
                 views.last_buf = false;
                 Some(m)
-            } else if let Some(m) = views.buf_made.get_mut(&words) {
+            } else if let Some(m) = views.buf_made.get_mut(&key) {
                 views.last_buf = true;
                 Some(m)
             } else {
@@ -3884,7 +3890,7 @@ impl HostHeap {
                     self.keep_ref(index, made.kept.as_ref());
                 }
                 mark.next(crate::draw::phase::L_KEEP);
-                f(&mut made.listed, &made.view, &mut made.buf_copy);
+                f(&mut made.listed, &made.view, &mut made.buf_copy, &mut made.tex_copy);
                 return true;
             }
             let Some(view) = super::view_at(words[1], words[2]) else {
@@ -3936,7 +3942,8 @@ impl HostHeap {
                 }
                 mark.next(crate::draw::phase::L_KEEP);
                 let mut buf_copy = None;
-                f(&mut listed, &view, &mut buf_copy);
+                let mut tex_copy = None;
+                f(&mut listed, &view, &mut buf_copy, &mut tex_copy);
                 return true;
             }
             let kept_raw = kept.as_ref().map_or(0, |r| {
@@ -3945,9 +3952,10 @@ impl HostHeap {
             });
             views.last_buf = !tex;
             let target = if tex { &mut views.made } else { &mut views.buf_made };
-            let mut entry = target.entry(words).insert_entry(ListView {
+            let mut entry = target.entry(key).insert_entry(ListView {
                 view,
                 buf_copy: None,
+                tex_copy: None,
                 at,
                 twin,
                 stride_word,
@@ -3982,7 +3990,7 @@ impl HostHeap {
                 self.keep_ref(index, made.kept.as_ref());
             }
             mark.next(crate::draw::phase::L_KEEP);
-            f(&mut made.listed, &made.view, &mut made.buf_copy);
+            f(&mut made.listed, &made.view, &mut made.buf_copy, &mut made.tex_copy);
             true
         })
     }
@@ -4025,9 +4033,10 @@ impl HostHeap {
                 views.buf_made.clear();
             }
             let twins = self.twins.get(index as usize).is_some();
+            let key = u64::from(words[2]) << 32 | u64::from(words[1]);
             // Single-lookup fast path: avoid double/triple hashing (`contains_key` + `get_mut`)
             // and avoid COM `AddRef`/`Release` when the target slot already holds the same resource.
-            if let Some(made) = views.made.get_mut(&words).or_else(|| views.buf_made.get_mut(&words)) {
+            if let Some(made) = views.made.get_mut(&key).or_else(|| views.buf_made.get_mut(&key)) {
                 if made.listed_recording != recording {
                     made.listed.ready = (0, 0, false);
                     made.listed.tabled = None;
@@ -4101,8 +4110,8 @@ impl HostHeap {
             }
             let target = if tex { &mut views.made } else { &mut views.buf_made };
             let entry = target
-                .entry(words)
-                .insert_entry(ListView { view, buf_copy: None, at, twin, stride_word, kept_raw: kept.as_ref().map_or(0, |r| windows::core::Interface::as_raw(r) as usize), kept, listed, listed_recording: recording, kept_recording: 0 });
+                .entry(key)
+                .insert_entry(ListView { view, buf_copy: None, tex_copy: None, at, twin, stride_word, kept_raw: kept.as_ref().map_or(0, |r| windows::core::Interface::as_raw(r) as usize), kept, listed, listed_recording: recording, kept_recording: 0 });
             let kept_ref = entry.get().kept.as_ref();
             let slot_at = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.start + at as usize * views.step };
             let slot_at1 = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: views.start + (at + 1) as usize * views.step };
@@ -7837,10 +7846,18 @@ pub(crate) struct Listed {
     pub(crate) tabled: Option<(u32, bool)>,
 }
 
+/// Lazily cached resolved texture info `(weak_host_copy, has_twin, resolved_resource, first_mip)`
+/// valid until `LIST_VIEWS_EPOCH` bumps (uses `Weak` so idle textures can still be evicted
+/// from VRAM by `let_go_idle`).
+pub(crate) type CachedTexCopy = Option<(std::sync::Weak<crate::resource::HostTexture>, bool, usize, u32)>;
+
 struct ListView {
     view: View,
     /// Lazily cached `buffer_copy(&view)` for buffer views (valid until `BUFFER_VIEWS_EPOCH` bumps).
     buf_copy: Option<Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>>,
+    /// Lazily cached texture `HostTexture` + twin flag + resolved resource + first mip
+    /// (valid until `LIST_VIEWS_EPOCH` bumps).
+    tex_copy: Option<CachedTexCopy>,
     /// Its descriptor's slot in [`ListViews`]; its raw twin's is the next.
     at: u32,
     twin: bool,
@@ -7907,8 +7924,8 @@ struct ListViews {
     heap: ID3D12DescriptorHeap,
     step: usize,
     start: usize,
-    made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
-    buf_made: std::collections::HashMap<[u32; 3], ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    made: std::collections::HashMap<u64, ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    buf_made: std::collections::HashMap<u64, ListView, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// Raw `ID3D12Resource` pointers already retained on the current recording's `HostList`.
     kept_ptrs: std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     kept_ptrs_recording: u64,

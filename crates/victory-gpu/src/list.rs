@@ -1015,7 +1015,7 @@ pub(crate) fn ensure_state(list: &crate::host::HostList, resource: This, state: 
 /// Same as [`ensure_state`], reusing an already-fetched [`HostTexture`].
 pub(crate) fn ensure_state_copy(
     list: &crate::host::HostList,
-    copy: std::sync::Arc<crate::resource::HostTexture>,
+    copy: &std::sync::Arc<crate::resource::HostTexture>,
     state: u32,
 ) {
     use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_STATES as State;

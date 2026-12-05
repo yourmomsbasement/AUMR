@@ -587,13 +587,18 @@ pub(crate) fn let_go_idle() {
 
 /// Textures the host GPU wrote by a copy or resolve: their contents are on
 /// the host, not in title memory, which stays as it was.
-static HOST_WRITTEN: Mutex<Option<std::collections::HashSet<usize>>> = Mutex::new(None);
+static HOST_WRITTEN: std::sync::RwLock<
+    Option<std::collections::HashSet<usize, std::hash::BuildHasherDefault<crate::host::AddressHash>>>,
+> = std::sync::RwLock::new(None);
+static HOST_WRITTEN_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// A host copy or resolve writes `resource`.
 pub(crate) fn host_written(resource: This) {
     let new = {
-        let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-        set.get_or_insert_with(Default::default).insert(resource as usize)
+        let mut set = HOST_WRITTEN.write().unwrap_or_else(|e| e.into_inner());
+        let inserted = set.get_or_insert_with(Default::default).insert(resource as usize);
+        HOST_WRITTEN_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
+        inserted
     };
     // Diagnostics (run 177): where its title memory is, for placed views
     // the title reads that memory through ([`placed_in_host_written`]).
@@ -656,8 +661,11 @@ pub(crate) fn placed_in_host_written(address: u64, desc: &[u32; 14]) {
 /// ([`host_written`]): its host copy cannot be made again from title
 /// memory.
 pub(crate) fn host_wrote(resource: usize) -> bool {
+    if !HOST_WRITTEN_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        return false;
+    }
     HOST_WRITTEN
-        .lock()
+        .read()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
         .is_some_and(|set| set.contains(&resource))
@@ -669,9 +677,14 @@ pub(crate) fn forget(resource: usize) {
     if let Some(map) = map.as_mut() {
         map.remove(&resource);
     }
-    let mut set = HOST_WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(set) = set.as_mut() {
-        set.remove(&resource);
+    if HOST_WRITTEN_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        let mut set = HOST_WRITTEN.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(set) = set.as_mut() {
+            set.remove(&resource);
+            if set.is_empty() {
+                HOST_WRITTEN_NONEMPTY.store(false, std::sync::atomic::Ordering::Release);
+            }
+        }
     }
     // Its memory may be given to other textures now (run 177: most of the
     // "HERO LEAD" lines were views in memory a released texture had held).
@@ -865,33 +878,54 @@ thread_local! {
 }
 
 pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
+    upload_from_inner(list, resource, None, first);
+}
+
+pub(crate) fn upload_from_copy(
+    list: &HostList,
+    resource: This,
+    copy: &std::sync::Arc<crate::resource::HostTexture>,
+    first: u32,
+) {
+    upload_from_inner(list, resource, Some(copy), first);
+}
+
+fn upload_from_inner(
+    list: &HostList,
+    resource: This,
+    known_copy: Option<&std::sync::Arc<crate::resource::HostTexture>>,
+    first: u32,
+) {
     let from_copy = crate::draw::phase::on() && crate::draw::phase::COPY.get();
     let _upload = from_copy.then(|| crate::draw::phase::span(crate::draw::phase::COPY_UPLOAD));
     let first = if crate::resource::held_only() { first } else { 0 };
-    let host_written = HOST_WRITTEN
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .is_some_and(|set| set.contains(&(resource as usize)));
-    // shortcut: a texture the host copied into keeps the host's contents
-    // even if the title later writes its memory too.
-    if host_written {
+    // Once a list for each first level; check before touching the global
+    // `HOST_WRITTEN` set so repeat uses on the same list return immediately.
+    if !list.first_use(upload_key(resource, first)) {
         return;
     }
-    // Once a list for each first level; not again for one that the list's
-    // upload of larger ones held too.
-    if !list.first_use(upload_key(resource, first)) {
+    // shortcut: a texture the host copied into keeps the host's contents
+    // even if the title later writes its memory too.
+    if host_wrote(resource as usize) {
         return;
     }
     if !list.first_use(resource as usize) && staged_from(resource) <= first {
         return;
     }
-    let Some(copy) = crate::resource::host_copy(resource) else {
-        return;
+    let owned_copy;
+    let copy: &std::sync::Arc<crate::resource::HostTexture> = match known_copy {
+        Some(c) => c,
+        None => {
+            let Some(c) = crate::resource::host_copy(resource) else {
+                return;
+            };
+            owned_copy = c;
+            &owned_copy
+        }
     };
     let texture = &copy.texture;
-    ahead::listed(&copy);
-    let Some(staging) = staging(resource, &copy, first) else {
+    ahead::listed(copy);
+    let Some(staging) = staging(resource, copy, first) else {
         return;
     };
     UPLOAD_STAGED.set(true);
@@ -974,7 +1008,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
             staging.expected.store(there, Relaxed);
         }
         let on_demand = if staging.on_demand { crate::resource::host_tiled(resource) } else { None };
-        list.defer_prelude_upload(PreludeUpload { staging, copy, on_demand });
+        list.defer_prelude_upload(PreludeUpload { staging, copy: copy.clone(), on_demand });
         return;
     }
     // The host texture has the staging buffer's contents: only the check
