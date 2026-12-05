@@ -68,6 +68,9 @@ pub(crate) enum Role {
     /// Gives the reflection rays that found nothing the sky's light
     /// (`CS_RayMiss`, not `CS_RayMiss_Volumetrics` nor the screen probes').
     Miss,
+    /// Computes scene emitter intensities (`LightMixOutputCS_Scene_Emitters`),
+    /// scaling RTGI-adapted emitters by the missing probe cache's luminance.
+    Emitters,
 }
 
 /// The program's part in this, by its name in the container.
@@ -81,6 +84,8 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
         Some(Role::Air)
     } else if is_miss(container) {
         Some(Role::Miss)
+    } else if has(b"LightMixOutputCS_Scene_Emitters") {
+        Some(Role::Emitters)
     } else {
         None
     }
@@ -110,6 +115,14 @@ pub(crate) const MISS_DEPTH: (u8, u32) = (0, 1000);
 /// The miss program's first root constant: which surfaces its rays are of.
 pub(crate) const MISS_OPAQUE: u32 = 0;
 pub(crate) const MISS_ALPHA: u32 = 1;
+/// Where `LightMixOutputCS_Scene_Emitters` reads its emitter counts and
+/// 128-byte input records, and writes its 16-byte `(R, G, B, intensity)`
+/// output tables (two sets, A and B).
+pub(crate) const EMITTERS_IN_A: (u8, u32) = (1, 16);
+pub(crate) const EMITTERS_COUNTS: (u8, u32) = (1, 24);
+pub(crate) const EMITTERS_IN_B: (u8, u32) = (1, 32);
+pub(crate) const EMITTERS_OUT_B: (u8, u32) = (1, 40);
+pub(crate) const EMITTERS_OUT_A: (u8, u32) = (1, 48);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -498,8 +511,44 @@ const CELLS: u64 = 64 * 36;
 const CELL_BYTES: u64 = (2 * CELLS + 1 + 25 * CELLS) * 16;
 const POINT_BYTES: u64 = 160 * 90 * 48;
 
+const EMITTERS_SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=4, b0), DescriptorTable(SRV(t0)), DescriptorTable(SRV(t1)), DescriptorTable(UAV(u0)), UAV(u1)"
+#define CELLS (64 * 36)
+cbuffer Set : register(b0) {
+    float level; float constant; uint which; uint cap;
+};
+ByteAddressBuffer counts : register(t0);
+ByteAddressBuffer emitters_in : register(t1);
+RWByteAddressBuffer emitters_out : register(u0);
+RWStructuredBuffer<float4> cells : register(u1);
+static const float3 LUMA = float3(0.2126, 0.7152, 0.0722);
+
+[RootSignature(RS)]
+[numthreads(32, 1, 1)]
+void raise_emitters(uint3 id : SV_DispatchThreadID) {
+    uint i = id.x;
+    uint count = counts.Load(which * 4);
+    if (i >= count || i >= cap) return;
+    // Bit 8 of the emitter flags enables ambient-probe brightness adaptation;
+    // with the probe cache empty its scale collapses to the dark-room floor.
+    uint flags = emitters_in.Load(i * 128 + 64);
+    if ((flags & 256u) == 0u) return;
+    float cur = asfloat(emitters_out.Load(i * 16 + 12));
+    if (cur <= 0.0) return;
+    float base = asfloat(emitters_in.Load(i * 128 + 44));
+    if (!(base > 0.0)) return;
+    float amb = constant > 0.0 ? constant : dot(cells[CELLS].rgb, LUMA) * level;
+    float adapted = clamp(amb * 0.25, 0.01, 2.2);
+    float want = base * adapted;
+    if (want > cur) {
+        emitters_out.Store(i * 16 + 12, asuint(want));
+    }
+}
+"#;
+
 struct Pass {
     root: ID3D12RootSignature,
+    root_emitters: ID3D12RootSignature,
     keep: ID3D12PipelineState,
     mean: ID3D12PipelineState,
     place: ID3D12PipelineState,
@@ -507,6 +556,7 @@ struct Pass {
     raise: ID3D12PipelineState,
     air: ID3D12PipelineState,
     reflect: ID3D12PipelineState,
+    emitters: ID3D12PipelineState,
     cells: ID3D12Resource,
     points: ID3D12Resource,
 }
@@ -539,9 +589,25 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
     let raise = pipeline("RAISE", s!("raise"))?;
     let air = pipeline("AIR", s!("clear_air"))?;
     let reflect = pipeline("REFLECT", s!("reflect_light"))?;
+    let emitters_code = crate::host::compile(EMITTERS_SOURCE, s!("raise_emitters"), s!("cs_5_1"))?;
+    // SAFETY: the root signature is inside the shader; plain creations.
+    let (root_emitters, emitters) = unsafe {
+        let rs = device.CreateRootSignature(0, &emitters_code)?;
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&rs),
+            CS: D3D12_SHADER_BYTECODE {
+                pShaderBytecode: emitters_code.as_ptr().cast(),
+                BytecodeLength: emitters_code.len(),
+            },
+            ..Default::default()
+        };
+        let pso = device.CreateComputePipelineState(&desc)?;
+        (rs, pso)
+    };
     let made = |bytes| buffer(bytes).ok_or_else(windows::core::Error::empty);
     Ok(Pass {
         root: root.ok_or_else(windows::core::Error::empty)?,
+        root_emitters,
         keep,
         mean,
         place,
@@ -549,6 +615,7 @@ fn make(device: &ID3D12Device, buffer: impl Fn(u64) -> Option<ID3D12Resource>) -
         raise,
         air,
         reflect,
+        emitters,
         cells: made(CELL_BYTES)?,
         points: made(POINT_BYTES)?,
     })
@@ -763,7 +830,78 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.gather, 20, 45, 1);
                 run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
+            Role::Emitters => return false,
         }
+    }
+    true
+}
+
+/// One emitter input/output pair for [`after_emitters`].
+pub(crate) struct EmitterSet {
+    pub(crate) input: D3D12_GPU_DESCRIPTOR_HANDLE,
+    pub(crate) output: D3D12_GPU_DESCRIPTOR_HANDLE,
+    /// Maximum emitter entries fitting in both input (128 B) and output (16 B).
+    pub(crate) cap: u32,
+}
+
+/// The buffers [`Role::Emitters`] reads and writes, as views in the active heap.
+pub(crate) struct EmitterViews {
+    pub(crate) counts: D3D12_GPU_DESCRIPTOR_HANDLE,
+    pub(crate) sets: [Option<EmitterSet>; 2],
+}
+
+/// After `LightMixOutputCS_Scene_Emitters`, raises RTGI-adapted emitter
+/// intensities from the dark-room floor using the scene's ambient estimate.
+pub(crate) fn after_emitters(list: &HostList, views: &EmitterViews) -> bool {
+    use std::sync::atomic::Ordering;
+    let Some(pass) = pass() else {
+        return false;
+    };
+    let (level, constant) = match set() {
+        Set::Off => return false,
+        Set::Estimate(level) => (level, 0.0f32),
+        Set::Constant(level) => (0.0, level),
+    };
+    if constant == 0.0 && !KEPT.load(Ordering::Relaxed) {
+        return false;
+    }
+    if !views.sets.iter().any(|s| s.as_ref().is_some_and(|e| e.cap > 0)) {
+        return false;
+    }
+    static SAID: Mutex<u32> = Mutex::new(0);
+    {
+        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+        if *said < 3 {
+            *said += 1;
+            tracing::info!(
+                caps = ?[views.sets[0].as_ref().map_or(0, |s| s.cap), views.sets[1].as_ref().map_or(0, |s| s.cap)],
+                level,
+                constant,
+                "a stand-in for RTGI-adapted scene emitters"
+            );
+        }
+    }
+    list.keep(&pass.cells);
+    let l = &list.list;
+    // SAFETY: an open list with the heap of the views set; the title's
+    // program just wrote the emitter outputs and read the inputs/counts.
+    unsafe {
+        uav_barrier(l);
+        l.SetComputeRootSignature(&pass.root_emitters);
+        l.SetPipelineState(&pass.emitters);
+        l.SetComputeRootDescriptorTable(1, views.counts);
+        l.SetComputeRootUnorderedAccessView(4, pass.cells.GetGPUVirtualAddress());
+        for (which, set) in views.sets.iter().enumerate() {
+            let Some(s) = set.as_ref().filter(|e| e.cap > 0) else {
+                continue;
+            };
+            let words = [level.to_bits(), constant.to_bits(), which as u32, s.cap];
+            l.SetComputeRoot32BitConstants(0, 4, words.as_ptr().cast(), 0);
+            l.SetComputeRootDescriptorTable(2, s.input);
+            l.SetComputeRootDescriptorTable(3, s.output);
+            l.Dispatch(s.cap.div_ceil(32), 1, 1);
+        }
+        uav_barrier(l);
     }
     true
 }
@@ -802,6 +940,7 @@ mod tests {
         assert_eq!(role(b"..CS_RayMiss_de6b91a6_Wrapped.."), Some(Role::Miss));
         assert_eq!(role(b"..CS_RayMiss_Volumetrics_3c5d8c00_Wrapped.."), None);
         assert_eq!(role(b"..CS_ScreenProbe_RayMiss_80a88544_Wrapped.."), None);
+        assert_eq!(role(b"..LightMixOutputCS_Scene_Emitters_352ecd94_Wrapped.."), Some(Role::Emitters));
     }
 
     /// The keep and raise as they act on the light, frame after frame, for

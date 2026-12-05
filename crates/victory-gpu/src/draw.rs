@@ -4011,11 +4011,53 @@ impl State {
             let desc = unsafe { host.GetDesc() };
             Some((desc, heap.gpu_handle((start + offset * 4) / 32)))
         };
+        if role == Role::Emitters {
+            let buffer_entry = |kind: ResourceType, (slot, offset): (u8, u32)| {
+                t.used.iter().find(|u| {
+                    u.kind == kind && u.root == RootType::Table && (u.slot, u.table_offset_dwords) == (slot, offset)
+                })?;
+                let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(slot)) else {
+                    return None;
+                };
+                let view = crate::descriptor::view(table + u64::from(offset) * 4)?;
+                let width = match view {
+                    View::Shader(r, _) | View::Unordered(r, ..) => crate::resource::buffer_bytes(r as This)?.1,
+                    View::Placed(_, res_desc, _) if res_desc[0] == 1 => {
+                        u64::from(res_desc[4]) | (u64::from(res_desc[5]) << 32)
+                    }
+                    _ => return None,
+                };
+                let start = match self.ambient_tables.iter().find(|m| m.0 == slot) {
+                    Some(m) => m.1,
+                    None => self.user_value(true, slot, RootType::Table, 0),
+                };
+                Some((width, heap.gpu_handle((start + offset * 4) / 32)))
+            };
+            let Some((_, counts)) = buffer_entry(ResourceType::Srv, crate::ambient::EMITTERS_COUNTS) else {
+                once!(?role, "no stand-in for RTGI-adapted emitters: missing counts");
+                return false;
+            };
+            let pair = |in_at, out_at| {
+                let (in_width, input) = buffer_entry(ResourceType::Srv, in_at)?;
+                let (out_width, output) = buffer_entry(ResourceType::Uav, out_at)?;
+                let cap = (in_width / 128).min(out_width / 16).min(u64::from(u32::MAX)) as u32;
+                Some(crate::ambient::EmitterSet { input, output, cap })
+            };
+            let views = crate::ambient::EmitterViews {
+                counts,
+                sets: [
+                    pair(crate::ambient::EMITTERS_IN_A, crate::ambient::EMITTERS_OUT_A),
+                    pair(crate::ambient::EMITTERS_IN_B, crate::ambient::EMITTERS_OUT_B),
+                ],
+            };
+            return crate::ambient::after_emitters(list, &views);
+        }
         let at = match role {
             Role::Resolve => LIGHT,
             Role::Radiance => RADIANCE,
             Role::Air => AIR,
             Role::Miss => MISS_LIGHT,
+            Role::Emitters => return false,
         };
         // Variants of the miss program bind the rays' image and the depth at
         // other places of their tables than the one found first (run
@@ -4135,6 +4177,7 @@ impl State {
                 })
             }),
             Role::Radiance | Role::Air => image,
+            Role::Emitters => return false,
         };
         let (Some((of, image)), Some((seen, depth))) = (image, depth) else {
             once!(?role, "no stand-in for the indirect light: other tables");
