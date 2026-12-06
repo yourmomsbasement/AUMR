@@ -594,7 +594,8 @@ pub(crate) fn sync_heaps() {
                     if word(0) != VIEW_TAG
                         && (host.shows_none(index)
                             || crate::slotfree::holds(handle)
-                            || crate::texevents::holds_slot(handle))
+                            || crate::texevents::holds_slot(handle)
+                            || crate::mips::holds_slot(handle))
                     {
                         out.nothing += 1;
                         continue;

@@ -51,10 +51,12 @@ pub const fn is_handle(value: u64) -> bool {
     value & HANDLE != 0
 }
 
-/// Returns `true` if `value` is a loaded-texture handle (reserved for Phase B).
-#[inline]
-pub const fn is_loaded(_value: u64) -> bool {
-    false
+/// Returns `true` if `value` is a live loaded-texture handle.
+pub fn is_loaded(value: u64) -> bool {
+    if !is_handle(value) {
+        return false;
+    }
+    with_mips(|m| record_in(&mut m.slots, value).is_some_and(|r| r.loaded.is_some()))
 }
 
 #[inline]
@@ -126,7 +128,47 @@ pub struct Range {
     pub content: Option<Content>,
 }
 
-/// Plain linear image of level 0 kept for the title's single CPU-read mip texture.
+/// Parameters describing a loaded (non-streamed) texture handed out at place time.
+#[derive(Clone, Copy, Debug)]
+pub struct Loaded {
+    pub texture: usize,
+    pub desc: [u32; 14],
+    pub memory: usize,
+    pub size: u64,
+}
+
+/// Answer to `ID3D12Device::CreatePlacedResourceX` (`create_at_address`) when
+/// the address is a handle.
+pub(crate) enum AtHandle {
+    /// Streamed mip handle (or unknown): succeed with null output resource.
+    Mip,
+    /// Loaded handle: wrap its `Hosted` GPU texture in resting `SHADER_READ` state.
+    Loaded(ID3D12Resource, u32),
+    /// Incompatible description or allocation failure: refuse with `E_OUTOFMEMORY`.
+    Refused,
+}
+
+struct Unsent {
+    _buffer: ID3D12Resource,
+    base: *const u8,
+    copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+}
+
+// SAFETY: D3D12 upload buffer + persistent mapping kept alive under `MIPS` lock
+// until `Host::mips_send` queues its copies and calls `sent(handle)`.
+unsafe impl Send for Unsent {}
+unsafe impl Sync for Unsent {}
+
+struct Loading {
+    field: bool,
+    told: bool,
+    objects: u32,
+    unsent: Option<Unsent>,
+    sent: bool,
+}
+
+/// Plain linear image of a texture level (level 0 for CPU-read mip textures,
+/// or any level for loaded textures via `level_image`).
 #[derive(Clone)]
 pub struct CpuImage {
     pub width: u32,
@@ -613,6 +655,7 @@ struct Record {
     next_change: u64,
     cpu_slices: BTreeMap<u32, Vec<u8>>,
     cpu_image: Option<CpuImage>,
+    loaded: Option<Box<Loading>>,
 }
 
 struct Buffer {
@@ -654,9 +697,13 @@ struct ShownRegistry {
     entries: HashMap<u64, (Option<Arc<Hosted>>, HashSet<u64, std::hash::BuildHasherDefault<AddressHash>>), std::hash::BuildHasherDefault<AddressHash>>,
     /// Reverse index: `descriptor_slot -> mip_handle` so overwritten slots clean up.
     slot_to_handle: HashMap<u64, u64, std::hash::BuildHasherDefault<AddressHash>>,
+    /// Released mip handles kept alive until `wait_fence <= FINISHED` so in-flight
+    /// GPU submissions never see a released slot go NULL mid-frame.
+    lingering: HashMap<u64, u64, std::hash::BuildHasherDefault<AddressHash>>,
 }
 
 static SHOWN: RwLock<Option<ShownRegistry>> = RwLock::new(None);
+static HAS_LINGERING: AtomicBool = AtomicBool::new(false);
 
 fn with_shown_write<R>(f: impl FnOnce(&mut ShownRegistry) -> R) -> R {
     let mut g = SHOWN.write().unwrap_or_else(|e| e.into_inner());
@@ -712,6 +759,23 @@ pub(crate) fn unregister_slot(slot_handle: u64) {
     });
 }
 
+/// Publishes a handle's very first `Hosted` texture immediately upon
+/// `complete()` (before `Host::mips_send` drains `Op::Shows`), so draw-table
+/// recording (`make_at` / `make_listed`) binds the real GPU texture instead of
+/// writing a NULL (solid black) SRV. Persistent shader-visible heap slots still
+/// wait for `copied_before_any_reader()` before flipping.
+fn publish_initial(mip_handle: u64, hosted: Arc<Hosted>) {
+    with_shown_write(|reg| {
+        let entry = reg
+            .entries
+            .entry(mip_handle)
+            .or_insert_with(|| (None, Default::default()));
+        if entry.0.is_none() {
+            entry.0 = Some(hosted);
+        }
+    });
+}
+
 /// Called by `Host::mips_send` after `Op::Shows` has its GPU copies queued.
 /// Promotes `hosted` as the active texture for `mip_handle` and returns all
 /// descriptor slots currently showing `mip_handle` so they are remade.
@@ -726,16 +790,65 @@ pub(crate) fn mark_shown(mip_handle: u64, hosted: Arc<Hosted>) -> Vec<u64> {
     })
 }
 
+/// Marks a released mip handle as lingering until all currently submitted GPU
+/// work finishes, preventing in-flight lists from reading a NULL slot.
 fn unshow_handle(mip_handle: u64) {
+    let wait = crate::host::submissions().0;
     with_shown_write(|reg| {
-        if let Some((_, slots)) = reg.entries.remove(&mip_handle) {
-            for s in slots {
-                if reg.slot_to_handle.get(&s) == Some(&mip_handle) {
-                    reg.slot_to_handle.remove(&s);
+        if reg.entries.contains_key(&mip_handle) {
+            reg.lingering.insert(mip_handle, wait);
+            HAS_LINGERING.store(true, Ordering::Release);
+        }
+    });
+}
+
+/// Returns `true` if `slot_handle` currently shows a lingering released mip
+/// handle whose prior GPU submissions have not finished yet.
+pub(crate) fn holds_slot(slot_handle: u64) -> bool {
+    if !HAS_LINGERING.load(Ordering::Acquire) || slot_handle == 0 {
+        return false;
+    }
+    let g = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+    let Some(reg) = g.as_ref() else {
+        return false;
+    };
+    let Some(&mip_handle) = reg.slot_to_handle.get(&slot_handle) else {
+        return false;
+    };
+    reg.lingering
+        .get(&mip_handle)
+        .is_some_and(|&wait| wait > crate::host::submissions().1)
+}
+
+/// Reaps lingering released mip handles whose GPU flights have finished and
+/// returns any descriptor slots that should now be re-mirrored.
+pub(crate) fn reap_lingering(finished: u64) -> Vec<u64> {
+    if !HAS_LINGERING.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    with_shown_write(|reg| {
+        let expired: Vec<u64> = reg
+            .lingering
+            .iter()
+            .filter_map(|(&h, &wait)| (wait <= finished).then_some(h))
+            .collect();
+        let mut returning = Vec::new();
+        for mip_handle in expired {
+            reg.lingering.remove(&mip_handle);
+            if let Some((_, slots)) = reg.entries.remove(&mip_handle) {
+                for s in slots {
+                    if reg.slot_to_handle.get(&s) == Some(&mip_handle) {
+                        reg.slot_to_handle.remove(&s);
+                        returning.push(s);
+                    }
                 }
             }
         }
-    });
+        if reg.lingering.is_empty() {
+            HAS_LINGERING.store(false, Ordering::Release);
+        }
+        returning
+    })
 }
 
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
@@ -826,6 +939,7 @@ pub fn hand_out(range: &Range) -> u64 {
         next_change: 0,
         cpu_slices: BTreeMap::new(),
         cpu_image: None,
+        loaded: None,
     };
     let mips = levels_of(&record);
     with_mips(|m| {
@@ -1095,6 +1209,7 @@ pub fn landed(dest: Destination, ok: bool) {
     let detiled = if failed {
         Detiled {
             upload: None,
+            base: std::ptr::null(),
             done: Vec::new(),
             cpu: Vec::new(),
         }
@@ -1257,12 +1372,14 @@ fn complete(handle: u64, store: &mut Store, r: &mut Record, ch: Change, ops: &mu
     r.shown = Some((ch.first, shape, hosted.clone()));
     r.shown_whole = whole_change;
 
+    publish_initial(handle, hosted.clone());
     STATS[STAT_SHOWS].fetch_add(1, Ordering::Relaxed);
     ops.push(Op::Shows { handle, hosted });
 }
 
 struct Detiled {
     upload: Option<Op>,
+    base: *const u8,
     done: Vec<(u32, u32)>,
     cpu: Vec<(u32, Vec<u8>)>,
 }
@@ -1356,6 +1473,7 @@ fn detile(
 ) -> Detiled {
     let mut out = Detiled {
         upload: None,
+        base: std::ptr::null(),
         done: Vec::new(),
         cpu: Vec::new(),
     };
@@ -1442,8 +1560,410 @@ fn detile(
             buffer,
             copies,
         });
+        out.base = data.wrapping_sub(at as usize).cast_const();
     }
     out
+}
+
+fn free_in(m: &mut Mips, handle: u64) -> bool {
+    let Some((index, generation)) = parts(handle) else {
+        return false;
+    };
+    let Some(slot) = m.slots.get_mut(index as usize) else {
+        return false;
+    };
+    if slot.generation != generation {
+        return false;
+    }
+    let Some(rec) = slot.record.take() else {
+        return false;
+    };
+    let_go(&mut m.store, &rec);
+    slot.generation = slot.generation.wrapping_add(1).max(1);
+    m.free.push_back(index);
+    true
+}
+
+/// Hands out a loaded-texture handle for `l`, detiling all of its mips from
+/// `l.memory..l.memory + l.size` into upload memory immediately and queueing
+/// its GPU upload + show ahead of the next submission. Never returns 0.
+pub fn hand_out_loaded(l: &Loaded) -> u64 {
+    STATS[STAT_HANDED].fetch_add(1, Ordering::Relaxed);
+    let key = crate::resource::placed_desc_key(&l.desc);
+    let shape = handle_shape(&key, 0);
+    let hosted = shape.as_deref().map(Hosted::for_shape);
+    let range = Range {
+        kind: Kind::Whole,
+        texinfo: l.texture,
+        class: 0,
+        desc: l.desc,
+        first: 0,
+        size: l.size,
+        cpu_read: false,
+        shifted: false,
+        content: None,
+    };
+    let mut record = Record {
+        range,
+        key,
+        shown: None,
+        shown_name: None,
+        shown_whole: false,
+        target: 0,
+        changes: VecDeque::new(),
+        next_change: 0,
+        cpu_slices: BTreeMap::new(),
+        cpu_image: None,
+        loaded: Some(Box::new(Loading {
+            field: false,
+            told: false,
+            objects: 0,
+            unsent: None,
+            sent: false,
+        })),
+    };
+    let mut ops = Vec::new();
+    if let (Some(shape), Some(hosted)) = (&shape, &hosted)
+        && l.memory != 0
+        && l.size != 0
+    {
+        // SAFETY: title's loaded texture bytes are committed and readable at place time.
+        let bytes = unsafe { std::slice::from_raw_parts(l.memory as *const u8, l.size as usize) };
+        let mips = shape.layout().desc.mips;
+        let d = detile(shape, hosted, (0, mips), 0, bytes, false, None);
+        if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
+            && let Some(loading) = record.loaded.as_mut()
+        {
+            loading.unsent = Some(Unsent {
+                _buffer: buffer.clone(),
+                base: d.base,
+                copies: copies.clone(),
+            });
+        }
+        if let Some(u) = d.upload {
+            STATS[STAT_UPLOADS].fetch_add(1, Ordering::Relaxed);
+            ops.push(u);
+        }
+        ops.push(Op::Shows {
+            handle: 0,
+            hosted: hosted.clone(),
+        });
+        record.shown = Some((0, shape.clone(), hosted.clone()));
+    }
+    let (handle, to_publish, to_queue) = with_mips(|m| {
+        let index = match m.free.pop_front() {
+            Some(i) => i,
+            None if m.slots.len() < (1 << INDEX_BITS) => {
+                m.slots.push(Slot {
+                    generation: 1,
+                    record: None,
+                });
+                m.slots.len() as u32 - 1
+            }
+            None => return (HANDLE, None, Vec::new()),
+        };
+        let slot = &mut m.slots[index as usize];
+        slot.record = Some(record);
+        let handle = handle_of(index, slot.generation);
+        let pub_hosted = if let Some(hosted) = &hosted
+            && let Some(Op::Shows { handle: h, .. }) = ops.last_mut()
+        {
+            *h = handle;
+            Some(hosted.clone())
+        } else {
+            None
+        };
+        (handle, pub_hosted, ops)
+    });
+    if let Some(hosted) = to_publish {
+        publish_initial(handle, hosted);
+        STATS[STAT_SHOWS].fetch_add(1, Ordering::Relaxed);
+    }
+    if !to_queue.is_empty() {
+        queue_ops(to_queue);
+    }
+    handle
+}
+
+/// Records whether the title texture's memory field names loaded handle `handle`.
+/// Releases `handle` once neither the memory field nor any resource object names it.
+pub fn field_names(handle: u64, names: bool) {
+    let released = with_mips(|m| {
+        let Some(r) = record_in(&mut m.slots, handle) else {
+            return false;
+        };
+        let Some(l) = r.loaded.as_mut() else {
+            return false;
+        };
+        l.told = true;
+        l.field = names;
+        if l.field || l.objects > 0 {
+            return false;
+        }
+        free_in(m, handle)
+    });
+    if released {
+        unshow_handle(handle);
+    }
+}
+
+/// Resolves `ID3D12Device::CreatePlacedResourceX` (`create_at_address`) on a handle.
+pub(crate) fn object_asked(handle: u64, words: &[u32; 14], _layout: u32) -> AtHandle {
+    const SHADER_READ: u32 = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 as u32
+        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 as u32;
+    let hosted = with_mips(|m| {
+        let Some(r) = record_in(&mut m.slots, handle) else {
+            return Err(AtHandle::Mip);
+        };
+        if r.loaded.is_none() {
+            return Err(AtHandle::Mip);
+        }
+        let mut asked = crate::resource::placed_desc_key(words);
+        if asked[11] == 0 {
+            asked[11] = r.key[11];
+        }
+        if asked != r.key {
+            return Err(AtHandle::Refused);
+        }
+        let Some((_, _, hosted)) = r.shown.clone() else {
+            return Err(AtHandle::Refused);
+        };
+        if let Some(l) = r.loaded.as_mut() {
+            l.objects += 1;
+        }
+        Ok(hosted)
+    });
+    let hosted = match hosted {
+        Ok(h) => h,
+        Err(ans) => return ans,
+    };
+    match hosted.texture() {
+        Some(tex) => AtHandle::Loaded(tex.clone(), SHADER_READ),
+        None => {
+            object_gone(handle);
+            AtHandle::Refused
+        }
+    }
+}
+
+/// Called when a `Resource` backed by loaded handle `handle` drops.
+pub(crate) fn object_gone(handle: u64) {
+    let released = with_mips(|m| {
+        let Some(r) = record_in(&mut m.slots, handle) else {
+            return false;
+        };
+        let Some(l) = r.loaded.as_mut() else {
+            return false;
+        };
+        l.objects = l.objects.saturating_sub(1);
+        if !l.told || l.field || l.objects > 0 {
+            return false;
+        }
+        free_in(m, handle)
+    });
+    if released {
+        unshow_handle(handle);
+    }
+}
+
+/// Called if the title maps a `Resource` backed by loaded handle `handle`.
+pub(crate) fn object_mapped(handle: u64) {
+    tracing::warn!(handle = format_args!("{handle:#x}"), "mips: loaded-handle resource was mapped");
+}
+
+/// Called by `Host::mips_send` after `Op::Shows` has queued its GPU copies so
+/// loaded handles drop their transient `Unsent` upload-buffer reference.
+pub(crate) fn sent(handle: u64) {
+    with_mips(|m| {
+        if let Some(r) = record_in(&mut m.slots, handle)
+            && let Some(l) = r.loaded.as_mut()
+        {
+            l.unsent = None;
+            l.sent = true;
+        }
+    });
+}
+
+struct Plan {
+    parts: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
+    total: u64,
+    rows: u32,
+    row_bytes: u32,
+    width: u32,
+    height: u32,
+    depth: u32,
+}
+
+impl Plan {
+    fn image(&self, bytes: Vec<u8>) -> CpuImage {
+        CpuImage {
+            bytes: bytes.into(),
+            width: self.width,
+            height: self.height,
+            depth: self.depth,
+            row_bytes: self.row_bytes,
+            rows: self.rows,
+        }
+    }
+}
+
+fn plan(shape: &Shape, hosted: &Hosted, level: u32) -> Option<Plan> {
+    let host = crate::host::host()?;
+    let d = hosted.desc();
+    let three_d = d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D;
+    let slices = if three_d { 1 } else { u32::from(d.DepthOrArraySize).max(1) };
+    let (base, _) = shape.levels();
+    let mut parts = Vec::with_capacity(slices as usize);
+    let (mut total, mut rows, mut row_bytes) = (0u64, 0u32, 0u64);
+    for slice in 0..slices {
+        let sub = subresource(shape, hosted, level, slice)?;
+        let mut f = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        let mut bytes = 0u64;
+        total = total.next_multiple_of(PLACEMENT);
+        // SAFETY: plain output pointers for one subresource.
+        unsafe {
+            host.device.GetCopyableFootprints(
+                d,
+                sub,
+                1,
+                total,
+                Some(&mut f),
+                Some(&mut rows),
+                Some(&mut row_bytes),
+                Some(&mut bytes),
+            );
+        }
+        if bytes == u64::MAX || bytes == 0 {
+            return None;
+        }
+        total += bytes;
+        parts.push((sub, f));
+    }
+    let host_level = level.checked_sub(base)?;
+    let depth = if three_d {
+        (u32::from(d.DepthOrArraySize) >> host_level).max(1)
+    } else {
+        slices
+    };
+    Some(Plan {
+        parts,
+        total,
+        rows,
+        row_bytes: u32::try_from(row_bytes).ok()?,
+        width: u32::try_from((d.Width >> host_level).max(1)).ok()?,
+        height: (d.Height >> host_level).max(1),
+        depth,
+    })
+}
+
+unsafe fn tight(
+    base: *const u8,
+    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    rows: u32,
+    row_bytes: u32,
+) -> Vec<u8> {
+    let (rows, row_bytes) = (rows as usize, row_bytes as usize);
+    let mut out = Vec::with_capacity(
+        parts
+            .iter()
+            .map(|(_, f)| f.Footprint.Depth as usize * rows * row_bytes)
+            .sum(),
+    );
+    for (_, f) in parts {
+        let pitch = f.Footprint.RowPitch as usize;
+        for row in 0..f.Footprint.Depth as usize * rows {
+            // SAFETY: caller guarantees `base` holds every footprint.
+            let from = unsafe { std::slice::from_raw_parts(base.add(f.Offset as usize + row * pitch), row_bytes) };
+            out.extend_from_slice(from);
+        }
+    }
+    out
+}
+
+/// Returns a plain linear image of title mip `level` of loaded handle `handle`.
+/// Reads from the transient upload buffer while unsent, or via `Host::read_now`
+/// once uploaded to the GPU.
+pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
+    enum Got {
+        Image(CpuImage),
+        Card(Arc<Hosted>, Plan),
+    }
+    let got = with_mips(|m| {
+        let r = record_in(&mut m.slots, handle)?;
+        let l = r.loaded.as_ref()?;
+        if l.objects > 0 {
+            return None;
+        }
+        let (_, shape, hosted) = r.shown.clone()?;
+        let plan = plan(&shape, &hosted, level)?;
+        match &l.unsent {
+            Some(u) => {
+                let mut at = Vec::with_capacity(plan.parts.len());
+                for &(sub, _) in &plan.parts {
+                    let &(_, f) = u.copies.iter().find(|c| c.0 == sub)?;
+                    at.push((sub, f));
+                }
+                // SAFETY: `u._buffer` keeps `u.base` mapped under `MIPS` lock.
+                let bytes = unsafe { tight(u.base, &at, plan.rows, plan.row_bytes) };
+                Some(Got::Image(plan.image(bytes)))
+            }
+            None if l.sent => Some(Got::Card(hosted, plan)),
+            None => None,
+        }
+    })?;
+    let (hosted, plan) = match got {
+        Got::Image(image) => return Some(image),
+        Got::Card(hosted, plan) => (hosted, plan),
+    };
+    let host = crate::host::host()?;
+    let tex = hosted.texture()?;
+    let raw = host.read_now(tex, &plan.parts, plan.total)?;
+    // SAFETY: `raw` holds every footprint packed by `plan`.
+    let bytes = unsafe { tight(raw.as_ptr(), &plan.parts, plan.rows, plan.row_bytes) };
+    Some(plan.image(bytes))
+}
+
+/// Rebuilds the first `len` bytes of loaded handle `handle`'s tiled console
+/// memory for rare title code that reads a loaded texture linearly without a
+/// layout object.
+pub fn memory_start(handle: u64, len: usize) -> Option<Vec<u8>> {
+    let layout = with_mips(|m| {
+        let r = record_in(&mut m.slots, handle)?;
+        if r.loaded.is_none() {
+            return None;
+        }
+        r.shown.as_ref().map(|(_, shape, _)| shape.layout().clone())
+    })?;
+    let len = len.min(layout.size as usize);
+    let three_d = layout.desc.dimension == victory_formats::texture::Dimension::Tex3d;
+    let slices = if three_d { 1 } else { layout.slices };
+    let mut tiled = vec![0u8; layout.size as usize];
+    for level in 0..layout.desc.mips.min(layout.mips.len() as u32) {
+        let mut image = None;
+        for slice in 0..slices {
+            if place(&layout, level, slice).0 >= len as u64 {
+                continue;
+            }
+            if image.is_none() {
+                image = Some(level_image(handle, level)?);
+            }
+            let i = image.as_ref()?;
+            let slice_bytes = i.row_bytes as usize * i.rows as usize;
+            let rows = if three_d {
+                i.bytes.get(..)
+            } else {
+                i.bytes.get(slice as usize * slice_bytes..)
+            };
+            let put = rows.map(|rows| {
+                layout.tile(&mut tiled, level, slice, rows, i.row_bytes as usize, slice_bytes)
+            });
+            if !matches!(put, Some(Ok(()))) {
+                return None;
+            }
+        }
+    }
+    tiled.truncate(len);
+    Some(tiled)
 }
 
 /// Logs periodic mip-handle streaming statistics.

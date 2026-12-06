@@ -6084,6 +6084,7 @@ impl Host {
             let can_now = hosted.copied_before_any_reader();
             let wait = hosted.sent().saturating_sub(1);
             let slots = crate::mips::mark_shown(handle, hosted);
+            crate::mips::sent(handle);
             if can_now {
                 remake_slots.extend(slots);
             } else {
@@ -6097,6 +6098,139 @@ impl Host {
         }
         crate::mips::log_summary_if_due();
         (fence_out, remake_slots)
+    }
+
+    /// Synchronously copies `parts` of a loaded-handle GPU texture (resting in
+    /// `SHADER_READ`) into a readback buffer on `self.queue` and returns the
+    /// raw readback bytes. Used by `crate::mips::level_image` for rare CPU-read
+    /// loaded textures (heightmaps, colour ramps, wind caches).
+    pub(crate) fn read_now(
+        &self,
+        texture: &ID3D12Resource,
+        parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+        total: u64,
+    ) -> Option<Vec<u8>> {
+        if total == 0 || parts.is_empty() {
+            return None;
+        }
+        struct Own {
+            allocator: ID3D12CommandAllocator,
+            list: ID3D12GraphicsCommandList,
+            fence: ID3D12Fence,
+            event: HANDLE,
+            sent: u64,
+        }
+        // SAFETY: D3D12 objects and event handle are accessed exclusively under `OWN`.
+        unsafe impl Send for Own {}
+        static OWN: Mutex<Option<Own>> = Mutex::new(None);
+
+        const SHADER_READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
+        );
+
+        let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
+        if own.is_none() {
+            // SAFETY: plain D3D12 allocator, closed list, fence, and Win32 event.
+            *own = unsafe {
+                let allocator: ID3D12CommandAllocator =
+                    self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).ok()?;
+                let list: ID3D12GraphicsCommandList = self
+                    .device
+                    .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)
+                    .ok()?;
+                list.Close().ok()?;
+                let fence: ID3D12Fence = self.device.CreateFence(0, D3D12_FENCE_FLAG_NONE).ok()?;
+                let event = CreateEventW(None, false, false, None).ok()?;
+                Some(Own {
+                    allocator,
+                    list,
+                    fence,
+                    event,
+                    sent: 0,
+                })
+            };
+        }
+        let o = own.as_mut()?;
+
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_READBACK,
+            ..Default::default()
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: total.next_multiple_of(512),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut readback: Option<ID3D12Resource> = None;
+        // SAFETY: plain readback buffer creation.
+        unsafe {
+            self.device
+                .CreateCommittedResource(
+                    &heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    &desc,
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut readback,
+                )
+                .ok()?;
+        }
+        let readback = readback?;
+        o.sent += 1;
+        let sent = o.sent;
+        // SAFETY: `OWN` serializes reuse; all resources and footprints are valid.
+        let ran = unsafe {
+            (|| -> windows::core::Result<()> {
+                o.allocator.Reset()?;
+                o.list.Reset(&o.allocator, None)?;
+                let to_src = transition(texture, SHADER_READ, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                o.list.ResourceBarrier(&[to_src]);
+                for &(sub, fp) in parts {
+                    let to = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(&readback),
+                        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+                    };
+                    let from = D3D12_TEXTURE_COPY_LOCATION {
+                        pResource: std::mem::transmute_copy(texture),
+                        Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+                    };
+                    o.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+                }
+                let back = transition(texture, D3D12_RESOURCE_STATE_COPY_SOURCE, SHADER_READ);
+                o.list.ResourceBarrier(&[back]);
+                o.list.Close()?;
+                let cmd: ID3D12CommandList = o.list.cast()?;
+                self.queue.ExecuteCommandLists(&[Some(cmd)]);
+                self.queue.Signal(&o.fence, sent)?;
+                o.fence.SetEventOnCompletion(sent, o.event)?;
+                WaitForSingleObject(o.event, INFINITE);
+                Ok(())
+            })()
+        };
+        ran.ok()?;
+
+        let mut ptr: *mut std::ffi::c_void = std::ptr::null_mut();
+        let range = D3D12_RANGE {
+            Begin: 0,
+            End: total as usize,
+        };
+        let empty = D3D12_RANGE { Begin: 0, End: 0 };
+        let mut out = vec![0u8; total as usize];
+        // SAFETY: readback buffer is idle after fence wait; mapped for `total` bytes.
+        unsafe {
+            readback.Map(0, Some(&range), Some(&mut ptr)).ok()?;
+            std::ptr::copy_nonoverlapping(ptr.cast::<u8>(), out.as_mut_ptr(), total as usize);
+            readback.Unmap(0, Some(&empty));
+        }
+        Some(out)
     }
 
     fn make_list(&self) -> windows::core::Result<HostList> {
@@ -8478,11 +8612,15 @@ impl Host {
         crate::slotfree::send();
         // Remake mip-handle descriptor slots whose handles swapped textures
         // and whose earlier GPU readers have finished.
+        let mips_finished = FINISHED.load(Ordering::Acquire);
         for slot in mips_remake {
             crate::descriptor::remake_mip_slot(slot);
         }
-        for slot in crate::mips::take_ready_flips(FINISHED.load(Ordering::Acquire)) {
+        for slot in crate::mips::take_ready_flips(mips_finished) {
             crate::descriptor::remake_mip_slot(slot);
+        }
+        for slot in crate::mips::reap_lingering(mips_finished) {
+            crate::descriptor::slot_returning(slot);
         }
         // Flip event-staged descriptor slots and clear retired lingers now that
         // their uploads are queued and `heaps_synced` has finished.

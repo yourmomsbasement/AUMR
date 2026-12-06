@@ -1,15 +1,46 @@
-//! Per-build function RVAs, entry verification bytes, helper call targets, and
-//! global offsets for streamed mip-handle replacement (`apps/victory/src/mips.rs`).
+//! Per-build function RVAs, entry verification bytes, helper call RVAs, and
+//! global offsets for streamed mip-handle and loaded-texture replacement
+//! (`apps/victory/src/mips.rs`).
 //!
-//! Strictly follows `docs/asset-policy.md`: build BLAKE3 identities, RVAs,
-//! entry verification bytes, and field offsets only.
+//! Per `docs/asset-policy.md`, only build BLAKE3 hashes, RVAs, and short entry
+//! verification byte slices are stored here.
 
 use crate::hooks::Function;
 
-/// Replaced mip-streaming functions and their helper call/global tables.
+/// A direct 5-byte `CALL rel32` site in title code: RVA and expected bytes.
+#[derive(Debug, Clone, Copy)]
+pub struct CallSite {
+    pub rva: usize,
+    pub bytes: [u8; 5],
+}
+
+/// Where a CPU sampler view fill obtains its texture pointer.
+#[derive(Debug, Clone, Copy)]
+pub enum ViewTexture {
+    Global(usize),
+    Getter { call: usize, thrice: bool },
+}
+
+/// Which entry of `view_layouts` a CPU sampler view fill selects.
+#[derive(Debug, Clone, Copy)]
+pub enum ViewLayout {
+    Fixed(usize),
+    ByHeight { height: u16, at: usize, otherwise: usize },
+}
+
+/// Descriptor for one of the eight CPU sampler view fill functions.
+#[derive(Debug, Clone, Copy)]
+pub struct ViewFill {
+    pub function: Function,
+    pub view: usize,
+    pub texture: ViewTexture,
+    pub layout: ViewLayout,
+}
+
+/// Replaced mip-streaming and loaded-texture functions for one exact build.
 #[derive(Debug, Clone, Copy)]
 pub struct Mips {
-    /// BLAKE3 hex digest of the executable build.
+    /// BLAKE3 hex digest of the executable.
     pub blake3: &'static str,
     pub residency_update: Function,
     pub release_levels: Function,
@@ -21,11 +52,19 @@ pub struct Mips {
     pub write_view: Function,
     pub rewrite_view: Function,
     pub readback_once: Function,
+    pub init_loaded: Function,
+    pub release: Function,
+    pub fills: [ViewFill; 8],
+    pub bc_level0: Function,
+    pub wind_levels: Function,
+    pub rows_from_memory: Function,
+    pub ramp_address: CallSite,
+    pub ramp_layout: CallSite,
     pub calls: Calls,
     pub globals: Globals,
 }
 
-/// Title helper functions invoked by the mip-handle replacements (RVAs).
+/// Title helper functions invoked by the replacements, by RVA.
 #[derive(Debug, Clone, Copy)]
 pub struct Calls {
     pub pool_release: usize,
@@ -57,9 +96,29 @@ pub struct Calls {
     pub bits_per_element: usize,
     pub linear_offset: usize,
     pub tls_init: usize,
+    pub place_base: usize,
+    pub needs_state_track: usize,
+    pub alloc_state_track: usize,
+    pub plain_size: usize,
+    pub create_resource: usize,
+    pub view_init: usize,
+    pub view_params_clamp: usize,
+    pub cpu_address_of: usize,
+    pub release_parts: usize,
+    pub readback_sync_level: usize,
+    pub new16: usize,
+    pub item_free_source: usize,
+    pub array_reserve: usize,
+    pub row_pitch: usize,
+    pub slice_pitch: usize,
+    pub level_extent: usize,
+    pub level_depth: usize,
+    pub archetype_drawable: usize,
+    pub alloc_aligned: usize,
+    pub free: usize,
 }
 
-/// Title global variables read by the mip-handle replacements (RVAs).
+/// Title globals read or written by the replacements, by RVA.
 #[derive(Debug, Clone, Copy)]
 pub struct Globals {
     pub classes: usize,
@@ -75,6 +134,12 @@ pub struct Globals {
     pub readback_table: usize,
     pub readback_hash: u64,
     pub tls_index: usize,
+    pub loaded_vtable: usize,
+    pub view_params_all: usize,
+    pub virtual_free: usize,
+    pub view_layouts: usize,
+    pub layout_vtable: usize,
+    pub default_view: usize,
     pub files: usize,
 }
 
@@ -130,6 +195,121 @@ const MIPS: &[Mips] = &[Mips {
         entry: &[0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53],
         rip_relative: &[],
     },
+    init_loaded: Function {
+        rva: 0x32_5090,
+        entry: &[0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x78],
+        rip_relative: &[],
+    },
+    release: Function {
+        rva: 0x4FB_0460,
+        entry: &[0x56, 0x48, 0x83, 0xEC, 0x40],
+        rip_relative: &[],
+    },
+    fills: [
+        ViewFill {
+            function: Function {
+                rva: 0xB_4670,
+                entry: &[0x48, 0x83, 0xEC, 0x28, 0x48, 0x83, 0x3D, 0x94, 0xBD, 0xE1, 0x07, 0x00],
+                rip_relative: &[],
+            },
+            view: 0x7ED_0408,
+            texture: ViewTexture::Global(0x7C8_4470),
+            layout: ViewLayout::Fixed(8),
+        },
+        ViewFill {
+            function: Function {
+                rva: 0xB_46E0,
+                entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
+                rip_relative: &[],
+            },
+            view: 0x7EC_8948,
+            texture: ViewTexture::Getter { call: 0x5CD_6EE0, thrice: true },
+            layout: ViewLayout::Fixed(0),
+        },
+        ViewFill {
+            function: Function {
+                rva: 0xB_4760,
+                entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
+                rip_relative: &[],
+            },
+            view: 0x7ED_03C8,
+            texture: ViewTexture::Getter { call: 0x504_3E10, thrice: true },
+            layout: ViewLayout::Fixed(2),
+        },
+        ViewFill {
+            function: Function {
+                rva: 0x1F_2960,
+                entry: &[0x56, 0x48, 0x83, 0xEC, 0x20],
+                rip_relative: &[],
+            },
+            view: 0x7EC_EB48,
+            texture: ViewTexture::Getter { call: 0x504_3D40, thrice: true },
+            layout: ViewLayout::Fixed(3),
+        },
+        ViewFill {
+            function: Function {
+                rva: 0x2D_EC90,
+                entry: &[0x48, 0x83, 0xEC, 0x28, 0x48, 0x83, 0x3D, 0x94, 0x17, 0xBF, 0x07, 0x00],
+                rip_relative: &[],
+            },
+            view: 0x7ED_0428,
+            texture: ViewTexture::Global(0x7C8_4480),
+            layout: ViewLayout::Fixed(9),
+        },
+        ViewFill {
+            function: Function {
+                rva: 0x2E7_8200,
+                entry: &[0x48, 0x83, 0xEC, 0x28, 0x48, 0x83, 0x3D, 0xC4, 0x1F, 0x05, 0x05, 0x00],
+                rip_relative: &[],
+            },
+            view: 0x7EC_A1C8,
+            texture: ViewTexture::Getter { call: 0x504_3D70, thrice: false },
+            layout: ViewLayout::ByHeight { height: 2112, at: 0, otherwise: 5 },
+        },
+        ViewFill {
+            function: Function {
+                rva: 0x2E7_82A0,
+                entry: &[0x48, 0x83, 0xEC, 0x28, 0x48, 0x83, 0x3D, 0xA4, 0x37, 0x05, 0x05, 0x00],
+                rip_relative: &[],
+            },
+            view: 0x7EC_BA48,
+            texture: ViewTexture::Getter { call: 0x504_3CE0, thrice: false },
+            layout: ViewLayout::ByHeight { height: 2112, at: 1, otherwise: 6 },
+        },
+        ViewFill {
+            function: Function {
+                rva: 0x2E7_8340,
+                entry: &[0x48, 0x83, 0xEC, 0x28, 0x48, 0x83, 0x3D, 0xA4, 0x80, 0x05, 0x05, 0x00],
+                rip_relative: &[],
+            },
+            view: 0x7ED_03E8,
+            texture: ViewTexture::Getter { call: 0x504_3D10, thrice: false },
+            layout: ViewLayout::ByHeight { height: 1056, at: 4, otherwise: 7 },
+        },
+    ],
+    bc_level0: Function {
+        rva: 0x56E_1990,
+        entry: &[0x56, 0x57, 0x48, 0x83, 0xEC, 0x28],
+        rip_relative: &[],
+    },
+    wind_levels: Function {
+        rva: 0x97_82F0,
+        entry: &[0x41, 0x57, 0x41, 0x56, 0x56],
+        rip_relative: &[],
+    },
+    rows_from_memory: Function {
+        rva: 0x404_D770,
+        entry: &[0x55, 0x41, 0x57, 0x41, 0x56],
+        rip_relative: &[],
+    },
+    ramp_address: CallSite {
+        rva: 0x77_A75D,
+        bytes: [0xE8, 0xDE, 0x81, 0x85, 0x04],
+    },
+    ramp_layout: CallSite {
+        rva: 0x77_A876,
+        bytes: [0xE8, 0x45, 0xF3, 0x1F, 0x00],
+    },
     calls: Calls {
         pool_release: 0x221_C130,
         round_size: 0x4FD_2840,
@@ -160,6 +340,26 @@ const MIPS: &[Mips] = &[Mips {
         bits_per_element: 0x4D9_F3C0,
         linear_offset: 0x248_4B50,
         tls_init: 0x55D_B994,
+        place_base: 0x4EC_5580,
+        needs_state_track: 0x4EC_5500,
+        alloc_state_track: 0x48_D790,
+        plain_size: 0x97_9820,
+        create_resource: 0x193_DE10,
+        view_init: 0x4EC_5540,
+        view_params_clamp: 0x54D_BDA0,
+        cpu_address_of: 0x4FD_2940,
+        release_parts: 0x4FB_0540,
+        readback_sync_level: 0x97_9590,
+        new16: 0x4F9_7130,
+        item_free_source: 0x97_9E00,
+        array_reserve: 0x579_1040,
+        row_pitch: 0x16F_7250,
+        slice_pitch: 0x16F_7280,
+        level_extent: 0x515_1F10,
+        level_depth: 0x97_9900,
+        archetype_drawable: 0x4E9_1330,
+        alloc_aligned: 0x4D9_C140,
+        free: 0x4D9_C130,
     },
     globals: Globals {
         classes: 0x9C3_E1D0,
@@ -175,11 +375,17 @@ const MIPS: &[Mips] = &[Mips {
         readback_table: 0x8D4_2B60,
         readback_hash: 0xC4A9_C59F_29BB_24DD,
         tls_index: 0x6E0_8B2C,
+        loaded_vtable: 0x61E_0370,
+        view_params_all: 0x615_C120,
+        virtual_free: 0x679_3A70,
+        view_layouts: 0x7EC_88A0,
+        layout_vtable: 0x61E_CEF0,
+        default_view: 0x999_E9E0,
         files: 0x929_CF20,
     },
 }];
 
-/// Returns the mip-streaming hook table for `blake3_hex`, if supported.
+/// Returns the mip-streaming replacement table for `blake3_hex`, if known.
 pub fn mips(blake3_hex: &str) -> Option<&'static Mips> {
     MIPS.iter().find(|m| m.blake3.eq_ignore_ascii_case(blake3_hex))
 }

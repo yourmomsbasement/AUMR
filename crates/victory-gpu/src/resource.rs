@@ -1208,12 +1208,20 @@ enum Backing {
     },
     /// Memory the title mapped itself, at this address.
     Address(*mut u8),
+    /// A loaded-texture handle (`crate::mips::hand_out_loaded`).
+    #[cfg(windows)]
+    Handle(u64),
 }
 
 impl Drop for Backing {
     fn drop(&mut self) {
-        if let Backing::Placed { heap, .. } = *self {
-            heap_release(heap);
+        match *self {
+            Backing::Placed { heap, .. } => {
+                let _ = heap_release(heap);
+            }
+            #[cfg(windows)]
+            Backing::Handle(handle) => crate::mips::object_gone(handle),
+            _ => {}
         }
     }
 }
@@ -1270,6 +1278,28 @@ pub(crate) struct HostTexture {
     /// `references(&texture) == 1` (no `ListView` holds it), so `Drop` can
     /// skip bumping `LIST_VIEWS_EPOCH`.
     evicted: std::sync::atomic::AtomicBool,
+}
+
+#[cfg(windows)]
+impl HostTexture {
+    /// Wraps a loaded-texture handle's `Hosted` GPU texture in its resting state.
+    pub(crate) fn at_handle(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u32) -> Self {
+        let flags = unsafe { texture.GetDesc().Flags.0 as u32 };
+        Self {
+            texture,
+            state: std::sync::atomic::AtomicU32::new(state),
+            bytes: 0,
+            filled: false,
+            tiled: None,
+            base: 0,
+            serial: SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1,
+            grown: std::sync::atomic::AtomicBool::new(false),
+            holds: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            ahead: std::sync::atomic::AtomicU8::new(0),
+            flags,
+            evicted: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
 }
 
 /// What a host copy was filled with last: the first level of it and the
@@ -1647,7 +1677,15 @@ fn fills(desc: &ResourceDesc) -> bool {
 /// Whether the title fills texture `this` itself ([`fills`]).
 #[cfg(windows)]
 pub(crate) fn title_fills(this: This) -> bool {
-    !this.is_null() && fills(&resource(this).desc)
+    if this.is_null() {
+        return false;
+    }
+    let r = resource(this);
+    #[cfg(windows)]
+    if matches!(r.backing, Backing::Handle(_)) {
+        return false;
+    }
+    fills(&r.desc)
 }
 
 /// Whether `this` is a texture whose host copy is not made yet (and may
@@ -3014,6 +3052,8 @@ impl Resource {
                     .add(offset as usize)
             },
             Backing::Address(at) => at,
+            #[cfg(windows)]
+            Backing::Handle(handle) => handle as *mut u8,
         }
     }
 }
@@ -3326,6 +3366,10 @@ pub(crate) extern "system" fn create_at_address(
     if address == 0 {
         return E_INVALIDARG;
     }
+    #[cfg(windows)]
+    if crate::mips::is_handle(address) {
+        return at_handle(address, desc, layout, clear, iid, out);
+    }
     tracing::debug!(
         address = format_args!("{address:#x}"),
         dimension = desc.dimension,
@@ -3351,6 +3395,59 @@ pub(crate) extern "system" fn create_at_address(
         iid,
         out,
     )
+}
+
+#[cfg(windows)]
+fn at_handle(
+    handle: u64,
+    desc: ResourceDesc,
+    layout: u32,
+    clear: *const c_void,
+    iid: *const Iid,
+    out: *mut This,
+) -> HRESULT {
+    // SAFETY: 56 bytes in the console `ResourceDesc` layout.
+    let words = unsafe { std::ptr::from_ref(&desc).cast::<[u32; 14]>().read_unaligned() };
+    let (texture, rest) = match crate::mips::object_asked(handle, &words, layout) {
+        crate::mips::AtHandle::Mip => {
+            if !out.is_null() {
+                // SAFETY: title's output pointer.
+                unsafe { out.write(std::ptr::null()) };
+            }
+            return S_OK;
+        }
+        crate::mips::AtHandle::Refused => return E_OUTOFMEMORY,
+        crate::mips::AtHandle::Loaded(texture, rest) => (texture, rest),
+    };
+    const COMMON: u32 = 0;
+    const DEFAULT: HeapProperties = HeapProperties {
+        kind: 1,
+        cpu_pages: 0,
+        pool: 0,
+        creation_nodes: 1,
+        visible_nodes: 1,
+    };
+    let host_tex = std::sync::Arc::new(HostTexture::at_handle(texture, rest));
+    let resource = Box::new(Resource {
+        object: Object::new(&RESOURCE_FUNCTIONS),
+        desc,
+        heap: DEFAULT,
+        heap_flags: 0,
+        backing: Backing::Handle(handle),
+        host: Hosted {
+            made: std::sync::RwLock::new(Some((host_tex, None))),
+            state: COMMON,
+            // SAFETY: clear value is either null or 5 words.
+            clear: (!clear.is_null()).then(|| unsafe { clear.cast::<[u32; 5]>().read_unaligned() }),
+            used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
+            refused: std::sync::atomic::AtomicBool::new(false),
+            gone: std::sync::atomic::AtomicBool::new(false),
+            placed: std::sync::atomic::AtomicBool::new(false),
+            wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
+            grown: std::sync::atomic::AtomicBool::new(false),
+        },
+    });
+    object::hand_out(RESOURCE, resource, iid, &RESOURCE_IIDS, out)
 }
 
 /// Textures the title placed in its own memory and views without a
@@ -3652,6 +3749,10 @@ extern "system" fn resource_release(this: This) -> u32 {
 /// Memory is always mapped (subresources are not told apart yet); a null
 /// `out` only asks for residency.
 extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *mut u8) -> HRESULT {
+    #[cfg(windows)]
+    if let Backing::Handle(handle) = resource(this).backing {
+        crate::mips::object_mapped(handle);
+    }
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a pointer.
         unsafe { out.write(resource(this).data()) };
@@ -3735,6 +3836,8 @@ extern "system" fn gpu_address(this: This) -> u64 {
             Backing::Committed(ref m) => format!("committed, attributes {:?}", m.attributes),
             Backing::Placed { offset, .. } => format!("placed in a heap at {offset:#x}"),
             Backing::Address(_) => "at a title address".into(),
+            #[cfg(windows)]
+            Backing::Handle(_) => "at a loaded handle".into(),
         };
         ONCE[usize::from(r.desc.dimension == BUFFER)].call_once(|| {
             tracing::warn!(address = format_args!("{at:#x}"), backing, desc = ?r.desc, "a GPU address above 40 bits")

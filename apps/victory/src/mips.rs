@@ -337,9 +337,14 @@ enum Warn {
     ViewOfHandle,
     Reader,
     ReaderImage,
+    LoadedMemory,
+    LoadedImage,
+    ViewLayout,
+    RampTexture,
+    LoadedCopy,
 }
 
-static WARNED: [AtomicBool; 6] = [const { AtomicBool::new(false) }; 6];
+static WARNED: [AtomicBool; 11] = [const { AtomicBool::new(false) }; 11];
 
 fn warn(kind: Warn, what: impl FnOnce() -> String) {
     if !WARNED[kind as usize].swap(true, Ordering::Relaxed) {
@@ -1248,9 +1253,764 @@ fn finish_readback(t: &At, item: usize) {
     }
 }
 
-/// Replaces the 10 streamed mip-handling functions in the mapped image at `base`
-/// atomically (all verified before any jump is written). Gated by `VICTORY_MIPS`
-/// (default on; `=0` disables).
+extern "system" fn init_loaded(texture: u64, map: u64) -> u64 {
+    let t = at();
+    let c = &t.m.calls;
+    let tex = texture as usize;
+    // SAFETY: title texture being placed, its map, and helper calls.
+    unsafe {
+        t.call2(c.place_base, texture, map);
+        put::<usize>(tex, t.g(t.m.globals.loaded_vtable));
+        let bind = get::<u16>(tex + 0xE);
+        if t.call1(c.needs_state_track, u64::from(bind)) as u8 != 0 {
+            let slices = if get::<u8>(tex + 0x3E) != 3 {
+                u32::from(get::<u16>(tex + 0x3C))
+            } else {
+                1
+            };
+            t.call4(
+                c.alloc_state_track,
+                texture,
+                u64::from(get::<u8>(tex + 0x42)),
+                u64::from(slices),
+                u64::from(bind),
+            );
+        }
+        let size = (u32::from(get::<u16>(tex + 0xC)) & 0xFFF).wrapping_mul(get::<u32>(tex + 8));
+        let plain = || t.call1(c.plain_size, (tex + 0x38) as u64) as u32;
+        if size < plain() {
+            let mut levels = get::<u8>(tex + 0x42).wrapping_sub(1);
+            loop {
+                put::<u8>(tex + 0x42, levels);
+                if levels < 2 {
+                    break;
+                }
+                let bytes = plain();
+                levels = levels.wrapping_sub(1);
+                if size >= bytes {
+                    break;
+                }
+            }
+        }
+        let mem = get::<u64>(tex + 0x18);
+        let handle = if mem == 0 || layer::is_handle(mem) {
+            warn(Warn::LoadedMemory, || {
+                format!("loaded texture {tex:#x} placed with memory {mem:#x}")
+            });
+            None
+        } else {
+            let mut desc = Block::<56>::new();
+            t.d3d_desc(&mut desc, tex + 0x38, bind);
+            Some(layer::hand_out_loaded(&layer::Loaded {
+                texture: tex,
+                desc: std::array::from_fn(|i| desc.get32(4 * i)),
+                memory: mem as usize,
+                size: u64::from(size),
+            }))
+        };
+        let mut placement = Block::<48>::new();
+        placement.u64(0x10, handle.unwrap_or(mem));
+        placement.u64(0x18, u64::from(size));
+        let created = t.call4(c.create_resource, texture, placement.at() as u64, 0, 0) as u8 != 0;
+        if let Some(h) = handle {
+            layer::field_names(h, get::<u64>(tex + 0x18) == h);
+        }
+        if !created {
+            unreached("create_resource failed for loaded texture");
+        }
+        t.call1(c.view_init, get::<u64>(tex + 0x28));
+        let srv = get::<usize>(tex + 0x28);
+        let (array, flags13) = (get::<u16>(tex + 0x3C), get::<i8>(tex + 0x45));
+        let (dimension, kind) = match get::<u8>(tex + 0x3E) {
+            0 => (0u8, if array <= 1 && flags13 >= 0 { 0x20u8 } else { 0x30 }),
+            1 if get::<u8>(tex + 0x41) != 0 => (1, if array <= 1 && flags13 >= 0 { 0x50 } else { 0x70 }),
+            1 => (1, if array <= 1 && flags13 >= 0 { 0x40 } else { 0x60 }),
+            2 => (2, if array <= 6 && flags13 >= 0 { 0x80 } else { 0x90 }),
+            3 => (3, 0xA0),
+            _ => (4, 0x10),
+        };
+        put::<usize>(srv + 8, tex);
+        put::<u8>(srv + 0x10, kind | dimension);
+        put::<u32>(srv + 0x12, u32::MAX);
+        put::<u16>(srv + 0x16, u16::MAX);
+        let mut params = Block::<32>::new();
+        params.copy16(4, t.g(t.m.globals.view_params_all));
+        params.u64(0x14, 0);
+        params.u32(0, u32::from(get::<u16>(tex + 0x4C)));
+        let mut packed = Block::<16>::new();
+        t.call3(c.view_params_clamp, texture, packed.at_mut() as u64, params.at_mut() as u64);
+        if write_view(srv as u64, texture, params.at() as u64) as u8 == 0 {
+            unreached("write_view failed for loaded texture");
+        }
+    }
+    texture
+}
+
+extern "system" fn release(texture: u64) -> u64 {
+    let t = at();
+    let c = &t.m.calls;
+    let tex = texture as usize;
+    // SAFETY: title texture object and attribute list.
+    unsafe {
+        let mem = get::<u64>(tex + 0x18);
+        if get::<u8>(tex + 0x44) & 0x40 != 0 && mem != 0 {
+            unreached("release of texture with flag 0x40 and memory");
+        }
+        let mut parts = Block::<32>::new();
+        parts.u64(0, get::<u64>(tex + 0x20));
+        let mut flags = get::<u16>(tex + 0x10);
+        let address = if flags & 4 != 0 {
+            let addr = gpu_address(texture);
+            flags = get::<u16>(tex + 0x10);
+            addr
+        } else {
+            0
+        };
+        parts.u64(8, address);
+        parts.u32(0x10, get::<u32>(tex + 0x14));
+        parts.0[0x14] = (flags & 3) as u8;
+        parts.0[0x15] = ((flags >> 6) & 1) as u8;
+        if get::<u8>(tex + 0xE) & 0x40 != 0 {
+            let private = flags & 4 != 0 || {
+                let mut node = get::<u64>(tex + 0x30);
+                let mut priv_flag = true;
+                while node != 0 {
+                    let word = get::<u64>(node as usize);
+                    if word & 7 == 2 {
+                        priv_flag = get::<u8>(node as usize + 0x11) == 0xFF;
+                        break;
+                    }
+                    node = word & !7;
+                }
+                priv_flag
+            };
+            if private && get::<u8>(tex + 0x45) & 4 != 0 {
+                let at_addr = t.call2(c.cpu_address_of, mem, get::<u64>(tex + 0x20));
+                let vfree: extern "system" fn(u64, u64, u32) -> i32 =
+                    std::mem::transmute(get::<usize>(t.g(t.m.globals.virtual_free)));
+                vfree(at_addr, 0, 0x8000);
+            }
+        }
+        t.call1(c.release_parts, parts.at() as u64);
+        put::<u64>(tex + 0x20, 0);
+        if layer::is_loaded(mem) {
+            layer::field_names(mem, false);
+            RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner()).remove(&mem);
+            ROWS_MEMORY.write().unwrap_or_else(|e| e.into_inner()).remove(&mem);
+        }
+    }
+    0
+}
+
+fn loaded_handle(texture: usize) -> Option<u64> {
+    if texture == 0 {
+        return None;
+    }
+    let addr = texture_address(texture);
+    layer::is_loaded(addr).then_some(addr)
+}
+
+fn block_format(format: u8) -> bool {
+    format.wrapping_sub(70) < 15 || format.wrapping_sub(94) < 6 || format.wrapping_sub(121) < 4
+}
+
+#[derive(Clone, Copy)]
+struct Measures {
+    row: u32,
+    slice: u32,
+    rows: u32,
+    depth: u32,
+}
+
+unsafe fn lay_out(image: &layer::CpuImage, m: Measures, to: *mut u8, len: usize, what: &str) {
+    let slice = image.row_bytes as usize * image.rows as usize;
+    let slices = if slice != 0 { image.bytes.len() / slice } else { 0 };
+    if image.row_bytes != m.row || image.rows != m.rows || slices < m.depth as usize {
+        warn(Warn::LoadedImage, || {
+            format!(
+                "{what}: image {}x{} ({slices} slices) vs layout {}x{} ({} slices)",
+                image.row_bytes, image.rows, m.row, m.rows, m.depth
+            )
+        });
+    }
+    let copy = image.row_bytes.min(m.row) as usize;
+    for z in 0..(m.depth as usize).min(slices) {
+        for y in 0..m.rows.min(image.rows) as usize {
+            let from = z * slice + y * image.row_bytes as usize;
+            let at_off = z * m.slice as usize + y * m.row as usize;
+            if at_off + copy <= len
+                && let Some(bytes) = image.bytes.get(from..from + copy)
+            {
+                // SAFETY: caller guarantees `to` is writable for `len` bytes.
+                unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), to.add(at_off), copy) };
+            }
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[repr(C)]
+struct PlainLayout {
+    vtable: &'static LayoutVtable,
+    computer: u64,
+    tiled_row: u32,
+    level: u32,
+    subresource: u32,
+    slice_index: u32,
+    row: u32,
+    slice: u32,
+    rows: u32,
+    depth: u32,
+    bytes_per_element: u32,
+    pad: u32,
+    size: u64,
+    slice_size: u64,
+    element: u32,
+}
+
+const _: () = assert!(std::mem::offset_of!(PlainLayout, row) == 32);
+const _: () = assert!(std::mem::offset_of!(PlainLayout, bytes_per_element) == 48);
+const _: () = assert!(std::mem::offset_of!(PlainLayout, slice_size) == 64);
+const _: () = assert!(std::mem::offset_of!(PlainLayout, element) == 72);
+
+impl PlainLayout {
+    fn measures(&self) -> Measures {
+        Measures {
+            row: self.row,
+            slice: self.slice,
+            rows: self.rows,
+            depth: self.depth,
+        }
+    }
+}
+
+#[allow(dead_code)]
+#[repr(C)]
+struct LayoutVtable {
+    destroy: extern "system" fn(*mut PlainLayout, u32) -> *mut PlainLayout,
+    bytes_per_element: extern "system" fn(*const PlainLayout) -> u32,
+    texel_offset: extern "system" fn(*const PlainLayout, u32, u32, u32, u32) -> u64,
+    linear_offset: extern "system" fn(*const PlainLayout, u32, u32, u32) -> u32,
+    tile_copy: extern "system" fn(*const PlainLayout, *mut u8, *const u8) -> u8,
+    detile_copy: extern "system" fn(*const PlainLayout, *mut u8, *const u8) -> u8,
+    slice_size: extern "system" fn(*const PlainLayout) -> u64,
+    plain_size: extern "system" fn(*const PlainLayout) -> u32,
+}
+
+static LAYOUT_VTABLE: LayoutVtable = LayoutVtable {
+    destroy: layout_destroy,
+    bytes_per_element: layout_bytes_per_element,
+    texel_offset: layout_texel_offset,
+    linear_offset: layout_linear_offset,
+    tile_copy: layout_copy,
+    detile_copy: layout_copy,
+    slice_size: layout_slice_size,
+    plain_size: layout_plain_size,
+};
+
+extern "system" fn layout_destroy(layout: *mut PlainLayout, _delete: u32) -> *mut PlainLayout {
+    layout
+}
+
+extern "system" fn layout_bytes_per_element(layout: *const PlainLayout) -> u32 {
+    // SAFETY: our leaked `PlainLayout`.
+    unsafe { (*layout).bytes_per_element }
+}
+
+extern "system" fn layout_texel_offset(layout: *const PlainLayout, x: u32, y: u32, z: u32, _sample: u32) -> u64 {
+    // SAFETY: our leaked `PlainLayout`.
+    let l = unsafe { &*layout };
+    let z = if l.slice_index != 0 { l.slice_index } else { z };
+    u64::from(x) * u64::from(l.element) + u64::from(y) * u64::from(l.row) + u64::from(z) * u64::from(l.slice)
+}
+
+extern "system" fn layout_linear_offset(layout: *const PlainLayout, x: u32, y: u32, z: u32) -> u32 {
+    // SAFETY: our leaked `PlainLayout`.
+    let l = unsafe { &*layout };
+    l.bytes_per_element
+        .wrapping_mul(x)
+        .wrapping_add(l.row.wrapping_mul(y))
+        .wrapping_add(l.slice.wrapping_mul(z))
+}
+
+extern "system" fn layout_copy(layout: *const PlainLayout, to: *mut u8, from: *const u8) -> u8 {
+    // SAFETY: our leaked `PlainLayout`; caller passes plain-sized buffers.
+    unsafe {
+        let bytes = (*layout).slice as usize * (*layout).depth as usize;
+        if to as *const u8 != from && bytes != 0 {
+            std::ptr::copy_nonoverlapping(from, to, bytes);
+        }
+    }
+    1
+}
+
+extern "system" fn layout_slice_size(layout: *const PlainLayout) -> u64 {
+    // SAFETY: our leaked `PlainLayout`.
+    unsafe { (*layout).slice_size }
+}
+
+extern "system" fn layout_plain_size(layout: *const PlainLayout) -> u32 {
+    // SAFETY: our leaked `PlainLayout`.
+    unsafe { (*layout).slice.wrapping_mul((*layout).depth) }
+}
+
+unsafe fn plain_layout(block: usize) -> usize {
+    let t = at();
+    let c = &t.m.calls;
+    // SAFETY: caller guarantees `block` is readable for 24 bytes.
+    let layout = unsafe {
+        let format = get::<u8>(block + 7);
+        let level = get::<u32>(block + 16);
+        let slice_index = get::<u32>(block + 20);
+        let shift = if block_format(format) { 2 } else { 0 };
+        let bits = t.call1(c.bits_per_element, u64::from(format)) as u32;
+        let (fmt64, lvl64) = (u64::from(format), u64::from(level));
+        let row = (t.call3(c.row_pitch, u64::from(get::<u16>(block)), fmt64, lvl64) as u32) << shift;
+        let slice = t.call2(c.slice_pitch, block as u64, lvl64) as u32;
+        let rows = (t.call3(c.level_extent, u64::from(get::<u16>(block + 2)), fmt64, lvl64) as u32) >> shift;
+        let depth = t.call3(c.level_depth, u64::from(get::<u16>(block + 4)), u64::from(get::<u8>(block + 6)), lvl64) as u32;
+        PlainLayout {
+            vtable: &LAYOUT_VTABLE,
+            computer: 0,
+            tiled_row: row,
+            level,
+            subresource: level.wrapping_add(slice_index.wrapping_mul(u32::from(get::<u8>(block + 0xA)))),
+            slice_index: 0,
+            row,
+            slice,
+            rows,
+            depth,
+            bytes_per_element: bits >> 3,
+            pad: 0,
+            size: u64::from(slice) * u64::from(depth),
+            slice_size: u64::from(slice),
+            element: if shift != 0 { (2 * bits) & 0x1FFF_FFFE } else { bits >> 3 },
+        }
+    };
+    Box::leak(Box::new(layout)) as *mut PlainLayout as usize
+}
+
+static VIEW_IMAGES: Mutex<Vec<Box<[u8]>>> = Mutex::new(Vec::new());
+
+fn fill(index: usize) {
+    use victory_game::mips::{ViewLayout, ViewTexture};
+    let t = at();
+    let f = &t.m.fills[index];
+    let view = t.g(f.view);
+    // SAFETY: title view global, texture getter, and layout table.
+    unsafe {
+        if get::<u64>(view + 8) != 0 {
+            return;
+        }
+        let (texture, swizzle_of) = match f.texture {
+            ViewTexture::Global(at_off) => {
+                let tex = get::<usize>(t.g(at_off));
+                if tex == 0 {
+                    return;
+                }
+                (tex, tex)
+            }
+            ViewTexture::Getter { call, thrice: true } => {
+                if t.call0(call) == 0 {
+                    return;
+                }
+                let tex = t.call0(call) as usize;
+                let other = t.call0(call) as usize;
+                if tex == 0 {
+                    return;
+                }
+                (tex, other)
+            }
+            ViewTexture::Getter { call, thrice: false } => {
+                let tex = t.call0(call) as usize;
+                if tex == 0 {
+                    return;
+                }
+                (tex, tex)
+            }
+        };
+        let swizzled = usize::from(get::<u8>(swizzle_of + 0x40) == 9);
+        let (width, height) = (get::<u16>(texture + 0x38), get::<u16>(texture + 0x3A));
+        let (entry, high) = match f.layout {
+            ViewLayout::Fixed(entry) => (entry, height),
+            ViewLayout::ByHeight { height: h, at: a, otherwise } => {
+                if height == h { (a, h) } else { (otherwise, height) }
+            }
+        };
+        let title_layout = get::<usize>(t.g(t.m.globals.view_layouts) + 8 * (entry + 10 * swizzled));
+        let size = (u64::from(high) << 32) | u64::from(width);
+        let (layout, texels) = match loaded_handle(texture) {
+            Some(handle) => loaded_view(texture, handle, title_layout),
+            None => (
+                title_layout,
+                t.call2(t.m.calls.cpu_address_of, get(texture + 0x18), get(texture + 0x20)),
+            ),
+        };
+        put::<usize>(view + 24, layout);
+        put::<u64>(view + 16, size);
+        put::<u64>(view + 8, texels);
+    }
+}
+
+unsafe fn loaded_view(texture: usize, handle: u64, title_layout: usize) -> (usize, u64) {
+    // SAFETY: caller guarantees valid `texture` and optional `title_layout`.
+    unsafe {
+        let level = if title_layout != 0 {
+            get::<u32>(title_layout + 20)
+        } else {
+            warn(Warn::ViewLayout, || "CPU sampler view has no title layout; reading level 0".into());
+            0
+        };
+        let mut block = Block::<32>::new();
+        block.0[..14].copy_from_slice(&get::<[u8; 14]>(texture + 0x38));
+        block.0[14] = (get::<u16>(texture + 0x10) & 3) as u8;
+        block.u32(16, level);
+        block.u32(24, u32::from(get::<u16>(texture + 0xE)));
+        let layout = plain_layout(block.at());
+        let l = &*(layout as *const PlainLayout);
+        let Some(image) = layer::level_image(handle, level) else {
+            unreached("CPU sampler view loaded handle has no plain image");
+        };
+        let mut plain = vec![0u8; l.size as usize].into_boxed_slice();
+        lay_out(&image, l.measures(), plain.as_mut_ptr(), plain.len(), "CPU sampler view");
+        let texels = plain.as_ptr() as u64;
+        VIEW_IMAGES.lock().unwrap_or_else(|e| e.into_inner()).push(plain);
+        (layout, texels)
+    }
+}
+
+static RAMP_IMAGES: LazyLock<std::sync::RwLock<HashMap<u64, Box<[u8]>>>> = LazyLock::new(Default::default);
+const RAMP_FORMAT: u64 = 0x1C;
+
+extern "system" fn ramp_address(mem: u64, resource: u64) -> u64 {
+    let t = at();
+    let handle = if resource != 0 {
+        // SAFETY: title resource object vtable +0x58.
+        unsafe {
+            let address: extern "system" fn(u64) -> u64 =
+                std::mem::transmute(get::<usize>(get::<usize>(resource as usize) + 0x58));
+            address(resource)
+        }
+    } else {
+        mem
+    };
+    if !layer::is_loaded(handle) {
+        warn(Warn::RampTexture, || {
+            format!("ramp texture (mem {mem:#x}, res {resource:#x}) has no loaded handle")
+        });
+        // SAFETY: title helper.
+        return unsafe { t.call2(t.m.calls.cpu_address_of, mem, resource) };
+    }
+    if let Some(image) = RAMP_IMAGES.read().unwrap_or_else(|e| e.into_inner()).get(&handle) {
+        return image.as_ptr() as u64;
+    }
+    let Some(image) = layer::level_image(handle, 0) else {
+        warn(Warn::RampTexture, || format!("ramp loaded handle {handle:#x} has no image"));
+        return 0;
+    };
+    // SAFETY: title row pitch helper.
+    let row = unsafe { t.call3(t.m.calls.row_pitch, u64::from(image.width), RAMP_FORMAT, 0) as u32 };
+    let m = Measures {
+        row,
+        slice: row.wrapping_mul(image.rows),
+        rows: image.rows,
+        depth: 1,
+    };
+    let mut plain = vec![0u8; m.slice as usize].into_boxed_slice();
+    // SAFETY: `plain` is writable for `m.slice` bytes.
+    unsafe { lay_out(&image, m, plain.as_mut_ptr(), plain.len(), "ramp") };
+    let mut images = RAMP_IMAGES.write().unwrap_or_else(|e| e.into_inner());
+    images.entry(handle).or_insert(plain).as_ptr() as u64
+}
+
+extern "system" fn ramp_layout(block: u64) -> u64 {
+    // SAFETY: title ramp description block.
+    unsafe { plain_layout(block as usize) as u64 }
+}
+
+static ROWS_MEMORY: LazyLock<std::sync::RwLock<HashMap<u64, std::sync::Arc<[u8]>>>> = LazyLock::new(Default::default);
+const ROW_END: u32 = 0xFFFF_BBFF;
+
+extern "system" fn rows_from_memory(object: u64) {
+    let t = at();
+    let c = &t.m.calls;
+    let o = object as usize;
+    // SAFETY: title object, drawable, texture list, and allocator helpers.
+    unsafe {
+        let archetype = get::<u64>(o + 8);
+        if archetype == 0 {
+            return;
+        }
+        let drawable = t.call1(c.archetype_drawable, archetype) as usize;
+        if drawable == 0 {
+            return;
+        }
+        let mut list = (get::<u64>(get::<usize>(drawable + 0x10) + 0x30) & !7) as usize;
+        let had = get::<u32>(o + 0x24) as usize;
+        let rows_at = get::<usize>(o + 0x28);
+        for e in (0..had).map(|i| rows_at + 16 * i) {
+            put::<u32>(e + 4, 0);
+            let values = get::<u64>(e + 8);
+            if values != 0 {
+                t.call1(c.free, values);
+            }
+            put::<u32>(e, 0);
+            put::<u64>(e + 8, 0);
+        }
+        put::<u32>(o + 0x24, 0);
+        if list == 0 {
+            return;
+        }
+        let default = get::<u64>(t.g(t.m.globals.default_view));
+        let (tex, width) = loop {
+            let tex = get::<usize>(list);
+            if tex == 0 {
+                return;
+            }
+            list += 8;
+            if get::<u64>(tex + 0x28) != default && get::<u64>(tex + 0x18) != 0 {
+                let width = u32::from(get::<u16>(tex + 0x38));
+                if width >> (8 - (width & 7)) != 0 {
+                    break (tex, width);
+                }
+            }
+        };
+        let rows = width >> (8 - (width & 7));
+        let row_len = 0x100u32 >> (width & 7);
+        if get::<u32>(o + 0x20) < rows {
+            let room = t.call2(c.alloc_aligned, 8, u64::from(rows << 4));
+            if get::<u32>(o + 0x24) != 0 {
+                unreached("rows_from_memory: nonzero count after clear");
+            }
+            let old = get::<u64>(o + 0x28);
+            if old != 0 {
+                t.call1(c.free, old);
+            }
+            put::<u64>(o + 0x28, room);
+            put::<u32>(o + 0x20, rows);
+        }
+        let rows_at = get::<usize>(o + 0x28);
+        if rows_at == 0 {
+            unreached("rows_from_memory: null rows allocation");
+        }
+        std::ptr::write_bytes(rows_at as *mut u8, 0, 16 * rows as usize);
+        put::<u32>(o + 0x24, rows);
+        let mem = get::<u64>(tex + 0x18);
+        let placed = if layer::is_loaded(mem) {
+            Some(rows_memory(mem, 4 * rows as usize * row_len as usize))
+        } else if layer::is_handle(mem) {
+            unreached("rows_from_memory: non-loaded mip handle");
+        } else {
+            None
+        };
+        let mut values = Vec::with_capacity(row_len as usize);
+        for row in 0..rows {
+            let at_off = (u64::from((0x100u32 >> (get::<u8>(tex + 0x38) & 7)).wrapping_mul(row)) << 2) as usize;
+            values.clear();
+            for i in 0..row_len as usize {
+                let value = match &placed {
+                    Some(bytes) => match bytes.get(at_off + 4 * i..at_off + 4 * i + 4) {
+                        Some(b) => u32::from_le_bytes([b[0], b[1], b[2], b[3]]),
+                        None => unreached("rows_from_memory: out of bounds"),
+                    },
+                    None => get::<u32>(get::<usize>(tex + 0x18) + at_off + 4 * i),
+                };
+                if value == ROW_END {
+                    break;
+                }
+                values.push(value);
+            }
+            let count = values.len() as u32;
+            let kept = if count == 0 {
+                0
+            } else {
+                let kept = t.call2(c.alloc_aligned, 4, u64::from(count) << 2);
+                if kept == 0 {
+                    unreached("rows_from_memory: null value allocation");
+                }
+                std::ptr::copy_nonoverlapping(values.as_ptr(), kept as *mut u32, count as usize);
+                kept
+            };
+            let e = get::<usize>(o + 0x28) + 16 * row as usize;
+            put::<u32>(e + 4, 0);
+            let old = get::<u64>(e + 8);
+            if old != 0 {
+                t.call1(c.free, old);
+            }
+            put::<u32>(e, count);
+            put::<u32>(e + 4, count);
+            put::<u64>(e + 8, kept);
+        }
+    }
+}
+
+fn rows_memory(handle: u64, len: usize) -> std::sync::Arc<[u8]> {
+    if let Some(bytes) = ROWS_MEMORY.read().unwrap_or_else(|e| e.into_inner()).get(&handle)
+        && bytes.len() >= len
+    {
+        return bytes.clone();
+    }
+    let Some(bytes) = layer::memory_start(handle, len) else {
+        unreached("rows_memory: loaded handle memory could not be rebuilt");
+    };
+    let bytes: std::sync::Arc<[u8]> = bytes.into();
+    ROWS_MEMORY
+        .write()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(handle, bytes.clone());
+    bytes
+}
+
+extern "system" fn fill0() -> u64 { fill(0); 0 }
+extern "system" fn fill1() -> u64 { fill(1); 0 }
+extern "system" fn fill2() -> u64 { fill(2); 0 }
+extern "system" fn fill3() -> u64 { fill(3); 0 }
+extern "system" fn fill4() -> u64 { fill(4); 0 }
+extern "system" fn fill5() -> u64 { fill(5); 0 }
+extern "system" fn fill6() -> u64 { fill(6); 0 }
+extern "system" fn fill7() -> u64 { fill(7); 0 }
+
+const FILLS: [(&str, extern "system" fn() -> u64); 8] = [
+    ("fill0", fill0),
+    ("fill1", fill1),
+    ("fill2", fill2),
+    ("fill3", fill3),
+    ("fill4", fill4),
+    ("fill5", fill5),
+    ("fill6", fill6),
+    ("fill7", fill7),
+];
+
+fn readback_sync_item(t: &At, texture: u64, level: u32, copy_out: bool) -> usize {
+    // SAFETY: title sync level readback helper.
+    unsafe { t.call3(t.m.calls.readback_sync_level, texture, u64::from(level), u64::from(copy_out)) as usize }
+}
+
+unsafe fn give_image(t: &At, item: usize, handle: u64) {
+    let c = &t.m.calls;
+    // SAFETY: caller guarantees valid readback `item` for `handle`.
+    unsafe {
+        if get::<u64>(item + 0x50) != 0 {
+            warn(Warn::LoadedCopy, || format!("readback item {item:#x} of loaded {handle:#x} has GPU dest"));
+        }
+        let layout = get::<usize>(item + 0x38);
+        if layout == 0 || get::<usize>(layout) != t.g(t.m.globals.layout_vtable) {
+            unreached("give_image: missing title layout");
+        }
+        let plain_size: extern "system" fn(usize) -> u32 =
+            std::mem::transmute(get::<usize>(get::<usize>(layout) + 56));
+        let size = plain_size(layout);
+        put::<u32>(item + 0x24, size);
+        let to = t.call1(c.new16, u64::from(size)) as usize;
+        if to == 0 {
+            unreached("give_image: new16 returned null");
+        }
+        let level = get::<u32>(item + 0x40);
+        let Some(image) = layer::level_image(handle, level) else {
+            unreached("give_image: loaded handle has no level image");
+        };
+        let measures = Measures {
+            row: get::<u32>(layout + 32),
+            slice: get::<u32>(layout + 36),
+            rows: get::<u32>(layout + 40),
+            depth: get::<u32>(layout + 44),
+        };
+        lay_out(&image, measures, to as *mut u8, size as usize, "readback item");
+        t.call1(c.item_free_source, item as u64);
+        put::<u64>(item + 0x18, to as u64);
+        let mut bytes = get::<u32>(item + 0x24);
+        if bytes == 0 {
+            bytes = t.call1(c.plain_size, (item + 8) as u64) as u32;
+        }
+        put::<u32>(item + 0x24, bytes);
+        put::<u8>(item + 0x4A, 1);
+        put::<u8>(item + 0x49, 1);
+    }
+}
+
+extern "system" fn bc_level0(texture: u64) -> u64 {
+    let t = at();
+    let tex = texture as usize;
+    // SAFETY: title texture and block cache allocation.
+    unsafe {
+        let cache = t.call1(t.m.calls.new16, 0x4508) as usize;
+        let handle = loaded_handle(tex);
+        let item = readback_sync_item(t, texture, 0, handle.is_none());
+        if let Some(h) = handle
+            && item != 0
+        {
+            give_image(t, item, h);
+        }
+        put::<u64>(cache, item as u64);
+        if !block_format(get::<u8>(tex + 0x3F)) {
+            unreached("bc_level0: non-block format");
+        }
+        std::ptr::write_bytes((cache + 0x4008) as *mut u8, 0xFF, 0x400);
+        std::ptr::write_bytes((cache + 0x4408) as *mut u8, 0, 0x100);
+        cache as u64
+    }
+}
+
+extern "system" fn wind_levels(entry: u64) -> u64 {
+    let t = at();
+    let c = &t.m.calls;
+    let e = entry as usize;
+    // SAFETY: title entry, level array, and texture.
+    unsafe {
+        let texture = get::<u64>(e + 0xD0);
+        if texture == 0 || get::<u32>(e + 0xDC) != 0 {
+            return texture;
+        }
+        let mut levels = 1u32;
+        if get::<u8>(e + 0xB9) == 1 {
+            levels = u32::from(get::<u8>(texture as usize + 0x42));
+            if levels == 0 {
+                put::<u32>(e + 0xDC, 0);
+                return texture;
+            }
+        }
+        let count = if get::<u32>(e + 0xD8) >= levels {
+            0
+        } else {
+            t.call2(c.array_reserve, (e + 0xD8) as u64, u64::from(levels));
+            get::<u32>(e + 0xDC)
+        };
+        if count != levels {
+            let items = get::<usize>(e + 0xE0);
+            std::ptr::write_bytes(
+                (items + 8 * count as usize) as *mut u8,
+                0,
+                8 * levels.wrapping_sub(count) as usize,
+            );
+        }
+        put::<u32>(e + 0xDC, levels);
+        let handle = loaded_handle(texture as usize);
+        for level in 0..levels {
+            let cache = t.call1(c.new16, 0x1010) as usize;
+            if cache != 0 {
+                let item = readback_sync_item(t, get::<u64>(e + 0xD0), level, false);
+                if let Some(h) = handle
+                    && item != 0
+                {
+                    give_image(t, item, h);
+                }
+                for i in (0..0x1000).step_by(16) {
+                    put::<u32>(cache + i, u32::MAX);
+                    put::<u16>(cache + i + 12, 0);
+                    put::<u64>(cache + i + 4, 0xDEAD_BEEF_DEAD_BEEF);
+                }
+                put::<u64>(cache + 0x1008, item as u64);
+                put::<u32>(cache + 0x1000, 0x100);
+            }
+            put::<usize>(get::<usize>(e + 0xE0) + 8 * level as usize, cache);
+        }
+        get::<u64>(e + 0xE0)
+    }
+}
+
+/// Replaces the streamed mip-handle and loaded-texture functions in the mapped
+/// image at `base` atomically (all verified before any jump is written).
+/// Gated by `VICTORY_MIPS` (default on; `=0` disables).
 pub(crate) fn install(blake3_hex: &str, base: usize) {
     if !victory_hle::mips::enabled() {
         return;
@@ -1258,7 +2018,7 @@ pub(crate) fn install(blake3_hex: &str, base: usize) {
     let Some(m) = victory_game::mips::mips(blake3_hex) else {
         return;
     };
-    let replacements: [(&str, &Function, usize); 10] = [
+    let mut replacements: Vec<(&str, &Function, usize)> = vec![
         ("residency_update", &m.residency_update, residency_update as *const () as usize),
         ("release_levels", &m.release_levels, release_levels as *const () as usize),
         ("release_ready", &m.release_ready, release_ready as *const () as usize),
@@ -1269,8 +2029,20 @@ pub(crate) fn install(blake3_hex: &str, base: usize) {
         ("write_view", &m.write_view, write_view as *const () as usize),
         ("rewrite_view", &m.rewrite_view, rewrite_view as *const () as usize),
         ("readback_once", &m.readback_once, readback_once as *const () as usize),
+        ("init_loaded", &m.init_loaded, init_loaded as *const () as usize),
+        ("release", &m.release, release as *const () as usize),
+        ("bc_level0", &m.bc_level0, bc_level0 as *const () as usize),
+        ("wind_levels", &m.wind_levels, wind_levels as *const () as usize),
+        ("rows_from_memory", &m.rows_from_memory, rows_from_memory as *const () as usize),
     ];
-    // Verify all 10 prologues before patching any of them.
+    for ((name, hook), f) in FILLS.iter().zip(&m.fills) {
+        replacements.push((*name, &f.function, *hook as *const () as usize));
+    }
+    let sites = [
+        ("ramp_address", &m.ramp_address, ramp_address as *const () as usize),
+        ("ramp_layout", &m.ramp_layout, ramp_layout as *const () as usize),
+    ];
+    // Verify all prologues and call sites before patching any of them.
     for &(name, f, _) in &replacements {
         // SAFETY: `base` is the mapped title image; entry bytes lie inside it.
         let actual = unsafe { std::slice::from_raw_parts((base + f.rva) as *const u8, f.entry.len()) };
@@ -1279,7 +2051,21 @@ pub(crate) fn install(blake3_hex: &str, base: usize) {
             return;
         }
     }
+    for &(name, s, _) in &sites {
+        // SAFETY: `base` is the mapped title image; 5-byte call site lies inside it.
+        let actual = unsafe { std::slice::from_raw_parts((base + s.rva) as *const u8, 5) };
+        if actual != s.bytes {
+            eprintln!("hook           mips skipped: {name} call site at +{:#x} did not match", s.rva);
+            return;
+        }
+    }
     let _ = AT.set(At { m, base });
+    for &(name, s, hook) in &sites {
+        // SAFETY: verified above; no title code is executing yet.
+        if let Err(e) = unsafe { victory_loader::call_site(base + s.rva, &s.bytes, hook) } {
+            panic!("mips: failed to patch {name} call site at +{:#x}: {e}", s.rva);
+        }
+    }
     for &(name, f, hook) in &replacements {
         // SAFETY: verified above; no title code is executing yet.
         if let Err(e) = unsafe { victory_loader::replace(base + f.rva, f.entry, hook) } {
@@ -1287,7 +2073,8 @@ pub(crate) fn install(blake3_hex: &str, base: usize) {
         }
     }
     println!(
-        "hook           mips ({} streamed mip-handle replacements active)",
-        replacements.len()
+        "hook           mips ({} replacements + {} call sites active)",
+        replacements.len(),
+        sites.len()
     );
 }

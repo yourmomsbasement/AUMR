@@ -4761,7 +4761,10 @@ impl HostHeap {
                         self.quick_is(index, key);
                     } else {
                         if let Some(h) = &hosted {
-                            crate::mips::defer_flip(h.sent().saturating_sub(1), handle);
+                            let s = h.sent();
+                            if s > 0 {
+                                crate::mips::defer_flip(s.saturating_sub(1), handle);
+                            }
                         }
                         if shown == 0 && !self.sampler {
                             // First upload for this handle hasn't finished ahead of
