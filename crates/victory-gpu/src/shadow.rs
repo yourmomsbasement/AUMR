@@ -3560,6 +3560,14 @@ pub(crate) fn let_go_idle() {
                 victory_memory::PressureLevel::Critical => 250,
             };
             idle_ms = idle_ms.min(cap_ms);
+        } else if crate::host::window_bounds_on() {
+            let cap_ms = match crate::residency::pressure_level() {
+                victory_memory::PressureLevel::Normal => 10_000,
+                victory_memory::PressureLevel::Elevated => 5_000,
+                victory_memory::PressureLevel::High => 3_000,
+                victory_memory::PressureLevel::Critical => 2_000,
+            };
+            idle_ms = idle_ms.min(cap_ms);
         }
         let idle: Vec<(u64, u64)> = map
             .iter()
