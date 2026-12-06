@@ -163,6 +163,9 @@ pub(crate) struct Shadow {
     /// Bytes of [`BY_ADDRESS_CARD_BYTES`] this copy's card side holds (a copy
     /// [`by_address`] put in the card's own memory), given back when it goes.
     by_address_card: u64,
+    /// Single `DEFAULT`-heap card buffer fed directly by `crate::heapfeed`
+    /// (zero write-watch, zero refresh, zero copy-back).
+    fed: bool,
 }
 
 /// What a copy in the card's memory ([`cards`]) has beside the buffer
@@ -3666,6 +3669,9 @@ impl Shadow {
     /// not of memory that is not watched, nor of view memory, which the
     /// kernel would refuse (and with it the ranges asked about together).
     pub(crate) fn asked_ahead(&self) -> bool {
+        if self.fed {
+            return false;
+        }
         if xmem_hints() && self.memory_props() & memory_props::CPU_NOACCESS != 0 {
             return false;
         }
@@ -3677,6 +3683,9 @@ impl Shadow {
     /// coalesced into the submission's upfront view-memory guard pass
     /// (`VICTORY_ASK_GUARDED_ONCE`).
     pub(crate) fn is_guarded_ahead(&self) -> bool {
+        if self.fed {
+            return false;
+        }
         if xmem_hints() && self.memory_props() & memory_props::CPU_NOACCESS != 0 {
             return false;
         }
@@ -3716,13 +3725,26 @@ impl Shadow {
         shadow
     }
 
+    /// Single `DEFAULT`-heap card buffer fed directly by `crate::heapfeed`.
+    pub(crate) fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
+        let size = len.next_multiple_of(1 << 16);
+        let buffer = host()?.uav_buffer(size)?;
+        crate::host::name(&buffer, || format!("fed graphics heap {start:#x}+{len:#x}"));
+        // SAFETY: live DEFAULT-heap buffer.
+        let gpu = unsafe { buffer.GetGPUVirtualAddress() };
+        let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
+        *shadow.watched.get_mut() = NOT_WATCHED;
+        shadow.fed = true;
+        Some(shadow)
+    }
+
     /// Brings `len` bytes at `address` up to date when `list` is submitted,
     /// and keeps the copy alive until the list is reset.
     pub(crate) fn refresh(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
-        if self.place.is_some() {
-            // In place: the GPU reads title memory directly, so only keep the
-            // placed buffer/heap alive until the list resets — zero `Step::Refresh`,
-            // zero `Refreshes` flush, zero write-watch overhead.
+        if self.place.is_some() || self.fed {
+            // In place or fed directly by `crate::heapfeed`: only keep the
+            // buffer alive until the list resets — zero `Step::Refresh`,
+            // zero write-watch overhead.
             list.keep_shadow(self);
             return;
         }
@@ -3787,6 +3809,7 @@ impl Shadow {
             unfilled_pages: std::sync::atomic::AtomicUsize::new(pages as usize),
             direct: false,
             by_address_card: 0,
+            fed: false,
         }
     }
 
@@ -3807,6 +3830,10 @@ impl Shadow {
     /// before the submission (a copy per declared range and submission);
     /// a GPU-side dirty mask would save that if big ranges make it slow.
     pub(crate) fn gpu_writes(self: &Arc<Self>, list: &HostList, address: u64, len: u64) {
+        // Fed graphics heap: GPU writes stay in the single card buffer alone.
+        if self.fed {
+            return;
+        }
         // In place the shaders write title memory itself: no snapshot, no
         // compare, nothing to copy back, and no wait on its account.
         // shortcut: another host copy of the same bytes (a title buffer
@@ -4878,8 +4905,8 @@ impl Shadow {
     /// since it was last copied (all of it if the memory is not
     /// write-watched). Returns the bytes copied.
     pub(crate) fn update(&self, address: usize, len: usize) -> usize {
-        // In place: the card reads title memory itself.
-        if self.place.is_some() {
+        // In place or fed directly: the card already has the bytes.
+        if self.place.is_some() || self.fed {
             return 0;
         }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
@@ -4963,7 +4990,7 @@ impl Shadow {
     }
 
     pub(crate) fn nothing_new_in(&self, j: &crate::watch::JournalRead<'_>, address: usize, len: usize) -> bool {
-        if self.place.is_some() {
+        if self.place.is_some() || self.fed {
             return true;
         }
         if xmem_hints()
@@ -5664,7 +5691,7 @@ impl Shadow {
     /// is declared written by it, and its sends are taken.
     pub(crate) fn placed_copy(&self, address: usize, bytes: &[u8]) {
         let (from, to) = self.inside(address, bytes.len());
-        if from >= to || self.place.is_some() {
+        if from >= to || self.place.is_some() || self.fed {
             return;
         }
         let bytes = &bytes[self.start as usize + from - address..][..to - from];
@@ -6488,7 +6515,36 @@ pub(crate) fn peek(address: u64, len: u64) -> Option<Arc<Shadow>> {
     buffers_read().range(..=(address, usize::MAX)).rev().take(64).find(|(_, e)| e.end >= end).and_then(|(_, e)| e.shadow.clone())
 }
 
+fn fed_for(start: u64, len: u64, from: u64, to: u64) -> Option<Arc<Shadow>> {
+    static MAKING: Mutex<()> = Mutex::new(());
+    let _making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+    if !crate::heapfeed::feeding(start, len) {
+        return None;
+    }
+    if let Some(fed) = crate::heapfeed::holding(start, len) {
+        return Some(fed);
+    }
+    if crate::heapfeed::made() {
+        crate::heapfeed::beside(start, len);
+        return None;
+    }
+    let fed = Shadow::fed_copy(from, to - from).map(Arc::new);
+    if let Some(fed) = &fed
+        && crate::heapfeed::fill(fed)
+    {
+        return Some(fed.clone());
+    }
+    let filled = crate::heapfeed::holding(start, len);
+    if filled.is_none() {
+        crate::heapfeed::refused(start, len, "card buffer or initial upload allocation failed");
+    }
+    filled
+}
+
 fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
+    if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
+        return Some(fed.clone());
+    }
     let _kind = crate::host::waiting_for(crate::host::wait_kind::TITLE_COPY);
     let quick = quick_find();
     if quick && let Some(shadow) = found(address, len) {
@@ -6524,6 +6580,46 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         drop(map);
         return loose(address, end, len <= 1, any);
     };
+    let entry = map.get_mut(&key)?;
+    if entry.shadow.is_none() {
+        let len = entry.end - key.0;
+        // Fed graphics heap: one card buffer shared by every buffer inside the heap.
+        if crate::heapfeed::in_graphics_heap(key.0 as usize, entry.end as usize)
+            && crate::heapfeed::feeding(key.0, len)
+        {
+            // Find the widest registered buffer in `map` that covers `[key.0, key.0 + len)`
+            // so the single fed buffer spans the entire graphics heap.
+            let (from, to) = map
+                .range(..=(key.0, usize::MAX))
+                .rev()
+                .take(64)
+                .filter(|(_, e)| e.end >= key.0 + len)
+                .max_by_key(|((k, _), e)| e.end - *k)
+                .map_or((key.0, key.0 + len), |((k, _), e)| (*k, e.end));
+            drop(map);
+            if let Some(fed) = fed_for(key.0, len, from, to) {
+                let mut map = buffers();
+                if let Some(entry) = map.get_mut(&key)
+                    && entry.shadow.is_none()
+                {
+                    entry.shadow = Some(fed.clone());
+                }
+                return Some(fed);
+            }
+            let mut map = buffers();
+            if let Some(entry) = map.get(&key)
+                && let Some(shadow) = &entry.shadow
+            {
+                return Some(shadow.clone());
+            }
+            return lookup_mirrored(key, &mut map);
+        }
+        return lookup_mirrored(key, &mut map);
+    }
+    entry.shadow.clone()
+}
+
+fn lookup_mirrored(key: (u64, usize), map: &mut BTreeMap<(u64, usize), Entry>) -> Option<Arc<Shadow>> {
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
         let len = entry.end - key.0;

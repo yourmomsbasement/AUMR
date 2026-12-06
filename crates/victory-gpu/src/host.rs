@@ -5840,6 +5840,100 @@ impl Host {
         (Some(*submitted), post)
     }
 
+    /// Flushes queued `crate::heapfeed` `CopyBufferRegion` uploads onto the
+    /// direct queue ahead of the current submission. Returns the direct-queue
+    /// fence value signalled after the copies, if any were submitted.
+    fn heapfeed_send(&self, submitted: &mut u64, submission: u64) -> Option<u64> {
+        let (queued, dst) = crate::heapfeed::take_queued(submission)?;
+        static LIST: Mutex<Option<ID3D12GraphicsCommandList>> = Mutex::new(None);
+        let (list, lease, owned_alloc): (
+            ID3D12GraphicsCommandList,
+            Option<crate::allocators::Lease>,
+            Option<ID3D12CommandAllocator>,
+        ) = if crate::allocators::enabled() {
+            let mut slot = LIST.lock().unwrap_or_else(|e| e.into_inner());
+            let list = match slot.as_ref() {
+                Some(l) => l.clone(),
+                None => match crate::allocators::closed_list(crate::allocators::DIRECT, &self.device) {
+                    Ok(l) => {
+                        *slot = Some(l.clone());
+                        l
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "heapfeed: could not create command list");
+                        return None;
+                    }
+                },
+            };
+            drop(slot);
+            match crate::allocators::open(crate::allocators::DIRECT, &list) {
+                Ok(lease) => (list, Some(lease), None),
+                Err(e) => {
+                    tracing::warn!(error = %e, "heapfeed: could not open command list");
+                    return None;
+                }
+            }
+        } else {
+            // SAFETY: plain D3D12 allocator + list creation on our device.
+            let made: windows::core::Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> = unsafe {
+                (|| {
+                    let allocator: ID3D12CommandAllocator =
+                        self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                    let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
+                        0,
+                        D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        &allocator,
+                        None,
+                    )?;
+                    Ok((allocator, list))
+                })()
+            };
+            match made {
+                Ok((alloc, list)) => (list, None, Some(alloc)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "heapfeed: could not create fallback command list");
+                    return None;
+                }
+            }
+        };
+
+        let mut own_bufs: Vec<ID3D12Resource> = Vec::new();
+        for q in queued {
+            // SAFETY: open command list; `dst` and `q.buffer` are live and in bounds.
+            unsafe {
+                list.CopyBufferRegion(&dst, q.at, &q.buffer, q.offset, q.len);
+            }
+            if q.arena.is_none() {
+                own_bufs.push(q.buffer);
+            }
+        }
+        // SAFETY: close open command list.
+        let closed = unsafe { list.Close() };
+        if let Some(l) = &lease {
+            l.closed();
+        }
+        if let Ok(()) = closed
+            && let Ok(cmd) = list.cast::<ID3D12CommandList>()
+        {
+            *submitted += 1;
+            // SAFETY: closed list; queue and fence are ours.
+            let signalled = unsafe {
+                self.queue.ExecuteCommandLists(&[Some(cmd)]);
+                let res = self.queue.Signal(&self.fence, *submitted);
+                if res.is_ok() {
+                    DIRECT_SIGNALLED.fetch_max(*submitted, Ordering::Release);
+                }
+                res
+            };
+            if let Err(e) = signalled {
+                tracing::warn!(error = %e, "heapfeed: queue signal failed");
+            }
+            retire((own_bufs, dst, lease, owned_alloc, list));
+            return Some(*submitted);
+        }
+        None
+    }
+
     /// Drains queued streamed mip-handle GPU operations (`crate::mips::take`),
     /// executes all uploads and GPU-to-GPU kept-mip copies in order on the
     /// direct queue ahead of the current submission, promotes shown handles,
@@ -6098,6 +6192,7 @@ impl Host {
         }
         crate::mips::log_summary_if_due();
         crate::wcdemand::log_stats_if_due();
+        crate::heapfeed::log_stats_if_due();
         (fence_out, remake_slots)
     }
 
@@ -8637,6 +8732,15 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        // Flush queued fed graphics-heap copies AFTER `run_deferred` and
+        // `batch.flush()` so deferred `Step::Copy` writes into the graphics
+        // heap reach the card ahead of this submission's command lists.
+        let heapfeed_fence = if crate::heapfeed::queued() {
+            stage.next("submit: fed graphics heap uploads");
+            self.heapfeed_send(&mut submitted, this_submission)
+        } else {
+            None
+        };
         split.part(15);
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
@@ -8672,6 +8776,7 @@ impl Host {
                         .into_iter()
                         .chain(mips_fence)
                         .chain(texevents_fence)
+                        .chain(heapfeed_fence)
                         .max();
                     if let Some(wait_val) = wait_direct
                         && self.fence.GetCompletedValue() < wait_val

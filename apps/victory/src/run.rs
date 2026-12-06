@@ -165,6 +165,7 @@ pub fn run(
     victory_hle::runtime::set_main_image(image.base());
     victory_hle::runtime::set_image_path(image.base(), exe);
     crate::hooks::install_texture_hooks(&hash, image.base());
+    crate::heap_events::install(&hash, image.base());
     crate::mips::install(&hash, image.base());
     println!(
         "mapped at      {:#x} (preferred {:#x})",

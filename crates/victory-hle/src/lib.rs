@@ -27,6 +27,9 @@ pub use victory_gpu::console;
 /// DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`).
 #[cfg(windows)]
 pub use victory_gpu::streamline;
+/// Event-fed graphics heap (`VICTORY_HEAP_FEED`).
+#[cfg(windows)]
+pub use victory_gpu::heapfeed;
 /// Streamed mip-level handles held on the GPU (`VICTORY_MIPS`).
 #[cfg(windows)]
 pub use victory_gpu::mips;

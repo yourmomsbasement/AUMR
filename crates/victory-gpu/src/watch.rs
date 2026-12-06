@@ -1500,6 +1500,7 @@ pub(crate) fn ask_once_epoch() -> u64 {
 /// stands (the title's buffer copies, done at submission): its pages count
 /// as written after that asking, so the refreshes that follow copy them.
 pub(crate) fn wrote(at: usize, len: usize) {
+    crate::heapfeed::layer_wrote(at, len);
     let mut others_written = Vec::new();
     {
         let mut j = journal_mut();
@@ -1534,6 +1535,9 @@ pub(crate) fn wrote(at: usize, len: usize) {
 pub(crate) fn wrote_batch(ranges: &[(usize, usize)]) {
     if ranges.is_empty() {
         return;
+    }
+    for &(at, len) in ranges {
+        crate::heapfeed::layer_wrote(at, len);
     }
     let notify_alias = crate::toggled!("VICTORY_ALIAS_TEXTURE_NOTIFY");
     let mut others_written = Vec::new();
@@ -3890,6 +3894,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
+    crate::heapfeed::layer_wrote(at, len);
     let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {

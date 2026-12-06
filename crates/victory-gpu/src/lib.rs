@@ -69,6 +69,10 @@ mod launch;
 #[cfg(windows)]
 mod specialize;
 #[cfg(windows)]
+pub mod heapfeed;
+#[cfg(windows)]
+mod staging;
+#[cfg(windows)]
 pub mod mips;
 #[cfg(windows)]
 pub mod slotfree;

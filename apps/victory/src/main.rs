@@ -5,6 +5,8 @@
 
 mod census;
 #[cfg(windows)]
+mod heap_events;
+#[cfg(windows)]
 mod hooks;
 mod inspect;
 mod memreport;

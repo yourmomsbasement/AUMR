@@ -119,6 +119,9 @@ pub extern "system" fn XMemVirtualAlloc(
     let placeholder = kind & PAGES_64K == PAGES_64K && kind & MEM_COMMIT == 0;
     if placeholder {
         if kind & MEM_REPLACE_PLACEHOLDER != 0 {
+            if !base.is_null() && flags == victory_gpu::heapfeed::GRAPHICS_HEAP_FLAGS {
+                victory_gpu::heapfeed::graphics_heap_reserved(base as usize, size);
+            }
             // Part of a placeholder the title split: it stays one.
             return base;
         }
@@ -188,6 +191,9 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+    }
+    if !at.is_null() && flags == victory_gpu::heapfeed::GRAPHICS_HEAP_FLAGS {
+        victory_gpu::heapfeed::graphics_heap_reserved(at as usize, size);
     }
     if on_demand && !at.is_null() {
         victory_gpu::wcdemand::reserved(at as usize, size, protect);
