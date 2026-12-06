@@ -2010,7 +2010,7 @@ impl Staging {
         // instead of copying the entire multi-MB tiled texture into upload memory.
         let tiled_slice = if dirty.is_some() {
             let lo = (min_src & !3).min(tiled.len() as u64);
-            let hi = max_src.min(tiled.len() as u64);
+            let hi = max_src.next_multiple_of(4).min(tiled.len() as u64);
             if lo > 0 && lo < hi && jobs.iter().all(|(_, p, _, _)| u64::from(p.mip_base) >= lo) {
                 for (_, p, _, _) in &mut jobs {
                     p.mip_base -= lo as u32;

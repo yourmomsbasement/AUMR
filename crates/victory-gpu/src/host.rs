@@ -632,7 +632,7 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 /// running only when `!behind` (no GPU submissions in flight).
 fn async_sweep_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_SWEEP").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_SWEEP").is_some_and(|v| v == "1"))
 }
 
 /// Signals a low-priority background sweep pass. Non-blocking on
@@ -8583,17 +8583,26 @@ impl Host {
     }
 
     /// Inserts a GPU-side wait on `other` for all work previously signalled on
-    /// the host direct queue (zero CPU stall).
+    /// the host direct queue (and compute queue when `VICTORY_ASYNC_QUEUE=1`),
+    /// with zero CPU stall.
     pub(crate) fn wait_direct_on(&self, other: &ID3D12CommandQueue) {
         let target = DIRECT_SIGNALLED.load(Ordering::Acquire);
-        if target == 0 {
-            return;
-        }
-        // SAFETY: `self.fence` and `other` are live D3D12 objects.
+        // SAFETY: `self.fence`, `self.compute_fence`, and `other` are live D3D12 objects.
         unsafe {
-            let completed = self.fence.GetCompletedValue();
-            if completed != u64::MAX && completed < target {
-                let _ = other.Wait(&self.fence, target);
+            if target > 0 {
+                let completed = self.fence.GetCompletedValue();
+                if completed != u64::MAX && completed < target {
+                    let _ = other.Wait(&self.fence, target);
+                }
+            }
+            if two_queues::run() {
+                let comp = self.compute_submitted.load(Ordering::Acquire);
+                if comp > 0 {
+                    let completed = self.compute_fence.GetCompletedValue();
+                    if completed != u64::MAX && completed < comp {
+                        let _ = other.Wait(&self.compute_fence, comp);
+                    }
+                }
             }
         }
     }
