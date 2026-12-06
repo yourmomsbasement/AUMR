@@ -55,6 +55,8 @@ mod indirect;
 #[cfg(windows)]
 mod inplace;
 #[cfg(windows)]
+mod mux;
+#[cfg(windows)]
 mod kernels;
 #[cfg(windows)]
 mod port;

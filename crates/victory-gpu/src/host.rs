@@ -632,13 +632,27 @@ pub(crate) fn references(object: &impl Interface) -> u32 {
 /// running only when `!behind` (no GPU submissions in flight).
 fn async_sweep_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_SWEEP").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| std::env::var_os("VICTORY_ASYNC_SWEEP").is_none_or(|v| v != "0"))
 }
 
-/// Signals the background `victory-sweep` thread to run one `sweep()` pass.
-/// Non-blocking on `victory-submit`; coalesces repeated kicks while a sweep is
-/// already running.
+/// Signals a low-priority background sweep pass. Non-blocking on
+/// `victory-submit`; coalesces repeated kicks while a sweep is already pending
+/// or running. When `VICTORY_MUX` is active, runs on the shared multiplexer's
+/// low-priority lane instead of spawning a dedicated thread.
 fn kick_async_sweep() {
+    if crate::mux::enabled() {
+        static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        if RUNNING
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            crate::mux::spawn_low(|| {
+                sweep();
+                RUNNING.store(false, Ordering::Release);
+            });
+        }
+        return;
+    }
     static SWEEPER: OnceLock<(Mutex<bool>, std::sync::Condvar)> = OnceLock::new();
     let pair = SWEEPER.get_or_init(|| {
         let state = (Mutex::new(false), std::sync::Condvar::new());

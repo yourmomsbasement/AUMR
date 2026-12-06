@@ -1713,6 +1713,10 @@ fn wide(jobs: Vec<Job>) {
         }
         return;
     }
+    if crate::mux::enabled() {
+        crate::mux::parallel_for_once(jobs);
+        return;
+    }
     let workers = workers();
     let _wide = crate::timeline::span("work spread over threads");
     // Helpers woken: one for each job beyond the one this thread takes

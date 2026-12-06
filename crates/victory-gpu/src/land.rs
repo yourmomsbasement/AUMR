@@ -325,16 +325,25 @@ fn take(state: &mut State) -> Option<(Work, usize)> {
     Some((work, state.next - 1))
 }
 
-/// [`Pool::each`] on the threads kept for landing.
+/// [`Pool::each`] on the threads kept for landing (or the unified multiplexer
+/// when `VICTORY_MUX` is on).
 pub(crate) fn each(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    if crate::mux::enabled() {
+        crate::mux::parallel_for(count, f);
+        return;
+    }
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
     POOL.get_or_init(|| Pool::new("victory-land", threads())).each(count, f);
 }
 
 /// [`Pool::each`] on threads kept for the title's bytes under flights' writes
 /// and parallel `refresh_front` (`VICTORY_UNDER_THREADS`, default 8 on 12+
-/// logical CPUs else 6, with this one).
+/// logical CPUs else 6, with this one; routed through `mux` when `VICTORY_MUX` is on).
 pub(crate) fn each_under(count: usize, f: &(dyn Fn(usize) + Sync)) {
+    if crate::mux::enabled() {
+        crate::mux::parallel_for(count, f);
+        return;
+    }
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
     POOL.get_or_init(|| {
         let default = if std::thread::available_parallelism().ok().is_some_and(|n| n.get() >= 12) {
