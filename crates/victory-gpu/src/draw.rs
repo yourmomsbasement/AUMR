@@ -1887,12 +1887,11 @@ impl State {
                     l.IASetVertexBuffers(0, Some(&views[..count]));
                 }
             }
-            if self.bound_vb_epoch != epoch {
-                self.bound_vb_epoch = epoch;
-                self.bound_vb_mask = p.slots;
-            } else {
-                self.bound_vb_mask |= p.slots;
-            }
+            // `IASetVertexBuffers(0, &views[..count])` overwrites every slot in `0..count`,
+            // resetting any slot not in `p.slots` to a null view. Never OR into `bound_vb_mask`
+            // or a subsequent draw reading an overwritten slot will skip rebinding and read NULL.
+            self.bound_vb_epoch = epoch;
+            self.bound_vb_mask = p.slots;
         }
         if indexed && !(cache_ia && self.bound_ib_epoch == epoch) {
             let v = self.index;
@@ -2365,6 +2364,9 @@ impl State {
                 } else {
                     list.list.SetGraphicsRootUnorderedAccessView(param, gpu);
                 }
+            }
+            if let Some(slot) = self.bound_root_va[usize::from(compute)].get_mut(param as usize) {
+                *slot = 0;
             }
             return true;
         }
