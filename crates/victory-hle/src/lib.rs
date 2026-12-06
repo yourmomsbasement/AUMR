@@ -36,6 +36,9 @@ pub use victory_gpu::slotfree;
 /// Event-driven texture upload, hold, and linger subsystem (`VICTORY_TEXEVENTS`).
 #[cfg(windows)]
 pub use victory_gpu::texevents;
+/// Guest `CLFLUSHOPT` range-publish notification into `victory_gpu::watch`.
+#[cfg(windows)]
+pub use victory_gpu::title_memory_published;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::replay;
 

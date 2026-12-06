@@ -3915,6 +3915,27 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     crate::descriptor::host::page_written(at, len);
 }
 
+/// Notification from the guest `CLFLUSHOPT` range-publish hook that the title
+/// just published `[at, at + len)` for GPU consumption.
+///
+/// Lock-free on the fast path when no submission `ask_once` journal is active,
+/// no guarded blocks intersect `[at, at + len)`, and the range is outside
+/// `SPANNED`.
+pub fn title_memory_published(at: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    let end = at.saturating_add(len);
+    if KEPT.load(std::sync::atomic::Ordering::Acquire) {
+        wrote(at, len);
+    }
+    if guarded(at, end) {
+        let mut g = wait_protecting(guards(), at / BLOCK, end.div_ceil(BLOCK));
+        open(&mut g, at, end);
+    }
+    crate::descriptor::host::page_written(at, len);
+}
+
 /// The runtime mapped a view of the physical bytes `[offset, offset + len)`
 /// of `section` (`crate::inplace::title_memory_view`): the view is
 /// writable, so the same bytes guarded at another view must be checked

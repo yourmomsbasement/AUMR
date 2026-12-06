@@ -270,7 +270,8 @@ pub fn run(
         // Phase 7.0 (P1): guarded CLFLUSHOPT range-publish hook (`VICTORY_HOOK_CLFLUSH=1`, default off).
         #[cfg(windows)]
         unsafe {
-            victory_loader::mem_hooks::try_install_clflush_hook(image.base(), size, |_addr, len| {
+            victory_loader::mem_hooks::try_install_clflush_hook(image.base(), size, |addr, len| {
+                victory_hle::title_memory_published(addr, len);
                 victory_memory::dmc::global_relay_audit().record(
                     victory_memory::dmc::TransferReason::ExplicitGuestSynchronization,
                     len as u64,
