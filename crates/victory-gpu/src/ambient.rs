@@ -657,28 +657,6 @@ fn uav_barrier_resource(list: &HostList, resource: &ID3D12Resource) {
     unsafe { list.list.ResourceBarrier(&[barrier]) };
 }
 
-fn uav_barrier_compute(list: &HostList) {
-    if crate::toggled!("VICTORY_SCOPED_AMBIENT_BARRIERS")
-        && let Some(list7) = list.list7.as_ref()
-    {
-        let global = D3D12_GLOBAL_BARRIER {
-            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
-            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
-        };
-        let group = D3D12_BARRIER_GROUP {
-            Type: D3D12_BARRIER_TYPE_GLOBAL,
-            NumBarriers: 1,
-            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
-        };
-        // SAFETY: an open `ID3D12GraphicsCommandList7` on a device supporting Enhanced Barriers.
-        unsafe { list7.Barrier(&[group]) };
-        return;
-    }
-    uav_barrier(&list.list);
-}
-
 /// Whether the light of a frame has been kept: the estimate has something
 /// to begin with.
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -838,7 +816,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.
     unsafe {
-        uav_barrier_compute(list);
+        uav_barrier(l);
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
@@ -853,7 +831,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
         let run_out = |pso: &ID3D12PipelineState, x, y, z| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
-            uav_barrier_compute(list);
+            uav_barrier(l);
         };
         match role {
             Role::Radiance => {
@@ -932,7 +910,7 @@ pub(crate) fn after_emitters(list: &HostList, views: &EmitterViews) -> bool {
     // SAFETY: an open list with the heap of the views set; the title's
     // program just wrote the emitter outputs and read the inputs/counts.
     unsafe {
-        uav_barrier_compute(list);
+        uav_barrier(l);
         l.SetComputeRootSignature(&pass.root_emitters);
         l.SetPipelineState(&pass.emitters);
         l.SetComputeRootDescriptorTable(1, views.counts);
@@ -947,7 +925,7 @@ pub(crate) fn after_emitters(list: &HostList, views: &EmitterViews) -> bool {
             l.SetComputeRootDescriptorTable(3, s.output);
             l.Dispatch(s.cap.div_ceil(32), 1, 1);
         }
-        uav_barrier_compute(list);
+        uav_barrier(l);
     }
     true
 }
