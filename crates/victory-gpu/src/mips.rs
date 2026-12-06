@@ -326,6 +326,19 @@ impl Hosted {
         self.ready.load(Ordering::Acquire)
     }
 
+    pub(crate) fn sent(&self) -> u64 {
+        self.sent.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` if this texture's upload submission was queued and every
+    /// GPU submission begun before it has already finished (so overwriting a
+    /// live shader-visible descriptor slot with this texture cannot race with
+    /// an earlier in-flight command list).
+    pub(crate) fn copied_before_any_reader(&self) -> bool {
+        let s = self.sent.load(Ordering::Acquire);
+        s > 0 && crate::host::submissions().1 >= s.saturating_sub(1)
+    }
+
     pub(crate) fn mark_drained(&self, submission: u64) {
         self.ready.store(true, Ordering::Release);
         let _ = self.sent.compare_exchange(0, submission, Ordering::AcqRel, Ordering::Relaxed);
@@ -461,6 +474,42 @@ unsafe impl Send for Op {}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 static HAS_OPS: AtomicBool = AtomicBool::new(false);
+
+static MIP_FLIPS: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static HAS_MIP_FLIPS: AtomicBool = AtomicBool::new(false);
+
+/// Defers remaking shader-visible descriptor slot `slot` until GPU submission
+/// `wait` has finished, so earlier in-flight lists never sample a newly-copied
+/// mip-handle texture before its `CopyTextureRegion` executes.
+pub(crate) fn defer_flip(wait: u64, slot: u64) {
+    if slot == 0 {
+        return;
+    }
+    let mut q = MIP_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+    q.push((wait, slot));
+    HAS_MIP_FLIPS.store(true, Ordering::Release);
+}
+
+/// Drains all deferred mip-handle slot flips whose `wait` fence has completed.
+pub(crate) fn take_ready_flips(finished: u64) -> Vec<u64> {
+    if !HAS_MIP_FLIPS.load(Ordering::Acquire) {
+        return Vec::new();
+    }
+    let mut q = MIP_FLIPS.lock().unwrap_or_else(|e| e.into_inner());
+    let mut ready = Vec::new();
+    let mut i = 0;
+    while i < q.len() {
+        if q[i].0 <= finished {
+            ready.push(q.swap_remove(i).1);
+        } else {
+            i += 1;
+        }
+    }
+    if q.is_empty() {
+        HAS_MIP_FLIPS.store(false, Ordering::Release);
+    }
+    ready
+}
 
 fn queue_ops(ops: impl IntoIterator<Item = Op>) {
     let mut q = OPS.lock().unwrap_or_else(|e| e.into_inner());

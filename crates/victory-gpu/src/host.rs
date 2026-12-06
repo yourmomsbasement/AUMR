@@ -6081,7 +6081,16 @@ impl Host {
         let mut remake_slots = Vec::new();
         let any_shows = !shows.is_empty();
         for (handle, hosted) in shows {
-            remake_slots.extend(crate::mips::mark_shown(handle, hosted));
+            let can_now = hosted.copied_before_any_reader();
+            let wait = hosted.sent().saturating_sub(1);
+            let slots = crate::mips::mark_shown(handle, hosted);
+            if can_now {
+                remake_slots.extend(slots);
+            } else {
+                for slot in slots {
+                    crate::mips::defer_flip(wait, slot);
+                }
+            }
         }
         if any_shows {
             crate::descriptor::host::invalidate_list_views();
@@ -8467,8 +8476,12 @@ impl Host {
         }
         // Return any held view-pool slots whose GPU flights have retired.
         crate::slotfree::send();
-        // Remake mip-handle descriptor slots whose handles swapped textures.
+        // Remake mip-handle descriptor slots whose handles swapped textures
+        // and whose earlier GPU readers have finished.
         for slot in mips_remake {
+            crate::descriptor::remake_mip_slot(slot);
+        }
+        for slot in crate::mips::take_ready_flips(FINISHED.load(Ordering::Acquire)) {
             crate::descriptor::remake_mip_slot(slot);
         }
         // Flip event-staged descriptor slots and clear retired lingers now that

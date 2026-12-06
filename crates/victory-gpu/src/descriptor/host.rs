@@ -4747,7 +4747,10 @@ impl HostHeap {
                 if crate::mips::is_handle(mip_handle) {
                     let stale = self.note_buffer(index, Some(&view), for_draw);
                     crate::mips::register_slot(mip_handle, handle);
-                    if let Some(host_ctx) = host()
+                    let hosted = crate::mips::lookup(mip_handle);
+                    let can_show_now = hosted.as_ref().is_some_and(|h| h.copied_before_any_reader());
+                    if can_show_now
+                        && let Some(host_ctx) = host()
                         && let Some(kept) = make_mip_srv(&host_ctx.device, mip_handle, desc, self.at(index))
                     {
                         self.quick_is(index, 0);
@@ -4756,17 +4759,22 @@ impl HostHeap {
                         self.clear_twin(index);
                         self.keep(index, kept);
                         self.quick_is(index, key);
-                    } else if shown == 0 && !self.sampler {
-                        // First upload for this handle hasn't been drained yet;
-                        // show neutral until `Host::mips_send` remakes the slot,
-                        // leaving `made` at 0 so the remake always lands.
-                        let kept = neutral_for(&view, self.at(index));
-                        self.put(index);
-                        self.clear_twin(index);
-                        self.keep(index, kept);
+                    } else {
+                        if let Some(h) = &hosted {
+                            crate::mips::defer_flip(h.sent().saturating_sub(1), handle);
+                        }
+                        if shown == 0 && !self.sampler {
+                            // First upload for this handle hasn't finished ahead of
+                            // in-flight readers yet; show neutral until deferred flip,
+                            // leaving `made` at 0 so the remake always lands.
+                            let kept = neutral_for(&view, self.at(index));
+                            self.put(index);
+                            self.clear_twin(index);
+                            self.keep(index, kept);
+                        }
+                        // If `shown != 0`, keep showing the previous texture in this
+                        // slot with zero blanking until the deferred flip lands!
                     }
-                    // If `shown != 0` and handle isn't drained yet, keep showing
-                    // the previous texture in this slot without blanking!
                     drop(held);
                     self.unmake_stale(index, stale);
                     return Some(view);
@@ -4917,6 +4925,12 @@ impl HostHeap {
         let Some(host_ctx) = host() else {
             return;
         };
+        if let Some(hosted) = crate::mips::lookup(mip_handle)
+            && !hosted.copied_before_any_reader()
+        {
+            crate::mips::defer_flip(hosted.sent().saturating_sub(1), handle);
+            return;
+        }
         let held = self.made.lock(index);
         if let Some(kept) = make_mip_srv(&host_ctx.device, mip_handle, desc, self.at(index)) {
             self.quick_is(index, 0);
