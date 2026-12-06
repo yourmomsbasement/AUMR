@@ -84,11 +84,25 @@ fn helper_priority() -> Option<i32> {
 }
 
 fn ask(what: &str, from: u32) {
-    use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets};
-    if let Some(priority) = helper_priority() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentThread, SetThreadPriority, SetThreadSelectedCpuSets,
+        THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_HIGHEST,
+    };
+    let priority = helper_priority().or_else(|| {
+        if crate::toggled!("VICTORY_3TIER_PRIORITY") {
+            Some(if from <= 2 {
+                THREAD_PRIORITY_HIGHEST
+            } else {
+                THREAD_PRIORITY_ABOVE_NORMAL
+            })
+        } else {
+            None
+        }
+    });
+    if let Some(priority) = priority {
         // SAFETY: this thread's own priority.
         let set = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
-        tracing::debug!(what, priority, set, "the thread's priority (VICTORY_HELPER_PRIORITY)");
+        tracing::debug!(what, priority, set, "the thread's priority (VICTORY_HELPER_PRIORITY / VICTORY_3TIER_PRIORITY)");
     }
     if stage() < from {
         return;
@@ -146,13 +160,22 @@ impl Priority {
 
     pub(crate) fn keep(&mut self) {
         use windows_sys::Win32::System::Threading::{
-            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL, THREAD_PRIORITY_NORMAL,
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+            THREAD_PRIORITY_HIGHEST, THREAD_PRIORITY_NORMAL,
         };
         let on = helpers_raised();
         if self.applied == Some(on) {
             return;
         }
-        let priority = if on { THREAD_PRIORITY_ABOVE_NORMAL } else { THREAD_PRIORITY_NORMAL };
+        let priority = if on {
+            if crate::toggled!("VICTORY_3TIER_PRIORITY") {
+                THREAD_PRIORITY_HIGHEST
+            } else {
+                THREAD_PRIORITY_ABOVE_NORMAL
+            }
+        } else {
+            THREAD_PRIORITY_NORMAL
+        };
         // SAFETY: our own thread.
         unsafe { SetThreadPriority(GetCurrentThread(), priority) };
         self.applied = Some(on);
