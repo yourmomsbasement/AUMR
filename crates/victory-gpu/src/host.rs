@@ -11166,12 +11166,25 @@ impl Batch {
         }
         let total = self.front_active.len() + due.len();
         if total > 0 {
+            if !parallel_fast
+                && !many
+                && !(fast && total < 2)
+                && self.front_active.len() >= 2
+                && crate::toggled!("VICTORY_RF_LPT_SORT")
+            {
+                self.front_active
+                    .sort_unstable_by(|a, b| (b.2 - b.1).cmp(&(a.2 - a.1)));
+            }
             let spans_ref = &self.spans;
             let active_ref = &self.front_active;
             let due_ref = &due;
             if parallel_fast || many {
                 const MAX_PARTS: usize = 8;
-                let steal_chunk = if parallel_fast { 32 } else { 16 };
+                let steal_chunk = if parallel_fast {
+                    (active_ref.len() / 16).clamp(4, 32)
+                } else {
+                    16
+                };
                 let n_chunks = active_ref.len().div_ceil(steal_chunk);
                 let n_workers = n_chunks.max(due_ref.len()).min(MAX_PARTS);
                 FLUSHES[3].fetch_add(active_ref.len() as u64, Ordering::Relaxed);

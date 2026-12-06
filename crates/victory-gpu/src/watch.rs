@@ -979,6 +979,9 @@ fn prepare_kernel_clusters(ranges: &[(usize, usize)]) -> (Vec<(usize, usize)>, V
     let mut clusters: Vec<(usize, usize)> = Vec::new();
     if pieces.len() >= 2 {
         pieces.sort_unstable();
+        pieces.dedup();
+    }
+    if pieces.len() >= 2 {
         let mut i = 0;
         while i < pieces.len() {
             let first = pieces[i].0;
@@ -1008,6 +1011,10 @@ fn run_kernel_cluster(
     ahead: &mut Vec<(usize, usize)>,
     written: &mut Vec<(usize, u16)>,
 ) {
+    if crate::toggled!("VICTORY_WATCH_SINGLE_WAVE") {
+        ask_run_all(&pieces[a..b], ahead, written);
+        return;
+    }
     if b - a >= 2 {
         ask_run(&pieces[a..b], ahead, written);
     } else if a < b {
@@ -1079,7 +1086,6 @@ fn prepare_guarded_dirty(guarded_ranges: &[(usize, usize)]) -> (Vec<(usize, usiz
     static GUARD_ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let ask_always = *GUARD_ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"));
     let batch_clean = crate::toggled!("VICTORY_BATCH_GUARD_CLEAN")
-        && !need_materialize
         && !guard_todo.is_empty()
         && !ask_always;
     let dirty_todo = if batch_clean {
@@ -1201,7 +1207,7 @@ pub(crate) fn ask_once_with_guarded(ranges: &[(usize, usize)], guarded_ranges: &
                 let (a, b) = clusters[0];
                 run_kernel_cluster(&pieces, a, b, &mut ahead, &mut written);
             }
-            if !pieces.is_empty() {
+            if !pieces.is_empty() && !crate::toggled!("VICTORY_WATCH_SINGLE_WAVE") {
                 normalize_ahead(&mut ahead);
                 let mut todo: Vec<(usize, usize)> = Vec::new();
                 for &(first, last) in &pieces {
@@ -1603,6 +1609,27 @@ fn ask_run(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: 
     let (a, b) = pieces.split_at(pieces.len() / 2);
     ask_run(a, asked, written);
     ask_run(b, asked, written);
+}
+
+/// Like [`ask_run`], but also queries single-piece leaves directly so every
+/// piece in a cluster is resolved in Wave 1 without a serial Wave 2 fallback.
+fn ask_run_all(pieces: &[(usize, usize)], asked: &mut Vec<(usize, usize)>, written: &mut Vec<(usize, u16)>) {
+    if pieces.is_empty() {
+        return;
+    }
+    let first = pieces[0].0;
+    let last = pieces.iter().map(|p| p.1).max().unwrap_or(first);
+    if let Some(pages) = kernel_written(first, last) {
+        written.extend(pages);
+        asked.push((first, last));
+        return;
+    }
+    if pieces.len() < 2 {
+        return;
+    }
+    let (a, b) = pieces.split_at(pieces.len() / 2);
+    ask_run_all(a, asked, written);
+    ask_run_all(b, asked, written);
 }
 
 /// What [`writes`] would say of `[start, end)` from the journal alone, if

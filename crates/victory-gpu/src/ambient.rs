@@ -638,6 +638,47 @@ fn uav_barrier(list: &ID3D12GraphicsCommandList) {
     unsafe { list.ResourceBarrier(&[barrier]) };
 }
 
+fn uav_barrier_resource(list: &HostList, resource: &ID3D12Resource) {
+    if !crate::toggled!("VICTORY_SCOPED_AMBIENT_BARRIERS") {
+        uav_barrier(&list.list);
+        return;
+    }
+    let barrier = D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: borrowed pointer the barrier does not release; `list.keep` holds it.
+                pResource: unsafe { std::mem::transmute_copy(resource) },
+            }),
+        },
+    };
+    // SAFETY: an open list and live kept resource.
+    unsafe { list.list.ResourceBarrier(&[barrier]) };
+}
+
+fn uav_barrier_compute(list: &HostList) {
+    if crate::toggled!("VICTORY_SCOPED_AMBIENT_BARRIERS")
+        && let Some(list7) = list.list7.as_ref()
+    {
+        let global = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        };
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 { pGlobalBarriers: &global },
+        };
+        // SAFETY: an open `ID3D12GraphicsCommandList7` on a device supporting Enhanced Barriers.
+        unsafe { list7.Barrier(&[group]) };
+        return;
+    }
+    uav_barrier(&list.list);
+}
+
 /// Whether the light of a frame has been kept: the estimate has something
 /// to begin with.
 static KEPT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -797,38 +838,43 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
     // program has just used both views, so their textures are in the states
     // these views need; buffers the list keeps.
     unsafe {
-        uav_barrier(l);
+        uav_barrier_compute(list);
         l.SetComputeRootSignature(&pass.root);
         l.SetComputeRoot32BitConstants(0, 12, words.as_ptr().cast(), 0);
         l.SetComputeRootDescriptorTable(1, views.depth);
         l.SetComputeRootDescriptorTable(2, views.image);
         l.SetComputeRootUnorderedAccessView(3, pass.cells.GetGPUVirtualAddress());
         l.SetComputeRootUnorderedAccessView(4, pass.points.GetGPUVirtualAddress());
-        let run = |pso: &ID3D12PipelineState, x, y, z| {
+        let run_res = |pso: &ID3D12PipelineState, x, y, z, res: &ID3D12Resource| {
             l.SetPipelineState(pso);
             l.Dispatch(x, y, z);
-            uav_barrier(l);
+            uav_barrier_resource(list, res);
+        };
+        let run_out = |pso: &ID3D12PipelineState, x, y, z| {
+            l.SetPipelineState(pso);
+            l.Dispatch(x, y, z);
+            uav_barrier_compute(list);
         };
         match role {
             Role::Radiance => {
-                run(&pass.keep, 8, 9, 1);
-                run(&pass.mean, 1, 1, 1);
+                run_res(&pass.keep, 8, 9, 1, &pass.cells);
+                run_res(&pass.mean, 1, 1, 1, &pass.cells);
                 KEPT.store(true, Ordering::Relaxed);
             }
-            Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
+            Role::Air => run_out(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Resolve => {
                 if constant == 0.0 {
-                    run(&pass.place, 8, 9, 1);
-                    run(&pass.gather, 20, 45, 1);
+                    run_res(&pass.place, 8, 9, 1, &pass.points);
+                    run_res(&pass.gather, 20, 45, 1, &pass.points);
                 }
-                run(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                run_out(&pass.raise, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             Role::Miss => {
                 // The points afresh, from this frame's depth: the diffuse
                 // stand-in makes them later in the frame.
-                run(&pass.place, 8, 9, 1);
-                run(&pass.gather, 20, 45, 1);
-                run(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
+                run_res(&pass.place, 8, 9, 1, &pass.points);
+                run_res(&pass.gather, 20, 45, 1, &pass.points);
+                run_out(&pass.reflect, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
             Role::Emitters => return false,
         }
@@ -886,7 +932,7 @@ pub(crate) fn after_emitters(list: &HostList, views: &EmitterViews) -> bool {
     // SAFETY: an open list with the heap of the views set; the title's
     // program just wrote the emitter outputs and read the inputs/counts.
     unsafe {
-        uav_barrier(l);
+        uav_barrier_compute(list);
         l.SetComputeRootSignature(&pass.root_emitters);
         l.SetPipelineState(&pass.emitters);
         l.SetComputeRootDescriptorTable(1, views.counts);
@@ -901,7 +947,7 @@ pub(crate) fn after_emitters(list: &HostList, views: &EmitterViews) -> bool {
             l.SetComputeRootDescriptorTable(3, s.output);
             l.Dispatch(s.cap.div_ceil(32), 1, 1);
         }
-        uav_barrier(l);
+        uav_barrier_compute(list);
     }
     true
 }
