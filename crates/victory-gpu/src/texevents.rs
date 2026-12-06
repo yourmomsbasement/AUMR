@@ -35,10 +35,13 @@ thread_local! {
     static UNLOCKING: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
-/// Whether the event-driven texture pipeline is active (`VICTORY_TEXEVENTS`, default on).
+/// Whether the event-driven texture pipeline is active (`VICTORY_TEXEVENTS=1`;
+/// opt-in while the full mip-handle replacement is not yet ported, because
+/// running it alongside the existing texture queue duplicates uploads).
 #[inline]
 pub fn enabled() -> bool {
-    crate::toggled!("VICTORY_TEXEVENTS")
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXEVENTS").is_some_and(|v| v == "1"))
 }
 
 /// Called around the `tex_unlock(lock)` detour with `Some(mode)` on entry and
