@@ -84,6 +84,38 @@ pub(crate) fn install_texture_hooks(blake3_hex: &str, base: usize) {
     let Some(hooks) = victory_game::hooks::texture_hooks(blake3_hex) else {
         return;
     };
+    if std::env::var_os("VICTORY_ALIGN_CONSTANTS").is_none_or(|v| v != "0")
+        && !hooks.constant_alignments.is_empty()
+    {
+        let patched = hooks
+            .constant_alignments
+            .iter()
+            .filter(|&&rva| {
+                // SAFETY: `blake3_hex` matched the build table, `base` is the mapped
+                // image, `patch` verifies the 6-byte immediate before writing, and no
+                // title code is running yet.
+                match unsafe {
+                    victory_loader::patch(
+                        base + rva,
+                        &[0x41, 0xB8, 0x10, 0, 0, 0],
+                        &[0x41, 0xB8, 0, 1, 0, 0],
+                    )
+                } {
+                    Ok(()) => true,
+                    Err(e) => {
+                        eprintln!(
+                            "hook           constant alignment at +{rva:#x} not patched: {e}"
+                        );
+                        false
+                    }
+                }
+            })
+            .count();
+        println!(
+            "hook           constant_alignments patched {patched}/{} sites to 256-byte alignment",
+            hooks.constant_alignments.len()
+        );
+    }
     if let Some(w) = hooks.pager_windows {
         WINDOW_GLOBALS[0].store(base + w.window_a, Ordering::Relaxed);
         WINDOW_GLOBALS[1].store(base + w.window_size, Ordering::Relaxed);

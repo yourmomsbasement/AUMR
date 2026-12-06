@@ -49,6 +49,8 @@ pub struct TextureHooks {
     pub video_planes: Option<VideoPlanes>,
     /// Pager window globals for translating window-B addresses.
     pub pager_windows: Option<PagerWindows>,
+    /// Transient constant-buffer allocation alignment immediates (16 -> 256 bytes).
+    pub constant_alignments: &'static [usize],
 }
 
 const TEXTURE_HOOKS: &[TextureHooks] = &[TextureHooks {
@@ -84,6 +86,14 @@ const TEXTURE_HOOKS: &[TextureHooks] = &[TextureHooks {
         window_size: 0x9E1_DAC8,
         window_b: 0x9E1_DAD0,
     }),
+    constant_alignments: &[
+        0x4D9_F530,
+        0x4EE_CCD0,
+        0x3_78DD,
+        0x4_C11D,
+        0x248_D6ED,
+        0x248_D79D,
+    ],
 }];
 
 /// Looks up the texture-event hook table for the executable with `blake3_hex`.
