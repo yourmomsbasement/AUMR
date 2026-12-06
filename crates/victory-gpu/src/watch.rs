@@ -385,9 +385,17 @@ impl Journal {
     /// Page `page` was found written by asking `now`: the parts in `parts`
     /// (a bit each). The asking that found it written before (0: none).
     fn note(&mut self, page: usize, parts: u16, now: u64) -> u64 {
-        PAGE_MAX_WRITE[page & PAGE_MAX_MASK].fetch_max(now, std::sync::atomic::Ordering::Release);
-        BLOCK_MAX_WRITE[(page >> 4) & PAGE_MAX_MASK].fetch_max(now, std::sync::atomic::Ordering::Release);
-        GLOBAL_MAX_WRITE.fetch_max(now, std::sync::atomic::Ordering::Release);
+        // `Journal::note` holds `&mut self` (exclusive `journal_mut()` lock),
+        // so a relaxed check + release store avoids 3 `LOCK CMPXCHG` RMWs per page.
+        #[inline]
+        fn bump_max(slot: &std::sync::atomic::AtomicU64, now: u64) {
+            if slot.load(std::sync::atomic::Ordering::Relaxed) < now {
+                slot.store(now, std::sync::atomic::Ordering::Release);
+            }
+        }
+        bump_max(&PAGE_MAX_WRITE[page & PAGE_MAX_MASK], now);
+        bump_max(&BLOCK_MAX_WRITE[(page >> 4) & PAGE_MAX_MASK], now);
+        bump_max(&GLOBAL_MAX_WRITE, now);
         if victory_memory::PageStateMode::from_env().is_enabled() {
             victory_memory::global_page_table().on_cpu_write_page(
                 page as u64,
@@ -401,7 +409,9 @@ impl Journal {
             self.written.insert(page, now).unwrap_or(0)
         };
         if parts == WHOLE || !parts_on() {
-            self.parts.remove(&page);
+            if !self.parts.is_empty() {
+                self.parts.remove(&page);
+            }
             return before;
         }
         let all = self.parts.entry(page).or_insert([before; PARTS]);
@@ -2801,7 +2811,14 @@ impl Guards {
 
     /// Whether `block` is left open for now: the title has just written it.
     fn rests(&self, block: usize, rest: std::time::Duration) -> bool {
-        self.opened.get(&block).is_some_and(|&(at, hot)| at.elapsed() < rest.max(hot))
+        self.rests_at(block, rest, std::time::Instant::now())
+    }
+
+    #[inline]
+    fn rests_at(&self, block: usize, rest: std::time::Duration, now: std::time::Instant) -> bool {
+        self.opened
+            .get(&block)
+            .is_some_and(|&(at, hot)| now.saturating_duration_since(at) < rest.max(hot))
     }
 
     /// A write fault opened `block`.
@@ -3130,7 +3147,11 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         tally(3, 1);
         return Some(Vec::new());
     }
-    let unsure: Vec<usize> = g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect();
+    let unsure: Vec<usize> = if !g.absent.0.is_empty() {
+        g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect()
+    } else {
+        Vec::new()
+    };
     let mut came: Vec<(usize, bool)> = Vec::new();
     if !unsure.is_empty() {
         drop(g);
@@ -3166,6 +3187,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         let known = (g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word)) & !OPENING.word(word) & !TOLD.word(word);
         written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
+    let now = std::time::Instant::now();
     let mut run: Option<(usize, usize)> = None;
     for &block in &written {
         if let Some((from, to)) = run
@@ -3211,7 +3233,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             if cover(&mut g, block, block + 1) {
                 g.clean.insert(block);
             }
-        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests(block, rest) {
+        } else if !g.foreign.contains(&block) && !g.left_alone(block) && !g.rests_at(block, rest, now) {
             run = Some((run.map_or(block, |r| r.0), block + 1));
         } else if let Some((from, to)) = run.take() {
             g = protect(g, from, to);

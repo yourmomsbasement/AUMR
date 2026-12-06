@@ -11304,9 +11304,13 @@ impl Batch {
                 Self::update(shadow, *from, *to);
             }
         } else {
-            crate::shadow::wide_each(due.len(), move |i| {
+            if crate::toggled!("VICTORY_RF_LPT_SORT") {
+                due.sort_unstable_by_key(|&(_, from, to)| std::cmp::Reverse(to.saturating_sub(from)));
+            }
+            let fast = crate::watch::fast_refresh();
+            crate::land::each_under(due.len(), &|i| {
                 let (shadow, from, to) = &due[i];
-                if crate::watch::fast_refresh() || !shadow.nothing_new(*from, *to - *from) {
+                if fast || !shadow.nothing_new(*from, *to - *from) {
                     Self::update(shadow, *from, *to);
                 }
             });
