@@ -700,6 +700,7 @@ fn sweep() {
         trim_spare_chunks();
     }
     crate::list::trim_idle();
+    crate::allocators::trim_free();
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();
@@ -1643,9 +1644,50 @@ mod tests {
 /// ([`HostList::batch_place`]).
 const BATCHES: u32 = 8;
 
+/// Command allocator backing a host command list or prelude: either a dedicated
+/// per-list allocator (`VICTORY_SHARED_ALLOCATORS=0`) or a per-thread shared
+/// allocator lease (`crate::allocators`).
+enum ListAllocator {
+    Owned(ID3D12CommandAllocator),
+    Shared(Mutex<Option<crate::allocators::Lease>>),
+}
+
+impl ListAllocator {
+    fn closed(&self) {
+        if let ListAllocator::Shared(slot) = self
+            && let Some(lease) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+        {
+            lease.closed();
+        }
+    }
+
+    fn release_lease(&self) {
+        if let ListAllocator::Shared(slot) = self {
+            *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        }
+    }
+
+    fn reset_and_open(&self, list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
+        match self {
+            ListAllocator::Owned(allocator) => {
+                // SAFETY: the list is not executing.
+                unsafe { allocator.Reset().and_then(|()| list.Reset(allocator, None)) }
+            }
+            ListAllocator::Shared(slot) => {
+                // Drop the old lease first (flight has finished), then open on
+                // this thread's shared frame allocator.
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                let lease = crate::allocators::open(crate::allocators::DIRECT, list)?;
+                *slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(lease);
+                Ok(())
+            }
+        }
+    }
+}
+
 /// A host command list and its allocator, always used together.
 pub(crate) struct HostList {
-    allocator: ID3D12CommandAllocator,
+    allocator: ListAllocator,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Cached `ID3D12GraphicsCommandList7` when the host device supports D3D12
     /// Enhanced Barriers, used for native compute-only global UAV barriers.
@@ -1677,7 +1719,7 @@ pub(crate) struct HostList {
     twins: Mutex<std::collections::HashMap<usize, TwinUse>>,
     /// The list that runs those transitions just before this one, made
     /// when the list first has such transitions ([`lazy_prelude`]).
-    prelude: OnceLock<Option<Prelude>>,
+    prelude: OnceLock<Option<ListPrelude>>,
     /// True when `prelude` was pre-reset on the background recycle thread
     /// (`VICTORY_PRERESET_PRELUDE`) and is already open for recording.
     prelude_open: std::sync::atomic::AtomicBool,
@@ -1740,8 +1782,14 @@ pub(crate) struct HostList {
     stamps: OnceLock<Option<(ID3D12QueryHeap, ID3D12Resource)>>,
 }
 
-/// A list's prelude: an allocator and a closed list.
+/// An internal one-off prelude pair: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
+
+/// A `HostList`'s prelude: an allocator (owned or shared lease) and a closed list.
+struct ListPrelude {
+    allocator: ListAllocator,
+    list: ID3D12GraphicsCommandList,
+}
 
 /// Planned barriers, twin copies, and uploads for a single `HostList::record_prelude`.
 struct PreludePlan {
@@ -5520,7 +5568,7 @@ impl Host {
         list
     }
 
-    /// An allocator and a closed list for a prelude.
+    /// An allocator and a closed list for an internal one-off prelude.
     fn make_prelude(&self) -> Option<Prelude> {
         // SAFETY: plain object creation.
         let made: windows::core::Result<Prelude> = unsafe {
@@ -5544,21 +5592,64 @@ impl Host {
         }
     }
 
+    /// An allocator (or shared lease slot) and a closed list for a `HostList` prelude.
+    fn make_list_prelude(&self) -> Option<ListPrelude> {
+        let made: windows::core::Result<ListPrelude> = if crate::allocators::enabled() {
+            crate::allocators::closed_list(crate::allocators::DIRECT, &self.device).map(|list| {
+                ListPrelude {
+                    allocator: ListAllocator::Shared(Mutex::new(None)),
+                    list,
+                }
+            })
+        } else {
+            // SAFETY: plain object creation.
+            unsafe {
+                (|| {
+                    let allocator: ID3D12CommandAllocator =
+                        self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                    let list: ID3D12GraphicsCommandList =
+                        self.device
+                            .CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None)?;
+                    list.Close()?;
+                    Ok(ListPrelude {
+                        allocator: ListAllocator::Owned(allocator),
+                        list,
+                    })
+                })()
+            }
+        };
+        LISTS[1].fetch_add(1, Ordering::Relaxed);
+        match made {
+            Ok(prelude) => Some(prelude),
+            Err(e) => {
+                tracing::warn!(error = %e, "no host list for a prelude");
+                None
+            }
+        }
+    }
+
     fn make_list(&self) -> windows::core::Result<HostList> {
         // SAFETY: plain object creation.
         unsafe {
-            let allocator: ID3D12CommandAllocator = self
-                .device
-                .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-            let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
-                0,
-                D3D12_COMMAND_LIST_TYPE_DIRECT,
-                &allocator,
-                None,
-            )?;
+            let (allocator, list) = if crate::allocators::enabled() {
+                let (lease, list) =
+                    crate::allocators::create(crate::allocators::DIRECT, &self.device)?;
+                (ListAllocator::Shared(Mutex::new(Some(lease))), list)
+            } else {
+                let allocator: ID3D12CommandAllocator = self
+                    .device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
+                    0,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    &allocator,
+                    None,
+                )?;
+                (ListAllocator::Owned(allocator), list)
+            };
             let prelude = OnceLock::new();
             if !lazy_prelude() {
-                let _ = prelude.set(self.make_prelude());
+                let _ = prelude.set(self.make_list_prelude());
             }
             #[cfg(feature = "diagnostics")]
             let notes = std::sync::Arc::<Mutex<Vec<Note>>>::default();
@@ -8620,6 +8711,7 @@ impl HostList {
                 "a host command list did not close ({e}): a command recorded into it was invalid"
             ));
         }
+        self.allocator.closed();
     }
 
     /// `work` finds, on a thread of ours, refreshes that belong at this
@@ -8741,33 +8833,89 @@ impl HostList {
         } else {
             // SAFETY: the list is not executing.
             let _driver = crate::draw::phase::span(crate::draw::phase::RESET_DRIVER);
-            let reset = unsafe {
-                self.allocator
-                    .Reset()
-                    .and_then(|()| self.list.Reset(&self.allocator, None))
-            };
-            if let Err(e) = reset {
+            if let Err(e) = self.allocator.reset_and_open(&self.list) {
                 fail(format_args!("a host command list did not reset ({e})"));
             }
         }
-        if crate::toggled!("VICTORY_PRERESET_PRELUDE")
-            && !self.prelude_open.load(Ordering::Relaxed)
-            && let Some(Some((allocator, list))) = self.prelude.get()
-        {
-            // SAFETY: the list's last submission finished; pre-resetting the
-            // prelude off `victory-submit` skips both Reset() calls at submit time.
-            let ok = unsafe {
-                allocator
-                    .Reset()
-                    .and_then(|()| list.Reset(allocator, None))
-                    .is_ok()
-            };
-            if ok {
-                self.prelude_open.store(true, Ordering::Release);
+        if let Some(Some(prelude)) = self.prelude.get() {
+            match &prelude.allocator {
+                ListAllocator::Shared(_) => {
+                    prelude.allocator.release_lease();
+                }
+                ListAllocator::Owned(allocator)
+                    if crate::toggled!("VICTORY_PRERESET_PRELUDE")
+                        && !self.prelude_open.load(Ordering::Relaxed) =>
+                {
+                    // SAFETY: the list's last submission finished; pre-resetting the
+                    // prelude off `victory-submit` skips both Reset() calls at submit time.
+                    let ok = unsafe {
+                        allocator
+                            .Reset()
+                            .and_then(|()| prelude.list.Reset(allocator, None))
+                            .is_ok()
+                    };
+                    if ok {
+                        self.prelude_open.store(true, Ordering::Release);
+                    }
+                }
+                ListAllocator::Owned(_) => {}
             }
         }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::ResetNs, started.elapsed().as_nanos() as u64);
+    }
+
+    /// Resets a finished list before placing it into `list::IDLE`. With shared
+    /// allocators enabled, drops both main and prelude leases and leaves the
+    /// D3D12 command list closed so idle lists hold zero allocators; the
+    /// recording thread opens it on its own frame allocator in `open_from_idle`.
+    pub(crate) fn reset_for_idle(&self) {
+        if !crate::allocators::enabled() {
+            self.reset();
+            return;
+        }
+        let _ = self.still_left_open();
+        self.changed_something();
+        self.holding.store(false, Ordering::Relaxed);
+        *self.indirect_run.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.constants.lock().unwrap_or_else(|e| e.into_inner()).reset();
+        self.uploads.lock().unwrap_or_else(|e| e.into_inner()).reset();
+        self._alive.used();
+        self.upscale.store(0, Ordering::Relaxed);
+        self.hudless.store(0, Ordering::Relaxed);
+        *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.deferred().clear_reuse();
+        self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.srv_state_epoch.fetch_add(1, Ordering::Relaxed);
+        self.readonly_srv_epoch.fetch_add(1, Ordering::Relaxed);
+        self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        #[cfg(feature = "diagnostics")]
+        self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        #[cfg(feature = "diagnostics")]
+        self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        {
+            let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
+            (scratch.current, scratch.used) = (0, 0);
+            if scratch_pool() {
+                give_chunks(std::mem::take(&mut scratch.chunks));
+            }
+        }
+        self.allocator.release_lease();
+        if let Some(Some(prelude)) = self.prelude.get() {
+            prelude.allocator.release_lease();
+        }
+    }
+
+    /// Opens a list popped from `list::IDLE` on the calling recording thread's
+    /// shared allocator (no-op when `VICTORY_SHARED_ALLOCATORS=0`).
+    pub(crate) fn open_from_idle(&self) {
+        if !crate::allocators::enabled() {
+            return;
+        }
+        if let Err(e) = self.allocator.reset_and_open(&self.list) {
+            fail(format_args!("an idle host command list did not open ({e})"));
+        }
     }
 
     /// Something changed in this list that bringing a draw's textures and
@@ -9239,22 +9387,23 @@ impl HostList {
         })
     }
 
-    /// Records a previously planned prelude into this list's own prelude allocator/list.
+    /// Records a previously planned prelude into this list's prelude list.
     fn record_prelude(&self, plan: &PreludePlan) -> Option<ID3D12CommandList> {
-        let Some((allocator, list)) = self
+        let Some(prelude) = self
             .prelude
-            .get_or_init(|| host().and_then(|h| h.make_prelude()))
+            .get_or_init(|| host().and_then(|h| h.make_list_prelude()))
             .as_ref()
         else {
             fail(format_args!("no host list for a state prelude"));
         };
+        let list = &prelude.list;
         // SAFETY: the prelude is not executing; the textures are live.
         let already_open = self.prelude_open.swap(false, Ordering::AcqRel);
         let recorded = unsafe {
             let opened = if already_open {
                 Ok(())
             } else {
-                allocator.Reset().and_then(|()| list.Reset(allocator, None))
+                prelude.allocator.reset_and_open(list)
             };
             opened.and_then(|()| {
                 if !plan.aliasing.is_empty() {
@@ -9278,6 +9427,7 @@ impl HostList {
         if let Err(e) = recorded {
             fail(format_args!("a host state prelude did not record ({e})"));
         }
+        prelude.allocator.closed();
         list.cast().ok()
     }
 

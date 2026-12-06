@@ -332,7 +332,10 @@ fn fresh_list() -> Option<crate::host::HostList> {
         taken
     };
     match idle {
-        Some(Idle(list, _, _)) => Some(list),
+        Some(Idle(list, _, _)) => {
+            list.open_from_idle();
+            Some(list)
+        }
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
 }
@@ -386,9 +389,9 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !ran.contains(&i) || IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
             continue;
         }
-        // As the title's reset does: what the list kept for its commands
-        // goes, its allocators stay.
-        host.reset();
+        // Clear list state and release its shared allocator lease before storing
+        // it idle so idle lists hold zero D3D12 command allocators.
+        host.reset_for_idle();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
