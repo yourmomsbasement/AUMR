@@ -1132,12 +1132,12 @@ fn prepare_guarded_dirty(guarded_ranges: &[(usize, usize)]) -> (Vec<(usize, usiz
 fn query_guarded_ranges(guarded_ranges: &[(usize, usize)]) -> (Vec<(usize, usize)>, Vec<usize>) {
     let (mut guard_ahead, dirty_todo, need_materialize) = prepare_guarded_dirty(guarded_ranges);
     let mut guard_pages: Vec<usize> = Vec::new();
+    let now = std::time::Instant::now();
     for (first, last) in dirty_todo {
         if need_materialize {
             materialize(first * PAGE, (last - first) * PAGE);
         }
-        if let Some(pages) = guard(first * PAGE, last * PAGE) {
-            guard_pages.extend(pages);
+        if guard_into(first * PAGE, last * PAGE, &mut guard_pages, now) {
             guard_ahead.push((first, last));
         }
     }
@@ -3108,6 +3108,13 @@ pub(crate) fn written_since_taken(at: usize, len: usize) -> bool {
 /// they were last guarded (all of a block's pages), guarding them again
 /// before the caller copies them. `None` if the memory is not a view.
 fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
+    let mut out = Vec::new();
+    guard_into(start, end, &mut out, std::time::Instant::now()).then_some(out)
+}
+
+/// Appends written blocks of `[start, end)` into `out` and returns `true` if
+/// the range is view memory (reusing `out` and `now` across batched ranges).
+fn guard_into(start: usize, end: usize, out: &mut Vec<usize>, now: std::time::Instant) -> bool {
     // A range whose first block the guards hold already (read-only by our
     // hand, or noted absent) is a view: no question to Windows. The
     // question walks the page tables to the end of the pages that share the
@@ -3129,7 +3136,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
             is_known
         });
     if !known && !is_view(start, end) {
-        return None;
+        return false;
     }
     install();
     // The holes that an ordinary commit may have filled, with no word of the
@@ -3145,7 +3152,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
         // Nothing written, mapped or new since the range was last taken.
         #[cfg(feature = "diagnostics")]
         tally(3, 1);
-        return Some(Vec::new());
+        return true;
     }
     let unsure: Vec<usize> = if !g.absent.0.is_empty() {
         g.absent.range(first..last).filter(|block| !g.held.contains(*block)).collect()
@@ -3182,14 +3189,13 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // The range's blocks that are neither clean nor known to be holes. A
     // frame asks about some 10 GB of view memory, 150,000 blocks, nearly all
     // clean.
-    let mut written = Vec::new();
+    let before_len = out.len();
     for word in first / 64..last.div_ceil(64) {
         let known = (g.clean.word(word) & !BESIDE.word(word) | g.absent.word(word)) & !OPENING.word(word) & !TOLD.word(word);
-        written.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
+        out.extend(BitsOf(!known & in_word(word * 64, first, last)).map(|bit| word * 64 + bit));
     }
-    let now = std::time::Instant::now();
     let mut run: Option<(usize, usize)> = None;
-    for &block in &written {
+    for &block in &out[before_len..] {
         if let Some((from, to)) = run
             && to != block
         {
@@ -3244,8 +3250,8 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     }
     drop(g);
     #[cfg(feature = "diagnostics")]
-    crate::faultbook::note(crate::faultbook::What::Asked, first, last, written.len() as u64);
-    Some(written)
+    crate::faultbook::note(crate::faultbook::What::Asked, first, last, (out.len() - before_len) as u64);
+    true
 }
 
 /// Whether `[start, end)` is view memory. The title's views lie in

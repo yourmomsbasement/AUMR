@@ -11396,9 +11396,35 @@ impl Batch {
         if light && (fast || self.refreshes.len() <= FEW) {
             let started = std::time::Instant::now();
             let all = self.refreshes.len();
-            let j = crate::watch::journal_read();
-            self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_in(&j, *from, *to - *from));
-            drop(j);
+            if all > FEW {
+                const CHUNK: usize = 64;
+                let keep: Vec<std::sync::atomic::AtomicBool> =
+                    (0..all).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+                let refreshes = &self.refreshes;
+                let keep_ref = &keep;
+                let chunks = all.div_ceil(CHUNK);
+                crate::land::each_under(chunks, &|chunk| {
+                    let base = chunk * CHUNK;
+                    let end = (base + CHUNK).min(refreshes.len());
+                    let j = crate::watch::journal_read();
+                    for i in base..end {
+                        let (shadow, from, to) = &refreshes[i];
+                        if !shadow.nothing_new_in(&j, *from, *to - *from) {
+                            keep_ref[i].store(true, Ordering::Relaxed);
+                        }
+                    }
+                });
+                let mut idx = 0usize;
+                self.refreshes.retain(|_| {
+                    let k = keep[idx].load(Ordering::Relaxed);
+                    idx += 1;
+                    k
+                });
+            } else {
+                let j = crate::watch::journal_read();
+                self.refreshes.retain(|(shadow, from, to)| !shadow.nothing_new_in(&j, *from, *to - *from));
+                drop(j);
+            }
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
             FLUSHES[2].fetch_add((all - self.refreshes.len()) as u64, Ordering::Relaxed);
         }
