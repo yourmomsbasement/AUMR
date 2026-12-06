@@ -867,21 +867,21 @@ pub(super) fn scoped_barriers_mode() -> u8 {
 /// Per-frame barrier telemetry since the last frame-rate line:
 /// `[0]` enhanced calls, `[1]` enhanced skipped, `[2]` enhanced scoped, `[3]` enhanced global,
 /// `[4]` legacy buffer calls, `[5]` legacy buffer skipped, `[6]` legacy buffer scoped, `[7]` legacy buffer global,
-/// `[8]` pipeline sync calls.
-static BARRIER_STATS: [std::sync::atomic::AtomicU64; 9] =
-    [const { std::sync::atomic::AtomicU64::new(0) }; 9];
+/// `[8]` pipeline sync calls, `[9]` enhanced compute-only global barriers via `ID3D12GraphicsCommandList7::Barrier`.
+static BARRIER_STATS: [std::sync::atomic::AtomicU64; 10] =
+    [const { std::sync::atomic::AtomicU64::new(0) }; 10];
 
 /// Logs per-frame barrier counts and scoped/skipped savings.
 #[cfg(windows)]
 pub(crate) fn barrier_line(frames: f64) {
     use std::sync::atomic::Ordering::Relaxed;
-    let s: [f64; 9] = std::array::from_fn(|i| BARRIER_STATS[i].swap(0, Relaxed) as f64 / frames);
+    let s: [f64; 10] = std::array::from_fn(|i| BARRIER_STATS[i].swap(0, Relaxed) as f64 / frames);
     if s[0] + s[4] + s[8] > 0.0 {
         tracing::info!(
-            "barriers per frame (VICTORY_SCOPED_BARRIERS={}): enhanced {:.0} (skipped {:.0}, scoped {:.0}, global {:.0}); \
+            "barriers per frame (VICTORY_SCOPED_BARRIERS={}): enhanced {:.0} (skipped {:.0}, scoped {:.0}, compute_global {:.0}, global {:.0}); \
              legacy buffer {:.0} (skipped {:.0}, scoped {:.0}, global {:.0}); pipeline syncs {:.0}",
             scoped_barriers_mode(),
-            s[0], s[1], s[2], s[3],
+            s[0], s[1], s[2], s[9], s[3],
             s[4], s[5], s[6], s[7],
             s[8],
         );
@@ -2487,6 +2487,9 @@ fn layout_to_state(layout: u32) -> Option<u32> {
 ///   - low 32 bits = target legacy D3D12 state (or `u32::MAX` if no transition)
 pub(super) const SCOPED_TEX_BIT: u64 = 1 << 63;
 pub(super) const SCOPED_TEX_UAV_BIT: u64 = 1 << 62;
+/// Sentinel op tag for a compute-only enhanced global UAV barrier
+/// (`SYNC_COMPUTE_SHADING -> SYNC_COMPUTE_SHADING`, `UAV -> UAV`).
+pub(super) const SCOPED_COMPUTE_GLOBAL_TAG: u64 = 1 << 61;
 
 /// Decoded summary of a `D3D12_BARRIER_GROUP` array, safe to serialize inline
 /// into thin command lists (`list/thin.rs`) before the caller's stack memory
@@ -2521,8 +2524,22 @@ pub(super) fn decode_barrier_groups(count: u32, groups: *const u8) -> EncodedGro
                 // D3D12_BARRIER_TYPE_GLOBAL
                 // SAFETY: `g.count` valid `GlobalBarrier` entries.
                 let items = unsafe { std::slice::from_raw_parts(g.ptr.cast::<GlobalBarrier>(), g.count as usize) };
-                if items.iter().any(|b| enhanced_needs_sync(b.sync_before, b.sync_after, b.access_before, b.access_after)) {
-                    need_global = true;
+                for b in items {
+                    if enhanced_needs_sync(b.sync_before, b.sync_after, b.access_before, b.access_after) {
+                        const SYNC_COMPUTE: u32 = 0x80;
+                        if b.sync_before == SYNC_COMPUTE
+                            && b.sync_after == SYNC_COMPUTE
+                            && b.access_before == BARRIER_ACCESS_UNORDERED
+                            && b.access_after == BARRIER_ACCESS_UNORDERED
+                        {
+                            let entry = (SCOPED_COMPUTE_GLOBAL_TAG, 0u64);
+                            if !ops.contains(&entry) {
+                                ops.push(entry);
+                            }
+                        } else {
+                            need_global = true;
+                        }
+                    }
                 }
             }
             1 => {
@@ -2621,8 +2638,18 @@ pub(super) fn apply_encoded_groups(this: This, global: bool, ops: &[(u64, u64)])
     }
     let mut host: Vec<Barrier> = Vec::with_capacity(ops.len());
     let mut need_global = false;
+    let mut need_compute_global = false;
     let mut synced = false;
     for &(tag, res_bits) in ops {
+        if tag == SCOPED_COMPUTE_GLOBAL_TAG {
+            synced = true;
+            if list.list7.is_some() && crate::toggled!("VICTORY_ENHANCED_GLOBAL_BARRIER") {
+                need_compute_global = true;
+            } else {
+                need_global = true;
+            }
+            continue;
+        }
         let res = res_bits as This;
         if tag & SCOPED_TEX_BIT == 0 {
             // Buffer UAV barrier: scope to existing host shadow when available.
@@ -2637,9 +2664,11 @@ pub(super) fn apply_encoded_groups(this: This, global: bool, ops: &[(u64, u64)])
         } else {
             // Texture transition and/or targeted UAV barrier.
             let state = tag as u32;
+            let mut transitioned = false;
             if state != u32::MAX {
                 let wanted = crate::host::texture_state(state);
                 if let Some((texture, before)) = list.transition(res, wanted) {
+                    transitioned = true;
                     host.push(Barrier {
                         kind: 0,
                         flags: 0,
@@ -2649,7 +2678,9 @@ pub(super) fn apply_encoded_groups(this: This, global: bool, ops: &[(u64, u64)])
                     });
                 }
             }
-            if tag & SCOPED_TEX_UAV_BIT != 0 {
+            // A D3D12 Transition barrier between two distinct states already
+            // synchronizes and flushes prior writes to that texture.
+            if tag & SCOPED_TEX_UAV_BIT != 0 && !transitioned {
                 let tex_raw = crate::resource::twin_resource(res)
                     .or_else(|| crate::resource::host_resource(res))
                     .map(|h| h.as_raw().cast_const().cast());
@@ -2668,6 +2699,9 @@ pub(super) fn apply_encoded_groups(this: This, global: bool, ops: &[(u64, u64)])
         synced = true;
         host.retain(|b| b.kind != 2);
         host.push(UAV_BARRIER);
+        need_compute_global = false;
+    } else if need_compute_global {
+        BARRIER_STATS[9].fetch_add(1, Relaxed);
     } else if !host.is_empty() {
         BARRIER_STATS[2].fetch_add(1, Relaxed);
     } else {
@@ -2684,6 +2718,26 @@ pub(super) fn apply_encoded_groups(this: This, global: bool, ops: &[(u64, u64)])
         };
         // SAFETY: an open list and live resources.
         unsafe { list.list.ResourceBarrier(slice) };
+    }
+    if need_compute_global
+        && let Some(l7) = list.list7.as_ref()
+    {
+        use windows::Win32::Graphics::Direct3D12::*;
+        let gb = D3D12_GLOBAL_BARRIER {
+            SyncBefore: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            SyncAfter: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            AccessBefore: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            AccessAfter: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        };
+        let group = D3D12_BARRIER_GROUP {
+            Type: D3D12_BARRIER_TYPE_GLOBAL,
+            NumBarriers: 1,
+            Anonymous: D3D12_BARRIER_GROUP_0 {
+                pGlobalBarriers: &gb,
+            },
+        };
+        // SAFETY: an open `ID3D12GraphicsCommandList7` on a device supporting Enhanced Barriers.
+        unsafe { l7.Barrier(&[group]) };
     }
 }
 

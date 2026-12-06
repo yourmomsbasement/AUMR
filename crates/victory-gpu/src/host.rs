@@ -1646,6 +1646,9 @@ const BATCHES: u32 = 8;
 pub(crate) struct HostList {
     allocator: ID3D12CommandAllocator,
     pub(crate) list: ID3D12GraphicsCommandList,
+    /// Cached `ID3D12GraphicsCommandList7` when the host device supports D3D12
+    /// Enhanced Barriers, used for native compute-only global UAV barriers.
+    pub(crate) list7: Option<ID3D12GraphicsCommandList7>,
     /// Cached `ID3D12CommandList` interface pointer to avoid COM `QueryInterface` on every submit.
     cmd_list: ID3D12CommandList,
     /// Work for submission time, in recorded order.
@@ -5579,10 +5582,29 @@ impl Host {
                     ),
                 );
             }
+            let enhanced = {
+                static SUPPORTED: OnceLock<bool> = OnceLock::new();
+                *SUPPORTED.get_or_init(|| {
+                    let mut opts = D3D12_FEATURE_DATA_D3D12_OPTIONS12::default();
+                    let ok = self
+                        .device
+                        .CheckFeatureSupport(
+                            D3D12_FEATURE_D3D12_OPTIONS12,
+                            std::ptr::from_mut(&mut opts).cast(),
+                            size_of::<D3D12_FEATURE_DATA_D3D12_OPTIONS12>() as u32,
+                        )
+                        .is_ok()
+                        && opts.EnhancedBarriersSupported.as_bool();
+                    tracing::info!(enhanced_barriers = ok, "host D3D12 Enhanced Barriers support");
+                    ok
+                })
+            };
+            let list7 = enhanced.then(|| list.cast::<ID3D12GraphicsCommandList7>().ok()).flatten();
             let cmd_list: ID3D12CommandList = list.cast()?;
             Ok(HostList {
                 allocator,
                 list,
+                list7,
                 cmd_list,
                 deferred: Mutex::default(),
                 scratch: Mutex::default(),
@@ -11166,7 +11188,7 @@ impl Batch {
                         FLUSHES[2].fetch_add(skipped, Ordering::Relaxed);
                     }
                 });
-            } else if fast && total < 4 {
+            } else if fast && total < 2 {
                 for staging in due_ref {
                     staging.refresh();
                 }

@@ -5257,11 +5257,14 @@ impl Shadow {
         let _tl = crate::draw::phase::span(crate::draw::phase::RF_TAKE_LANDED);
         thread_local! {
             static TITLE: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
+            static RUNS: std::cell::RefCell<Vec<(usize, usize, bool)>> = const { std::cell::RefCell::new(Vec::new()) };
+            static DIRTY_RUNS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
         }
         let start = self.start as usize;
         let first = start / KERNEL_PAGE;
         // Runs of pages noted, and not noted (any more).
-        let mut runs: Vec<(usize, usize, bool)> = Vec::new();
+        let mut runs = RUNS.with_borrow_mut(std::mem::take);
+        runs.clear();
         {
             let mut guard = self.landings.lock().unwrap_or_else(|e| e.into_inner());
             let (bits, count) = &mut *guard;
@@ -5274,6 +5277,7 @@ impl Shadow {
                     self.landing.store(false, Ordering::Release);
                 }
                 drop(guard);
+                RUNS.with_borrow_mut(|slot| *slot = runs);
                 return self.copy(from, to, true);
             }
             let mut at = from;
@@ -5298,11 +5302,12 @@ impl Shadow {
             }
         }
         let batch_landed = crate::toggled!("VICTORY_BATCH_TAKE_LANDED");
-        let mut dirty_runs: Vec<(usize, usize)> = Vec::new();
+        let mut dirty_runs = DIRTY_RUNS.with_borrow_mut(std::mem::take);
+        dirty_runs.clear();
         let mut echo_same = 0u64;
         let mut echo_diff = 0u64;
         TITLE.with_borrow_mut(|title| {
-            for (from, to, noted) in runs {
+            for &(from, to, noted) in &runs {
                 if !noted {
                     self.copy(from, to, true);
                     continue;
@@ -5422,6 +5427,8 @@ impl Shadow {
                 }
             }
         });
+        RUNS.with_borrow_mut(|slot| *slot = runs);
+        DIRTY_RUNS.with_borrow_mut(|slot| *slot = dirty_runs);
         if echo_same > 0 {
             ECHO[0].fetch_add(echo_same, Ordering::Relaxed);
         }
