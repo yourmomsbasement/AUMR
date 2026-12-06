@@ -39,6 +39,9 @@ pub use victory_gpu::view_slot_freed;
 /// Event-driven texture upload, hold, and linger subsystem (`VICTORY_TEXEVENTS`).
 #[cfg(windows)]
 pub use victory_gpu::texevents;
+/// Demand-committed write-combined heap (`VICTORY_WC_DEMAND`).
+#[cfg(windows)]
+pub use victory_gpu::wcdemand;
 /// Guest `CLFLUSHOPT` range-publish notification into `victory_gpu::watch`.
 #[cfg(windows)]
 pub use victory_gpu::title_memory_published;

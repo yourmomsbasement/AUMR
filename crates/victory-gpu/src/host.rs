@@ -6097,6 +6097,7 @@ impl Host {
             crate::descriptor::host::invalidate_list_views();
         }
         crate::mips::log_summary_if_due();
+        crate::wcdemand::log_stats_if_due();
         (fence_out, remake_slots)
     }
 

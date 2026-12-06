@@ -37,6 +37,19 @@ pub struct PagerWindows {
     pub window_b: usize,
 }
 
+/// Demand-committed write-combined heap hook metadata.
+#[derive(Debug, Clone, Copy)]
+pub struct WcHeapDemand {
+    /// `(rva, console_size)` entries in the title's heap-size table to enlarge.
+    pub wc_heap: [(usize, u64); 2],
+    /// Global address of the write-combined heap allocator object.
+    pub allocator: usize,
+    /// `xmem_extheap_alloc_vfn(allocator, size, align)`
+    pub alloc: Function,
+    /// `xmem_extheap_free_vfn(allocator, address)`
+    pub free: Function,
+}
+
 /// Texture-event hook table for a single executable build.
 #[derive(Debug, Clone, Copy)]
 pub struct TextureHooks {
@@ -49,6 +62,8 @@ pub struct TextureHooks {
     pub video_planes: Option<VideoPlanes>,
     /// Pager window globals for translating window-B addresses.
     pub pager_windows: Option<PagerWindows>,
+    /// Demand-committed write-combined heap hooks and capacity table.
+    pub wc_demand: Option<WcHeapDemand>,
     /// Transient constant-buffer allocation alignment immediates (16 -> 256 bytes).
     pub constant_alignments: &'static [usize],
 }
@@ -85,6 +100,20 @@ const TEXTURE_HOOKS: &[TextureHooks] = &[TextureHooks {
         window_a: 0x9E1_DAC0,
         window_size: 0x9E1_DAC8,
         window_b: 0x9E1_DAD0,
+    }),
+    wc_demand: Some(WcHeapDemand {
+        wc_heap: [(0x618_6268, 0x4FD0_0000), (0x618_62B8, 0x8970_0000)],
+        allocator: 0x71C_2808,
+        alloc: Function {
+            rva: 0x221_A620,
+            entry: &[0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28],
+            rip_relative: &[],
+        },
+        free: Function {
+            rva: 0x53E_A000,
+            entry: &[0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20],
+            rip_relative: &[],
+        },
     }),
     constant_alignments: &[
         0x4D9_F530,

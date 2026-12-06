@@ -74,6 +74,8 @@ pub mod mips;
 pub mod slotfree;
 #[cfg(windows)]
 pub mod texevents;
+#[cfg(windows)]
+pub mod wcdemand;
 pub mod list;
 pub mod object;
 pub mod pipeline;

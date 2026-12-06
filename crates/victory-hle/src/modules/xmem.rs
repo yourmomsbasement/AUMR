@@ -105,6 +105,7 @@ pub extern "system" fn XMemVirtualAlloc(
             0
         },
     };
+    let asked_kind = kind;
     let asked = protect;
     let mut protect = match protect & HOST_PROTECTION {
         0 => PAGE_NOACCESS,
@@ -124,6 +125,10 @@ pub extern "system" fn XMemVirtualAlloc(
         protect = PAGE_NOACCESS;
     }
     let mut kind = kind & !(PAGES_2M | PAGES_64K_BIT);
+    let on_demand = base.is_null() && victory_gpu::wcdemand::on_demand(asked_kind, flags, asked);
+    if on_demand {
+        kind &= !MEM_COMMIT;
+    }
     if placeholder {
         kind |= MEM_RESERVE | MEM_RESERVE_PLACEHOLDER;
     }
@@ -183,6 +188,9 @@ pub extern "system" fn XMemVirtualAlloc(
     }
     if !at.is_null() && !placeholder {
         victory_gpu::title_memory_allocated(at as usize, size);
+    }
+    if on_demand && !at.is_null() {
+        victory_gpu::wcdemand::reserved(at as usize, size, protect);
     }
     if !at.is_null() {
         let committed = if kind & MEM_COMMIT != 0 { size as u64 } else { 0 };
