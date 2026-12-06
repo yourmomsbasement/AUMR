@@ -33,6 +33,9 @@ pub use victory_gpu::mips;
 /// Deferred return of freed title view-pool slots (`VICTORY_SLOTFREE`).
 #[cfg(windows)]
 pub use victory_gpu::slotfree;
+/// Notifies the host descriptor heap when a freed view-pool slot is cleared.
+#[cfg(windows)]
+pub use victory_gpu::view_slot_freed;
 /// Event-driven texture upload, hold, and linger subsystem (`VICTORY_TEXEVENTS`).
 #[cfg(windows)]
 pub use victory_gpu::texevents;

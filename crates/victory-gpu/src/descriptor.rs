@@ -186,24 +186,47 @@ const SHADER_VISIBLE: u32 = 1;
 /// descriptors, and by [`sync_heaps`]), alone only where heaps come and go.
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
+/// Lock-free snapshot of [`SHADER_HEAPS`] for hot descriptor-write paths
+/// (`mirror`, `remake_mip_slot`, `mirror_now`, `view_slot_freed`). Published
+/// only when a shader-visible heap is created or dropped (a few times per run).
+#[cfg(windows)]
+static SHADER_HEAPS_READ: std::sync::atomic::AtomicPtr<Vec<(u64, u64, usize)>> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+#[cfg(windows)]
+fn shader_heaps_change(f: impl FnOnce(&mut Vec<(u64, u64, usize)>)) {
+    let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
+    f(&mut heaps);
+    let read = Box::leak(Box::new(heaps.clone()));
+    SHADER_HEAPS_READ.store(read, std::sync::atomic::Ordering::Release);
+}
+
+#[cfg(windows)]
+fn shader_slot<'a>(handle: u64) -> Option<(&'a Heap, u32)> {
+    // SAFETY: null, or a leaked snapshot published by `shader_heaps_change`.
+    let heaps = unsafe { SHADER_HEAPS_READ.load(std::sync::atomic::Ordering::Acquire).as_ref() }?;
+    let &(_, _, at) = heaps
+        .iter()
+        .find(|&&(start, end, _)| (start..end).contains(&handle))?;
+    // SAFETY: registered heaps stay alive while the title writes descriptors into them.
+    let heap = unsafe { &*(at as *const Heap) };
+    Some((heap, heap.index(handle)?))
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
-/// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
-/// so `Heap::drop` cannot free the heap concurrently.
+/// is in a shader-visible heap.
 #[cfg(windows)]
 fn mirror(handle: u64) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let Some(&(_, _, at)) = heaps
-        .iter()
-        .find(|&&(start, end, _)| (start..end).contains(&handle))
-    else {
+    let Some((heap, index)) = shader_slot(handle) else {
         return;
     };
-    // SAFETY: registered heaps stay alive until `Heap::drop`, which takes
-    // the `SHADER_HEAPS` lock we hold here.
-    let heap = unsafe { &*(at as *const Heap) };
-    let Some(index) = heap.index(handle) else {
+    // Fast path: once the host heap is initialized, avoid taking `pending.lock()`.
+    if let Some(host) = heap.host.get() {
+        if let Some(host) = host {
+            host.mirror(index, handle, false);
+        }
         return;
-    };
+    }
     let mut pending = heap.pending.lock().unwrap_or_else(|e| e.into_inner());
     match heap.host.get() {
         None => pending.push(index),
@@ -215,6 +238,21 @@ fn mirror(handle: u64) {
         }
     }
 }
+
+/// Notifies the host heap that the title freed view-pool slot `handle`
+/// (its record's first word has been cleared by `slotfree::defer`).
+#[cfg(windows)]
+pub fn view_slot_freed(handle: u64) {
+    if let Some((heap, index)) = shader_slot(handle)
+        && let Some(Some(host)) = heap.host.get()
+    {
+        host.buffer_slot_freed(index);
+    }
+}
+
+/// Non-Windows stub for [`view_slot_freed`].
+#[cfg(not(windows))]
+pub fn view_slot_freed(_handle: u64) {}
 
 /// Whether [`sync_heaps`] is done (`VICTORY_HEAP_SYNC=0`: not).
 #[cfg(windows)]
@@ -955,8 +993,7 @@ pub(crate) fn constant_slots(
 impl Drop for Heap {
     fn drop(&mut self) {
         let at = std::ptr::from_ref::<Heap>(self) as usize;
-        let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-        heaps.retain(|&(_, _, h)| h != at);
+        shader_heaps_change(|heaps| heaps.retain(|&(_, _, h)| h != at));
     }
 }
 
@@ -1861,16 +1898,7 @@ pub(crate) fn write_mip_view(handle: u64, resource: &[u32; 14], desc: &[u32; 16]
 /// handle swapped to a new `Hosted` GPU texture in `Host::mips_send`.
 #[cfg(windows)]
 pub(crate) fn remake_mip_slot(handle: u64) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let Some(&(_, _, at)) = heaps
-        .iter()
-        .find(|&&(start, end, _)| (start..end).contains(&handle))
-    else {
-        return;
-    };
-    // SAFETY: registered heaps stay alive until `Heap::drop`, which takes `SHADER_HEAPS`.
-    let heap = unsafe { &*(at as *const Heap) };
-    let Some(index) = heap.index(handle) else {
+    let Some((heap, index)) = shader_slot(handle) else {
         return;
     };
     if let Some(Some(host)) = heap.host.get() {
@@ -1882,16 +1910,7 @@ pub(crate) fn remake_mip_slot(handle: u64) {
 /// used by `texevents` right after its `CopyTextureRegion` upload is queued.
 #[cfg(windows)]
 pub(crate) fn mirror_now(handle: u64) {
-    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
-    let Some(&(_, _, at)) = heaps
-        .iter()
-        .find(|&&(start, end, _)| (start..end).contains(&handle))
-    else {
-        return;
-    };
-    // SAFETY: registered heaps stay alive until `Heap::drop`, which takes `SHADER_HEAPS`.
-    let heap = unsafe { &*(at as *const Heap) };
-    let Some(index) = heap.index(handle) else {
+    let Some((heap, index)) = shader_slot(handle) else {
         return;
     };
     if let Some(Some(host)) = heap.host.get() {
@@ -2205,15 +2224,14 @@ pub(crate) extern "system" fn create_heap(
         #[cfg(windows)]
         pending: Default::default(),
         #[cfg(windows)]
-        written: (placed && visible)
+        written: (placed && visible && sync_on())
             .then(|| crate::watch::track(start as usize, size as usize, true))
             .flatten(),
     });
     #[cfg(windows)]
     if visible {
         let at = std::ptr::from_ref::<Heap>(&heap) as usize;
-        let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
-        heaps.push((start, start + size, at));
+        shader_heaps_change(|heaps| heaps.push((start, start + size, at)));
     }
     #[cfg(not(windows))]
     let _ = visible;

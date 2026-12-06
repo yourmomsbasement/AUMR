@@ -73,12 +73,10 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_POOL_SMALL", "1"),
     ("VICTORY_TABLED_REREAD", "1"),
     ("VICTORY_QUEUE_HOST_TEXTURES", "0"),
-    // Descriptor heaps' records
-    ("VICTORY_HEAP_SYNC_FIRST", "1"),
-    ("VICTORY_SYNC_IN_PLACE", "1"),
+    // Descriptor heaps' records: direct mirroring via Create*View,
+    // CopyDescriptors*, slotfree, and draw-time table reads (no page scan).
+    ("VICTORY_HEAP_SYNC", "0"),
     ("VICTORY_SPANS_QUICK", "1"),
-    ("VICTORY_SYNC_FINE", "1"),
-    ("VICTORY_HEAP_SYNC_AT_SUBMIT", "1"),
     // Light without the title's ray tracing
     ("VICTORY_AMBIENT", "0.8"),
     ("VICTORY_AMBIENT_AIR", "1.5"),

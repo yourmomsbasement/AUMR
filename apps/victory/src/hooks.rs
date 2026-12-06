@@ -10,6 +10,7 @@ static WINDOW_GLOBALS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 
 extern "system" fn view_pool_freed(slot: u64) -> u64 {
     victory_hle::slotfree::defer(slot);
+    victory_hle::view_slot_freed(slot);
     0
 }
 

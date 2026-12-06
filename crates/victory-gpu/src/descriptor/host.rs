@@ -35,6 +35,13 @@ impl Slots {
         Slots(bits)
     }
 
+    fn contains(&self, slot: u32) -> bool {
+        let bit = 1 << (slot % 64);
+        self.0
+            .get(slot as usize / 64)
+            .is_some_and(|bits| bits.load(std::sync::atomic::Ordering::Acquire) & bit != 0)
+    }
+
     fn put(&self, slot: u32) {
         if let Some(bits) = self.0.get(slot as usize / 64) {
             bits.fetch_or(1 << (slot % 64), std::sync::atomic::Ordering::AcqRel);
@@ -3771,6 +3778,15 @@ impl HostHeap {
     /// last call.
     pub(crate) fn buffer_changes(&self) -> Vec<u32> {
         self.changed.take()
+    }
+
+    /// Marks a freed view-pool slot in `changed` if it previously held a buffer
+    /// view so the next buffer sweep observes the cleared record immediately
+    /// without full-heap write-watch scanning.
+    pub(crate) fn buffer_slot_freed(&self, index: u32) {
+        if !self.sampler && self.buffers.contains(index) {
+            self.changed.put(index);
+        }
     }
 
     /// Records what title slot `index` now holds for shaders that pick
