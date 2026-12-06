@@ -1886,6 +1886,7 @@ fn record(handle: u64, view: View) {
 #[cfg(windows)]
 pub(crate) fn slot_returning(handle: u64) {
     mirror(handle);
+    view_slot_freed(handle);
 }
 
 /// Writes a mip-handle SRV record directly into descriptor slot `handle`.

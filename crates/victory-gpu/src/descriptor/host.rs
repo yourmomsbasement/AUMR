@@ -4742,6 +4742,12 @@ impl HostHeap {
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
+            // If `slotfree` is holding this slot back for in-flight GPU work,
+            // leave the host descriptor and kept resource alive until
+            // `slotfree::send()` releases the hold and calls `slot_returning`.
+            if crate::slotfree::holds(handle) {
+                return None;
+            }
             if shown != 0 {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
