@@ -33,6 +33,11 @@ const SETTINGS: &[(&str, &str)] = &[
     ("VICTORY_ASYNC_QUEUE", "1"),
     ("VICTORY_JOIN_PARTS", "8"),
     ("VICTORY_RELAY", "2"),
+    // Stage 2 settles in-flight GPU work at Present (preventing stage-3
+    // `late_free_present` cross-frame descriptor/buffer overwrites that cause
+    // texture flashing) while keeping full intra-frame pipelining and
+    // `merge_under_writes`.
+    ("VICTORY_LATE_WAIT", "2"),
     ("VICTORY_RELAY_COPY", "1"),
     ("VICTORY_WIDE_BACK", "1"),
     ("VICTORY_CARD_REHASH_RUNS", "1"),
