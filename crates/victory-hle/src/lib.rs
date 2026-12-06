@@ -30,6 +30,9 @@ pub use victory_gpu::streamline;
 /// Deferred return of freed title view-pool slots (`VICTORY_SLOTFREE`).
 #[cfg(windows)]
 pub use victory_gpu::slotfree;
+/// Event-driven texture upload, hold, and linger subsystem (`VICTORY_TEXEVENTS`).
+#[cfg(windows)]
+pub use victory_gpu::texevents;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::replay;
 

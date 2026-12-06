@@ -536,6 +536,7 @@ pub(crate) fn views_in(at: usize, len: usize) -> Vec<(usize, usize, usize, u64)>
 /// maps anew).
 pub(crate) fn views_gone(at: usize, len: usize) {
     crate::tiled_pool::on_unmap(at, len);
+    crate::texevents::on_unmapped(at, len);
     let mut v = views_mut();
     if v.views.is_empty() {
         return;

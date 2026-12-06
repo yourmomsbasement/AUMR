@@ -3431,7 +3431,7 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
 /// The resource [`texture_at`] made for a texture placed at `address` with
 /// the description `desc`, if it has made one: never made here (for the
 /// frame listing, which must not count as a use).
-#[cfg(all(windows, feature = "diagnostics"))]
+#[cfg(windows)]
 pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;
@@ -3591,7 +3591,30 @@ extern "system" fn map(this: This, _sub: u32, _read: *const c_void, out: *mut *m
     }
     S_OK
 }
-extern "system" fn unmap(_: This, _sub: u32, _written: *const c_void) {}
+/// Returns all live title-filled texture resources whose backing data starts at `address`.
+#[cfg(windows)]
+pub(crate) fn textures_at_address(address: u64) -> Vec<This> {
+    if address == 0 {
+        return Vec::new();
+    }
+    let all = textures();
+    let mut out = Vec::new();
+    for &at in all.iter() {
+        // SAFETY: `all` holds the `TEXTURES` lock; every entry is live until `Drop for Resource`.
+        let r = unsafe { &*(at as *const Resource) };
+        if r.data() as u64 == address && fills(&r.desc) {
+            out.push(at as This);
+        }
+    }
+    out
+}
+
+extern "system" fn unmap(this: This, _sub: u32, _written: *const c_void) {
+    #[cfg(windows)]
+    crate::texevents::object_unmapped(this);
+    #[cfg(not(windows))]
+    let _ = this;
+}
 extern "system" fn resource_desc(this: This, out: *mut ResourceDesc) {
     if !out.is_null() {
         // SAFETY: checked non-null; the title passes room for a description.

@@ -5698,6 +5698,148 @@ impl Host {
         }
     }
 
+    /// Drains ready event-driven texture uploads (`crate::texevents`), executes
+    /// them on the direct queue ahead of the current submission's command lists,
+    /// and returns `(direct_fence_if_submitted, post_heap_sync_actions)`.
+    fn texevents_send(
+        &self,
+        submitted: &mut u64,
+    ) -> (Option<u64>, Option<(Vec<u64>, Vec<u64>, Vec<u64>)>) {
+        const COPY_DEST: u32 = 0x400;
+        const ALL_SHADER_RESOURCE: u32 = 0xC0;
+        let host_state = |state: u32| D3D12_RESOURCE_STATES(state as i32);
+
+        let Some(drained) = crate::texevents::take_ready() else {
+            return (None, None);
+        };
+        let post = (!drained.unhold.is_empty()
+            || !drained.mirrors.is_empty()
+            || !drained.lingered_done.is_empty())
+        .then_some((drained.unhold, drained.mirrors, drained.lingered_done));
+        if drained.uploads.is_empty() {
+            return (None, post);
+        }
+
+        // Open a direct command list (reusing the cached list when shared
+        // allocators are enabled, or a one-shot allocator+list otherwise).
+        static LIST: Mutex<Option<ID3D12GraphicsCommandList>> = Mutex::new(None);
+        let (list, lease, owned_alloc): (
+            ID3D12GraphicsCommandList,
+            Option<crate::allocators::Lease>,
+            Option<ID3D12CommandAllocator>,
+        ) = if crate::allocators::enabled() {
+            let mut slot = LIST.lock().unwrap_or_else(|e| e.into_inner());
+            let list = match slot.as_ref() {
+                Some(l) => l.clone(),
+                None => match crate::allocators::closed_list(crate::allocators::DIRECT, &self.device) {
+                    Ok(l) => {
+                        *slot = Some(l.clone());
+                        l
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "texevents: could not create command list");
+                        return (None, post);
+                    }
+                },
+            };
+            drop(slot);
+            match crate::allocators::open(crate::allocators::DIRECT, &list) {
+                Ok(lease) => (list, Some(lease), None),
+                Err(e) => {
+                    tracing::warn!(error = %e, "texevents: could not open command list");
+                    return (None, post);
+                }
+            }
+        } else {
+            // SAFETY: plain D3D12 allocator + list creation on our device.
+            let made: windows::core::Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> = unsafe {
+                (|| {
+                    let allocator: ID3D12CommandAllocator =
+                        self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                    let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
+                        0,
+                        D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        &allocator,
+                        None,
+                    )?;
+                    Ok((allocator, list))
+                })()
+            };
+            match made {
+                Ok((alloc, list)) => (list, None, Some(alloc)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "texevents: could not create fallback command list");
+                    return (None, post);
+                }
+            }
+        };
+
+        let mut seen: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>> =
+            Default::default();
+        let mut to_copy = Vec::with_capacity(drained.uploads.len());
+        let mut to_srv = Vec::with_capacity(drained.uploads.len());
+        for upload in &drained.uploads {
+            let key = std::sync::Arc::as_ptr(&upload.copy) as usize;
+            if !seen.insert(key) {
+                continue;
+            }
+            let real = upload.copy.state.swap(ALL_SHADER_RESOURCE, Ordering::Relaxed);
+            if real != COPY_DEST {
+                to_copy.push(transition(
+                    &upload.copy.texture,
+                    host_state(real),
+                    host_state(COPY_DEST),
+                ));
+            }
+            to_srv.push(transition(
+                &upload.copy.texture,
+                host_state(COPY_DEST),
+                host_state(ALL_SHADER_RESOURCE),
+            ));
+        }
+
+        // SAFETY: `list` is open; all textures and staging buffers stay alive
+        // through `drained.uploads`, which is retired after submission.
+        let closed = unsafe {
+            if !to_copy.is_empty() {
+                list.ResourceBarrier(&to_copy);
+            }
+            for upload in &drained.uploads {
+                upload.record(&list);
+            }
+            if !to_srv.is_empty() {
+                list.ResourceBarrier(&to_srv);
+            }
+            list.Close()
+        };
+        if let Err(e) = closed {
+            tracing::warn!(error = %e, "texevents: command list close failed");
+            return (None, post);
+        }
+
+        let Ok(cmd): windows::core::Result<ID3D12CommandList> = list.cast() else {
+            return (None, post);
+        };
+        crate::texture::gpu_detile_sync_queue(&self.queue);
+        *submitted += 1;
+        // SAFETY: `cmd` is closed; `self.queue` and `self.fence` are ours.
+        let signalled = unsafe {
+            self.queue.ExecuteCommandLists(&[Some(cmd)]);
+            let res = self.queue.Signal(&self.fence, *submitted);
+            if res.is_ok() {
+                DIRECT_SIGNALLED.fetch_max(*submitted, Ordering::Release);
+            }
+            res
+        };
+        if let Err(e) = signalled {
+            tracing::warn!(error = %e, "texevents: queue signal failed");
+        }
+        // Keep uploads, allocator lease, and any fallback allocator+list alive
+        // until the GPU finishes executing this command list.
+        retire((drained.uploads, lease, owned_alloc, list));
+        (Some(*submitted), post)
+    }
+
     fn make_list(&self) -> windows::core::Result<HostList> {
         // SAFETY: plain object creation.
         unsafe {
@@ -7922,6 +8064,8 @@ impl Host {
         } else if ahead_of_writes() {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
+        stage.next("submit: event-driven texture uploads");
+        let (texevents_fence, texevents_post) = self.texevents_send(&mut submitted);
         stage.next("submit: the lists' steps");
         let mut pending_preludes: Vec<(usize, usize, PreludePlan)> = Vec::new();
         let mut prelude_lists_seen: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>> =
@@ -8071,6 +8215,17 @@ impl Host {
         }
         // Return any held view-pool slots whose GPU flights have retired.
         crate::slotfree::send();
+        // Flip event-staged descriptor slots and clear retired lingers now that
+        // their uploads are queued and `heaps_synced` has finished.
+        if let Some((unhold, mirrors, lingered_done)) = texevents_post {
+            crate::texevents::finish_unhold(&unhold);
+            for h in mirrors {
+                crate::descriptor::mirror_now(h);
+            }
+            for h in lingered_done {
+                crate::descriptor::slot_returning(h);
+            }
+        }
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
@@ -8103,7 +8258,13 @@ impl Host {
                 let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
                 // SAFETY: closed lists; queues and fences are ours.
                 let signalled = unsafe {
-                    if let Some((wait_val, _)) = placed.and_then(|p| p.wait)
+                    let wait_direct = placed
+                        .and_then(|p| p.wait)
+                        .map(|(v, _)| v)
+                        .into_iter()
+                        .chain(texevents_fence)
+                        .max();
+                    if let Some(wait_val) = wait_direct
                         && self.fence.GetCompletedValue() < wait_val
                     {
                         let _ = self.compute_queue.Wait(&self.fence, wait_val);

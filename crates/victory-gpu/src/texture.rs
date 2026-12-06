@@ -1199,6 +1199,37 @@ impl PreludeUpload {
     }
 }
 
+/// Stages a title texture off-band for the event-driven texture upload path
+/// (`crate::texevents`). Refreshes the staging buffer (using GPU detiling on
+/// ReBAR GPUs when enabled) and returns a [`PreludeUpload`] if the host copy
+/// needs a `CopyTextureRegion` before the next submission.
+pub(crate) fn prepare_event_upload(resource: This, first: u32, force: bool) -> Option<PreludeUpload> {
+    use std::sync::atomic::Ordering::Relaxed;
+    if host_wrote(resource as usize) {
+        return None;
+    }
+    let copy = crate::resource::host_copy(resource)?;
+    ahead::listed(&copy);
+    let staging = staging(resource, &copy, first)?;
+    crate::host::note_used(&staging.used);
+    if force {
+        staging.exact.store(true, Relaxed);
+        staging.forget();
+    } else if staging.on_demand && staging.judgement() != staging.judged() {
+        staging.forget();
+        staging.dirty.store(true, Relaxed);
+    }
+    staging.refresh();
+    let on_demand = if staging.on_demand {
+        crate::resource::host_tiled(resource)
+    } else {
+        None
+    };
+    let upload = PreludeUpload { staging, copy, on_demand };
+    upload.finish_refresh()?;
+    Some(upload)
+}
+
 fn record_upload(
     list: &HostList,
     resource: This,

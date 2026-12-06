@@ -70,6 +70,8 @@ mod launch;
 mod specialize;
 #[cfg(windows)]
 pub mod slotfree;
+#[cfg(windows)]
+pub mod texevents;
 pub mod list;
 pub mod object;
 pub mod pipeline;

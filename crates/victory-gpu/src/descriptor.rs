@@ -588,10 +588,14 @@ pub(crate) fn sync_heaps() {
                             continue;
                         }
                     }
-                    // No view, in a slot that shows none (or is held back by `slotfree`
-                    // for in-flight GPU work): nothing to make or unmake.
+                    // No view, in a slot that shows none (or is held back by `slotfree` /
+                    // `texevents` for in-flight GPU work): nothing to make or unmake.
                     let handle = start + u64::from(index) * step;
-                    if word(0) != VIEW_TAG && (host.shows_none(index) || crate::slotfree::holds(handle)) {
+                    if word(0) != VIEW_TAG
+                        && (host.shows_none(index)
+                            || crate::slotfree::holds(handle)
+                            || crate::texevents::holds_slot(handle))
+                    {
                         out.nothing += 1;
                         continue;
                     }
@@ -1815,11 +1819,32 @@ fn record(handle: u64, view: View) {
     mirror(handle);
 }
 
-/// Called by `slotfree` just before returning a held view-pool slot to the
-/// title's free list: mirrors the zeroed record to NULL on its host heap.
+/// Called by `slotfree` or `texevents` when a held/lingered slot can be
+/// mirrored cleanly to its host heap.
 #[cfg(windows)]
 pub(crate) fn slot_returning(handle: u64) {
     mirror(handle);
+}
+
+/// Immediately mirrors `handle` onto its host descriptor heap (`for_draw = true`),
+/// used by `texevents` right after its `CopyTextureRegion` upload is queued.
+#[cfg(windows)]
+pub(crate) fn mirror_now(handle: u64) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(&(_, _, at)) = heaps
+        .iter()
+        .find(|&&(start, end, _)| (start..end).contains(&handle))
+    else {
+        return;
+    };
+    // SAFETY: registered heaps stay alive until `Heap::drop`, which takes `SHADER_HEAPS`.
+    let heap = unsafe { &*(at as *const Heap) };
+    let Some(index) = heap.index(handle) else {
+        return;
+    };
+    if let Some(Some(host)) = heap.host.get() {
+        host.mirror(index, handle, true);
+    }
 }
 
 /// The title released `resource`: the views naming it go stale.
@@ -1950,6 +1975,8 @@ pub(crate) extern "system" fn create_placed_srv(
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
         record(handle, View::Placed(false, resource, desc));
+        #[cfg(windows)]
+        crate::texevents::on_placed_srv(handle, &resource, &desc);
     }
 }
 

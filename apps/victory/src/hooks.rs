@@ -3,10 +3,79 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static VIEW_POOL_FREE: AtomicUsize = AtomicUsize::new(0);
+static TEX_UNLOCK: AtomicUsize = AtomicUsize::new(0);
+static VIDEO_WRITEBACK: AtomicUsize = AtomicUsize::new(0);
+static VIDEO_FIELDS: [AtomicUsize; 9] = [const { AtomicUsize::new(0) }; 9];
+static WINDOW_GLOBALS: [AtomicUsize; 3] = [const { AtomicUsize::new(0) }; 3];
 
 extern "system" fn view_pool_freed(slot: u64) -> u64 {
     victory_hle::slotfree::defer(slot);
     0
+}
+
+extern "system" fn tex_unlocking(lock: *mut u8) -> u64 {
+    // SAFETY: trampoline matches original single-argument signature.
+    let original: extern "system" fn(*mut u8) -> u64 =
+        unsafe { std::mem::transmute(TEX_UNLOCK.load(Ordering::Acquire)) };
+    let mode = if lock.is_null() {
+        0
+    } else {
+        // SAFETY: title passed a live lock descriptor; mode byte sits at +0x3C.
+        unsafe { lock.add(0x3C).read() }
+    };
+    victory_hle::texevents::unlocking(Some(mode));
+    let result = original(lock);
+    victory_hle::texevents::unlocking(None);
+    result
+}
+
+extern "system" fn planes_written_back(player: u64, b: u64, c: u64, d: u64) -> u64 {
+    // SAFETY: trampoline matches original signature.
+    let original: extern "system" fn(u64, u64, u64, u64) -> u64 =
+        unsafe { std::mem::transmute(VIDEO_WRITEBACK.load(Ordering::Acquire)) };
+    let result = original(player, b, c, d);
+    let p = player as *const u8;
+    if p.is_null() {
+        return result;
+    }
+    let field = |i: usize| VIDEO_FIELDS[i].load(Ordering::Relaxed);
+    let [no_textures_at, state_at, playing, set_at, sets_at, set_stride, plane_stride, sets, planes] =
+        std::array::from_fn(field);
+    // SAFETY: live player pointer with build-matched field offsets.
+    let (no_textures, state) = unsafe { (p.add(no_textures_at).read(), p.add(state_at).read()) };
+    if no_textures != 0 || usize::from(state) != playing {
+        return result;
+    }
+    // SAFETY: as above.
+    let set = unsafe { p.add(set_at).cast::<u32>().read_unaligned() };
+    if set as usize >= sets {
+        return result;
+    }
+    let mut present = Vec::with_capacity(planes);
+    for plane in 0..planes {
+        // SAFETY: as above; each plane entry is `plane_stride` bytes `{ptr: u64, allocate: u32}`.
+        let (buffer, allocate) = unsafe {
+            let at = p.add(sets_at + set_stride * set as usize + plane_stride * plane);
+            (at.cast::<u64>().read_unaligned(), at.add(8).cast::<u32>().read_unaligned())
+        };
+        if allocate != 0 && buffer != 0 {
+            present.push((plane as u32, buffer as usize));
+        }
+    }
+    if !present.is_empty() {
+        let win_a = WINDOW_GLOBALS[0].load(Ordering::Relaxed);
+        let (window_a, window_size, window_b) = if win_a != 0 {
+            // SAFETY: title globals inside the mapped image (8 bytes each).
+            let read = |i: usize| unsafe {
+                (WINDOW_GLOBALS[i].load(Ordering::Relaxed) as *const usize).read_volatile()
+            };
+            (read(0), read(1), read(2))
+        } else {
+            (0, 0, 0)
+        };
+        victory_hle::texevents::video_written(window_a, window_size, window_b, &present);
+    }
+    result
 }
 
 /// Installs build-matched texture-event detours in the mapped title image at `base`.
@@ -15,6 +84,11 @@ pub(crate) fn install_texture_hooks(blake3_hex: &str, base: usize) {
     let Some(hooks) = victory_game::hooks::texture_hooks(blake3_hex) else {
         return;
     };
+    if let Some(w) = hooks.pager_windows {
+        WINDOW_GLOBALS[0].store(base + w.window_a, Ordering::Relaxed);
+        WINDOW_GLOBALS[1].store(base + w.window_size, Ordering::Relaxed);
+        WINDOW_GLOBALS[2].store(base + w.window_b, Ordering::Relaxed);
+    }
     if let Some(f) = hooks.view_pool_free {
         // SAFETY: `blake3_hex` matched the build table, `base` is the mapped
         // image, and no title code is executing yet.
@@ -36,6 +110,65 @@ pub(crate) fn install_texture_hooks(blake3_hex: &str, base: usize) {
             }
             Err(e) => {
                 eprintln!("hook           desc_view_pool_free at +{:#x} not placed: {e}", f.rva);
+            }
+        }
+    }
+    if let Some(f) = hooks.tex_unlock {
+        // SAFETY: as above.
+        match unsafe {
+            victory_loader::detour(
+                base + f.rva,
+                f.entry,
+                f.rip_relative,
+                tex_unlocking as *const () as usize,
+                &TEX_UNLOCK,
+            )
+        } {
+            Ok(()) => {
+                println!(
+                    "hook           tex_unlock at +{:#x} (CPU texture unlock upload active)",
+                    f.rva
+                );
+            }
+            Err(e) => {
+                eprintln!("hook           tex_unlock at +{:#x} not placed: {e}", f.rva);
+            }
+        }
+    }
+    if let Some(v) = hooks.video_planes {
+        let fields = [
+            v.no_textures_at,
+            v.state_at,
+            v.playing,
+            v.set_at,
+            v.sets_at,
+            v.set_stride,
+            v.plane_stride,
+            v.sets,
+            v.planes,
+        ];
+        for (slot, value) in VIDEO_FIELDS.iter().zip(fields) {
+            slot.store(value, Ordering::Relaxed);
+        }
+        let f = v.writeback;
+        // SAFETY: as above.
+        match unsafe {
+            victory_loader::detour(
+                base + f.rva,
+                f.entry,
+                f.rip_relative,
+                planes_written_back as *const () as usize,
+                &VIDEO_WRITEBACK,
+            )
+        } {
+            Ok(()) => {
+                println!(
+                    "hook           video_planes at +{:#x} (video plane upload active)",
+                    f.rva
+                );
+            }
+            Err(e) => {
+                eprintln!("hook           video_planes at +{:#x} not placed: {e}", f.rva);
             }
         }
     }
