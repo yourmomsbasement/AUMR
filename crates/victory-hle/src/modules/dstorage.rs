@@ -595,6 +595,8 @@ struct Job {
     request: Request,
     note: Note,
     staging: u64,
+    #[cfg(windows)]
+    into: Option<victory_gpu::mips::Destination>,
 }
 
 // SAFETY: as for `Lane`.
@@ -776,7 +778,7 @@ pub(crate) mod stream_log {
 fn work(scheduler: &'static Scheduler) {
     let mut lanes = scheduler.lock();
     loop {
-        let Some(job) = lanes.start() else {
+        let Some(mut job) = lanes.start() else {
             lanes = scheduler.work.wait(lanes).unwrap_or_else(|e| e.into_inner());
             continue;
         };
@@ -784,7 +786,14 @@ fn work(scheduler: &'static Scheduler) {
         let started = std::time::Instant::now();
         let traced = Traced::start(&job);
         let reading = victory_gpu::timeline::span("streaming: a request");
+        #[cfg(windows)]
+        let result = execute(&job.request, job.into.as_ref());
+        #[cfg(not(windows))]
         let result = execute(&job.request);
+        #[cfg(windows)]
+        if let Some(into) = job.into.take() {
+            victory_gpu::mips::landed(into, result.is_ok());
+        }
         reading.end();
         walls_request(&job.request, &result, started);
         stream_log::request(&job, started, &result);
@@ -846,14 +855,15 @@ impl Lanes {
             .filter_map(|(&id, l)| Some((l.clock, l.reads.front()?.0, id)))
             .min()?;
         let lane = self.lanes.get_mut(&id)?;
-        let &(seq, Read { request, note }) = lane.reads.front()?;
-        let staging = staging_bytes(&request);
+        let staging = staging_bytes(&lane.reads.front()?.1.request);
         if self.staged > 0 && self.staged + staging > self.staging {
             self.starved = true;
             self.refused += 1;
             return None;
         }
-        lane.reads.pop_front();
+        let (seq, read) = lane.reads.pop_front()?;
+        let request = read.request;
+        let note = read.note;
         lane.running.insert(seq);
         self.staged += staging;
         let size = u64::from(request.destination_size.max(request.source_size)).max(1);
@@ -867,6 +877,8 @@ impl Lanes {
             request,
             note,
             staging,
+            #[cfg(windows)]
+            into: read.into,
         })
     }
 
@@ -1041,10 +1053,11 @@ enum Command {
 }
 
 /// An enqueued request, and what the trace knows of it.
-#[derive(Clone, Copy)]
 struct Read {
     request: Request,
     note: Note,
+    #[cfg(windows)]
+    into: Option<victory_gpu::mips::Destination>,
 }
 
 /// The streaming trace (`VICTORY_DSTORAGE_TRACE`): 0 or unset: off; 1: a
@@ -1271,7 +1284,19 @@ extern "system" fn enqueue_request(this: QueueRef, request: *const Request) {
         return;
     };
     let note = Note::enqueued(&request);
-    queue(this, Command::Read(Read { request, note }));
+    #[cfg(windows)]
+    let into = (request.options & PAGE_DESTINATION == 0).then(|| {
+        victory_gpu::mips::destination(request.destination as u64, u64::from(request.destination_size))
+    });
+    queue(
+        this,
+        Command::Read(Read {
+            request,
+            note,
+            #[cfg(windows)]
+            into,
+        }),
+    );
 }
 
 extern "system" fn enqueue_status(this: QueueRef, array: Array, index: u32) {
@@ -1374,7 +1399,10 @@ extern "system" fn close(this: QueueRef) {
 }
 
 /// Reads, inflates and/or unpacks, and writes one request.
-fn execute(request: &Request) -> Result<(), HRESULT> {
+fn execute(
+    request: &Request,
+    #[cfg(windows)] into: Option<&victory_gpu::mips::Destination>,
+) -> Result<(), HRESULT> {
     let options = request.options;
     let fail = |hr: HRESULT, why: &str| {
         tracing::warn!(
@@ -1403,8 +1431,14 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
-            .map_err(|hr| fail(hr, "copying"));
+        return into_destination(
+            request,
+            #[cfg(windows)]
+            into,
+            size,
+            |out| read_into(request, out).map(|()| size),
+        )
+        .map_err(|hr| fail(hr, "copying"));
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let source = read_source(request).map_err(|hr| fail(hr, "reading the source"))?;
@@ -1417,7 +1451,12 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     } else {
         source
     };
-    into_destination(request, size, |out| match tables {
+    into_destination(
+        request,
+        #[cfg(windows)]
+        into,
+        size,
+        |out| match tables {
         Some(tables) => bcpack::decode(bc, &source, out, tables)
             .map(|()| out.len())
             .map_err(|e| fail(INVALID_DATA, &e.to_string())),
@@ -1596,10 +1635,23 @@ fn read_into(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 /// allocation, and otherwise go through a buffer.
 fn into_destination(
     request: &Request,
+    #[cfg(windows)] into: Option<&victory_gpu::mips::Destination>,
     len: usize,
     mut fill: impl FnMut(&mut [u8]) -> Result<usize, HRESULT>,
 ) -> Result<(), HRESULT> {
     if request.options & PAGE_DESTINATION == 0 {
+        #[cfg(windows)]
+        match into {
+            Some(victory_gpu::mips::Destination::Buffer(_)) => {
+                // SAFETY: transient mip-handle heap buffer pinned by `Hold` until `landed`.
+                let out = unsafe { std::slice::from_raw_parts_mut(request.destination.cast::<u8>(), len) };
+                return fill(out).map(drop);
+            }
+            Some(victory_gpu::mips::Destination::Refused) => {
+                return Err(E_INVALIDARG);
+            }
+            _ => {}
+        }
         // Raw reads land through the kernel, which does not fault into the
         // GPU side's guard on title buffers; open them first, and until the
         // bytes are there.
@@ -2079,7 +2131,12 @@ mod tests {
             let len = PAGE + 100;
             let r = request(PAGE_DESTINATION, at.cast(), len, std::ptr::null(), 0, len);
             let mut runs = 0;
-            let written = into_destination(&r, len, |out| {
+            let written = into_destination(
+                &r,
+                #[cfg(windows)]
+                None,
+                len,
+                |out| {
                 runs += 1;
                 out.fill(0xa5);
                 // SAFETY: our own list.
@@ -2229,7 +2286,12 @@ mod tests {
         (r.destination_size, r.source_size) = (size, size);
         let lane = lanes.lanes.get_mut(&id).unwrap();
         let note = Note::default();
-        lane.unsubmitted.push(Command::Read(Read { request: r, note }));
+        lane.unsubmitted.push(Command::Read(Read {
+            request: r,
+            note,
+            #[cfg(windows)]
+            into: None,
+        }));
     }
 
     #[test]

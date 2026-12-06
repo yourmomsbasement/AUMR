@@ -1445,7 +1445,15 @@ fn insert_shape(shape: Shape) -> Option<u32> {
 fn placed_of(i: u32, generation: u32) -> Option<View> {
     use std::sync::atomic::Ordering::Acquire;
     let payload = payload(i, generation);
-    let address = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    let raw = payload & ((1 << PLACED_ADDRESS_BITS) - 1);
+    #[cfg(windows)]
+    let address = if generation >> KIND_SHIFT == MIP {
+        crate::mips::from_record(raw)
+    } else {
+        raw
+    };
+    #[cfg(not(windows))]
+    let address = raw;
     let idx = (payload >> PLACED_ADDRESS_BITS) as usize;
     if idx >= SHAPE_LEN.load(Acquire) {
         return None;
@@ -1475,6 +1483,7 @@ const KIND_SHIFT: u32 = 30;
 const GENERATIONS: u32 = (1 << KIND_SHIFT) - 1;
 const CONSTANT: u32 = 1;
 const PLACED: u32 = 2;
+const MIP: u32 = 3;
 /// Bits of a constant buffer view's address in its record: any address a
 /// program can have. The 15 bits above them are its size.
 const CONSTANT_ADDRESS_BITS: u32 = 47;
@@ -1604,6 +1613,21 @@ fn words_for(view: View) -> [u32; 2] {
             }
             View::Placed(unordered, resource, desc) => {
                 let (shape, address) = shape_of(*unordered, resource, desc);
+                #[cfg(windows)]
+                if crate::mips::is_handle(address) {
+                    let known = SHAPE_INDEX
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&shape)
+                        .copied();
+                    if let Some(shape) = known.or_else(|| insert_shape(shape)) {
+                        NAMED_WHOLE[1].fetch_add(1, Relaxed);
+                        return kind_words(
+                            MIP,
+                            u64::from(shape) << PLACED_ADDRESS_BITS | crate::mips::to_record(address),
+                        );
+                    }
+                }
                 if address >> PLACED_ADDRESS_BITS == 0 {
                     // Nearly every placed view has a shape seen before.
                     let known = SHAPE_INDEX
@@ -1826,6 +1850,33 @@ pub(crate) fn slot_returning(handle: u64) {
     mirror(handle);
 }
 
+/// Writes a mip-handle SRV record directly into descriptor slot `handle`.
+#[cfg(windows)]
+pub(crate) fn write_mip_view(handle: u64, resource: &[u32; 14], desc: &[u32; 16]) {
+    record(handle, View::Placed(false, *resource, *desc));
+}
+
+/// Forces a mip-handle descriptor slot to be remade on its host heap after its
+/// handle swapped to a new `Hosted` GPU texture in `Host::mips_send`.
+#[cfg(windows)]
+pub(crate) fn remake_mip_slot(handle: u64) {
+    let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let Some(&(_, _, at)) = heaps
+        .iter()
+        .find(|&&(start, end, _)| (start..end).contains(&handle))
+    else {
+        return;
+    };
+    // SAFETY: registered heaps stay alive until `Heap::drop`, which takes `SHADER_HEAPS`.
+    let heap = unsafe { &*(at as *const Heap) };
+    let Some(index) = heap.index(handle) else {
+        return;
+    };
+    if let Some(Some(host)) = heap.host.get() {
+        host.remake_mip(index, handle);
+    }
+}
+
 /// Immediately mirrors `handle` onto its host descriptor heap (`for_draw = true`),
 /// used by `texevents` right after its `CopyTextureRegion` upload is queued.
 #[cfg(windows)]
@@ -1887,7 +1938,7 @@ pub(crate) fn view_at(i: u32, generation: u32) -> Option<View> {
     match generation >> KIND_SHIFT {
         0 => read_view_slot(i, generation),
         CONSTANT => Some(constant_of(i, generation)),
-        PLACED => placed_of(i, generation),
+        PLACED | MIP => placed_of(i, generation),
         _ => None,
     }
 }
@@ -1974,6 +2025,14 @@ pub(crate) extern "system" fn create_placed_srv(
     handle: u64,
 ) {
     if let (Some(resource), Some(desc)) = (words(resource), words(desc)) {
+        #[cfg(windows)]
+        {
+            let addr = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+            if crate::mips::is_handle(addr) {
+                crate::mips::view_of(&resource, &desc, handle, true);
+                return;
+            }
+        }
         record(handle, View::Placed(false, resource, desc));
         #[cfg(windows)]
         crate::texevents::on_placed_srv(handle, &resource, &desc);

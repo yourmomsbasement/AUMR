@@ -53,6 +53,8 @@ pub use crash::{
 };
 #[cfg(windows)]
 pub use detour::{DetourError, call_site, detour, patch, replace};
+#[cfg(windows)]
+pub use tls::title_tls_index;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
 pub use prepare::{PrepareError, PreparedImage, prepare};

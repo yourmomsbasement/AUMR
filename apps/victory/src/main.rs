@@ -9,6 +9,8 @@ mod hooks;
 mod inspect;
 mod memreport;
 #[cfg(windows)]
+mod mips;
+#[cfg(windows)]
 mod play;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;

@@ -3792,7 +3792,10 @@ impl HostHeap {
         // uploaded): slots written with a placed texture view, and with a
         // view of a texture object.
         let texture = match view {
-            Some(View::Placed(false, resource, _)) if resource[0] != 1 => {
+            Some(View::Placed(false, resource, desc))
+                if resource[0] != 1
+                    && !crate::mips::is_handle(u64::from(desc[10]) | (u64::from(desc[11]) << 32)) =>
+            {
                 PLACED_TEXTURE_SLOTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 true
             }
@@ -3814,7 +3817,9 @@ impl HostHeap {
         // slot shaders pick by index says what it says.
         let placed_view = match view {
             Some(View::Placed(false, resource, desc))
-                if resource[0] != 1 && !self.tabled_lately(index, crate::frame::current()) =>
+                if resource[0] != 1
+                    && !crate::mips::is_handle(u64::from(desc[10]) | (u64::from(desc[11]) << 32))
+                    && !self.tabled_lately(index, crate::frame::current()) =>
             {
                 // (And the level the view starts at: word 4 of a texture
                 // view's description, after format, dimension, mapping
@@ -4733,6 +4738,41 @@ impl HostHeap {
             return None;
         };
         if shown != key {
+            // Mip-handle views bypass the page-polling texture queue and resolve
+            // directly from `crate::mips::lookup(mip_handle)`.
+            if let View::Placed(false, resource, desc) = &view
+                && resource[0] != 1
+            {
+                let mip_handle = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+                if crate::mips::is_handle(mip_handle) {
+                    let stale = self.note_buffer(index, Some(&view), for_draw);
+                    crate::mips::register_slot(mip_handle, handle);
+                    if let Some(host_ctx) = host()
+                        && let Some(kept) = make_mip_srv(&host_ctx.device, mip_handle, desc, self.at(index))
+                    {
+                        self.quick_is(index, 0);
+                        self.made.set(index, key);
+                        self.put(index);
+                        self.clear_twin(index);
+                        self.keep(index, kept);
+                        self.quick_is(index, key);
+                    } else if shown == 0 && !self.sampler {
+                        // First upload for this handle hasn't been drained yet;
+                        // show neutral until `Host::mips_send` remakes the slot,
+                        // leaving `made` at 0 so the remake always lands.
+                        let kept = neutral_for(&view, self.at(index));
+                        self.put(index);
+                        self.clear_twin(index);
+                        self.keep(index, kept);
+                    }
+                    // If `shown != 0` and handle isn't drained yet, keep showing
+                    // the previous texture in this slot without blanking!
+                    drop(held);
+                    self.unmake_stale(index, stale);
+                    return Some(view);
+                }
+            }
+            crate::mips::unregister_slot(handle);
             // Views of other textures in the memory this one describes
             // are stale: their host slots read nothing from here on, and
             // let go of the host copies they held.
@@ -4847,6 +4887,46 @@ impl HostHeap {
             self.unmake_stale(index, stale);
         }
         Some(view)
+    }
+
+    /// Forces a mip-handle slot to be remade against its handle's newly shown
+    /// `Hosted` GPU texture (even when the slot's record key is unchanged).
+    pub(crate) fn remake_mip(&self, index: u32, handle: u64) {
+        if index >= self.count || self.sampler {
+            return;
+        }
+        // SAFETY: `handle` is a descriptor slot in title memory.
+        let [tag, i, generation] = unsafe { (handle as *const [u32; 3]).read_unaligned() };
+        if tag != VIEW_TAG {
+            return;
+        }
+        let key = (u64::from(generation) << 32) | u64::from(i);
+        let Some(view) = view_at(i, generation) else {
+            return;
+        };
+        let View::Placed(false, resource, desc) = &view else {
+            return;
+        };
+        if resource[0] == 1 {
+            return;
+        }
+        let mip_handle = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+        if !crate::mips::is_handle(mip_handle) {
+            return;
+        }
+        let Some(host_ctx) = host() else {
+            return;
+        };
+        let held = self.made.lock(index);
+        if let Some(kept) = make_mip_srv(&host_ctx.device, mip_handle, desc, self.at(index)) {
+            self.quick_is(index, 0);
+            self.made.set(index, key);
+            self.put(index);
+            self.clear_twin(index);
+            self.keep(index, kept);
+            self.quick_is(index, key);
+        }
+        drop(held);
     }
 
     /// Whether slot `index` was made from no record: what [`HostHeap::mirror`]
@@ -5853,10 +5933,16 @@ fn make_twinned(
             Some(None)
         }
         View::Placed(unordered, resource, desc) => {
+            const BUFFER: u32 = 1;
+            if !*unordered && resource[0] != BUFFER {
+                let mip_handle = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+                if crate::mips::is_handle(mip_handle) {
+                    return make_mip_srv(device, mip_handle, desc, at);
+                }
+            }
             if let Some(view) = placed_texture(view) {
                 return make(&view, at);
             }
-            const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
                 let at = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 if *unordered || at != 0 {
@@ -5915,6 +6001,87 @@ fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32) {
         t.MipLevels = t.MipLevels.saturating_sub(lost).max(1);
     }
     t.ResourceMinLODClamp = (t.ResourceMinLODClamp - base as f32).max(0.0);
+}
+
+/// Adjusts a shader resource view's mip range for a mip-handle `Hosted` texture
+/// whose level 0 corresponds to title level `base`, filled from title level
+/// `held`, with `levels` mips in the host texture.
+fn shift_mip_srv(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32, held: u32, levels: u32) {
+    if held == 0 && base == 0 {
+        return;
+    }
+    let levels = levels.max(1);
+    let adjust = |most: &mut u32, mips: &mut u32, min_lod: &mut f32| {
+        let first = *most;
+        let count = *mips;
+        let host_first = first.max(held).saturating_sub(base).min(levels - 1);
+        *mips = if count == u32::MAX {
+            u32::MAX
+        } else {
+            first
+                .saturating_add(count)
+                .saturating_sub(base)
+                .saturating_sub(host_first)
+                .clamp(1, levels - host_first)
+        };
+        *most = host_first;
+        *min_lod = (*min_lod - base as f32).max(0.0);
+    };
+    // SAFETY: each branch accesses the union member matching `ViewDimension`.
+    unsafe {
+        match desc.ViewDimension {
+            D3D12_SRV_DIMENSION_TEXTURE1D => {
+                let t = &mut desc.Anonymous.Texture1D;
+                adjust(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+            }
+            D3D12_SRV_DIMENSION_TEXTURE1DARRAY => {
+                let t = &mut desc.Anonymous.Texture1DArray;
+                adjust(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2D => {
+                let t = &mut desc.Anonymous.Texture2D;
+                adjust(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+            }
+            D3D12_SRV_DIMENSION_TEXTURE2DARRAY => {
+                let t = &mut desc.Anonymous.Texture2DArray;
+                adjust(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+            }
+            D3D12_SRV_DIMENSION_TEXTURE3D => {
+                let t = &mut desc.Anonymous.Texture3D;
+                adjust(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBE => {
+                let t = &mut desc.Anonymous.TextureCube;
+                adjust(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+            }
+            D3D12_SRV_DIMENSION_TEXTURECUBEARRAY => {
+                let t = &mut desc.Anonymous.TextureCubeArray;
+                adjust(&mut t.MostDetailedMip, &mut t.MipLevels, &mut t.ResourceMinLODClamp);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Creates a host SRV at `at` directly from a mip handle's active `Hosted`
+/// GPU texture (`crate::mips::lookup`).
+fn make_mip_srv(
+    device: &ID3D12Device,
+    mip_handle: u64,
+    desc: &[u32; 16],
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+) -> Option<Kept> {
+    let hosted = crate::mips::lookup(mip_handle)?;
+    let texture = hosted.texture()?;
+    let words: &[u32; 10] = desc[..10].try_into().ok()?;
+    let mut srv = srv_desc(words);
+    shift_mip_srv(&mut srv, hosted.base(), hosted.held(), u32::from(hosted.desc().MipLevels));
+    if !fits(texture, Some(&mut srv.Format), false) {
+        return None;
+    }
+    // SAFETY: live `Hosted` texture and valid descriptor handle in our heap.
+    unsafe { device.CreateShaderResourceView(texture, Some(&srv), at) };
+    Some(Some(texture.clone()))
 }
 
 /// Writes of a slot with another view of the placed texture it showed,
@@ -6243,6 +6410,9 @@ pub(crate) fn placed_texture(view: &View) -> Option<View> {
         return None;
     }
     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+    if crate::mips::is_handle(address) {
+        return None;
+    }
     let texture = crate::resource::texture_at(address, resource)?;
     crate::resource::want_level(texture, crate::resource::first_mip(desc));
     Some(View::Shader(texture as usize, desc[..10].try_into().ok()))

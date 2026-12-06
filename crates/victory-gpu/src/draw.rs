@@ -2690,10 +2690,12 @@ impl State {
                 };
                 if let View::Placed(_, resource, desc) = &view {
                     let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
-                    let len = crate::resource::placed_bytes(resource).unwrap_or(1);
-                    if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
-                        host.restore_pending_list_flip(item);
-                        continue;
+                    if !crate::mips::is_handle(address) {
+                        let len = crate::resource::placed_bytes(resource).unwrap_or(1);
+                        if crate::texture::mapped_bytes(address as *const u8, len as usize) == 0 {
+                            host.restore_pending_list_flip(item);
+                            continue;
+                        }
                     }
                 }
                 if sync.is_some() || origin != this_list {
@@ -2892,6 +2894,20 @@ impl State {
             let Some(handle) = heap.handle(index) else { continue };
             let Some((view, key)) = host.prepare_bake_slot(index, handle) else { continue };
             n[1] += 1;
+            if let View::Placed(false, desc_words, desc) = &view
+                && desc_words[0] != 1
+            {
+                let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                if crate::mips::is_handle(address) {
+                    if host.texture_slot_made_from(index, handle) {
+                        n[2] += 1;
+                    } else {
+                        n[5] += 1;
+                        sync.publish.push((index, handle, key));
+                    }
+                    continue;
+                }
+            }
             let placed = crate::descriptor::host::placed_texture(&view);
             let resource = match placed.as_ref().or(Some(&view)) {
                 Some(&View::Shader(resource, _)) => resource as This,
@@ -6470,6 +6486,9 @@ fn readable_texture_cached(
             View::Shader(r, _) | View::Unordered(r, _, _) => (*r, 0u32),
             View::Placed(false, res, desc) => {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
+                if crate::mips::is_handle(address) {
+                    return None;
+                }
                 let texture = crate::resource::texture_at(address, res)?;
                 let first = crate::resource::first_mip(desc);
                 crate::resource::want_level(texture, first);

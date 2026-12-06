@@ -8,6 +8,15 @@
 //! code does read, and adds to the array pointer) is set to 0.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+static TITLE_TLS_INDEX: AtomicU32 = AtomicU32::new(0);
+
+/// Returns the OS static TLS index assigned to the mapped title image before
+/// `_tls_index` was zeroed for thunk redirection.
+pub fn title_tls_index() -> u32 {
+    TITLE_TLS_INDEX.load(Ordering::Acquire)
+}
 
 use anyhow::{Result, bail};
 use victory_pe::ImageInfo;
@@ -38,6 +47,7 @@ pub(crate) unsafe fn redirect(base: usize, info: &ImageInfo) -> Result<usize> {
     } as *mut u32;
     // SAFETY: as above.
     let index = unsafe { index_at.read() };
+    TITLE_TLS_INDEX.store(index, Ordering::Release);
     if index == 0 {
         return Ok(0);
     }

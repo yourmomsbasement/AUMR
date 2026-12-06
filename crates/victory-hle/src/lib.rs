@@ -27,6 +27,9 @@ pub use victory_gpu::console;
 /// DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`).
 #[cfg(windows)]
 pub use victory_gpu::streamline;
+/// Streamed mip-level handles held on the GPU (`VICTORY_MIPS`).
+#[cfg(windows)]
+pub use victory_gpu::mips;
 /// Deferred return of freed title view-pool slots (`VICTORY_SLOTFREE`).
 #[cfg(windows)]
 pub use victory_gpu::slotfree;

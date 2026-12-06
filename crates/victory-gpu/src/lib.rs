@@ -69,6 +69,8 @@ mod launch;
 #[cfg(windows)]
 mod specialize;
 #[cfg(windows)]
+pub mod mips;
+#[cfg(windows)]
 pub mod slotfree;
 #[cfg(windows)]
 pub mod texevents;

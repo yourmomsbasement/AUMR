@@ -5840,6 +5840,256 @@ impl Host {
         (Some(*submitted), post)
     }
 
+    /// Drains queued streamed mip-handle GPU operations (`crate::mips::take`),
+    /// executes all uploads and GPU-to-GPU kept-mip copies in order on the
+    /// direct queue ahead of the current submission, promotes shown handles,
+    /// and returns `(direct_fence_if_submitted, slots_to_remake)`.
+    fn mips_send(&self, submitted: &mut u64) -> (Option<u64>, Vec<u64>) {
+        let ops = crate::mips::take();
+        if ops.is_empty() {
+            return (None, Vec::new());
+        }
+
+        static LIST: Mutex<Option<ID3D12GraphicsCommandList>> = Mutex::new(None);
+        let (list, lease, owned_alloc): (
+            ID3D12GraphicsCommandList,
+            Option<crate::allocators::Lease>,
+            Option<ID3D12CommandAllocator>,
+        ) = if crate::allocators::enabled() {
+            let mut slot = LIST.lock().unwrap_or_else(|e| e.into_inner());
+            let list = match slot.as_ref() {
+                Some(l) => l.clone(),
+                None => match crate::allocators::closed_list(crate::allocators::DIRECT, &self.device) {
+                    Ok(l) => {
+                        *slot = Some(l.clone());
+                        l
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "mips: could not create command list");
+                        return (None, Vec::new());
+                    }
+                },
+            };
+            drop(slot);
+            match crate::allocators::open(crate::allocators::DIRECT, &list) {
+                Ok(lease) => (list, Some(lease), None),
+                Err(e) => {
+                    tracing::warn!(error = %e, "mips: could not open command list");
+                    return (None, Vec::new());
+                }
+            }
+        } else {
+            // SAFETY: plain D3D12 allocator + list creation on our device.
+            let made: windows::core::Result<(ID3D12CommandAllocator, ID3D12GraphicsCommandList)> = unsafe {
+                (|| {
+                    let allocator: ID3D12CommandAllocator =
+                        self.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                    let list: ID3D12GraphicsCommandList = self.device.CreateCommandList(
+                        0,
+                        D3D12_COMMAND_LIST_TYPE_DIRECT,
+                        &allocator,
+                        None,
+                    )?;
+                    Ok((allocator, list))
+                })()
+            };
+            match made {
+                Ok((alloc, list)) => (list, None, Some(alloc)),
+                Err(e) => {
+                    tracing::warn!(error = %e, "mips: could not create fallback command list");
+                    return (None, Vec::new());
+                }
+            }
+        };
+
+        const SHADER_READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
+        );
+
+        let mut seen: std::collections::HashMap<
+            usize,
+            (std::sync::Arc<crate::mips::Hosted>, D3D12_RESOURCE_STATES),
+            std::hash::BuildHasherDefault<AddressHash>,
+        > = Default::default();
+        let mut retire_bufs: Vec<ID3D12Resource> = Vec::new();
+        let mut shows: Vec<(u64, std::sync::Arc<crate::mips::Hosted>)> = Vec::new();
+        let mut any_gpu_work = false;
+
+        let ensure_state = |list: &ID3D12GraphicsCommandList,
+                            seen: &mut std::collections::HashMap<
+                                usize,
+                                (std::sync::Arc<crate::mips::Hosted>, D3D12_RESOURCE_STATES),
+                                std::hash::BuildHasherDefault<AddressHash>,
+                            >,
+                            hosted: &std::sync::Arc<crate::mips::Hosted>,
+                            want: D3D12_RESOURCE_STATES|
+         -> Option<ID3D12Resource> {
+            let tex = hosted.texture()?.clone();
+            let key = std::sync::Arc::as_ptr(hosted) as usize;
+            let entry = seen.entry(key).or_insert_with(|| {
+                let init = if hosted.ready() {
+                    SHADER_READ
+                } else {
+                    if crate::pool::on() {
+                        let aliasing = D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                Aliasing: std::mem::ManuallyDrop::new(D3D12_RESOURCE_ALIASING_BARRIER {
+                                    pResourceBefore: std::mem::ManuallyDrop::new(None),
+                                    // SAFETY: borrowed pointer never released by the barrier.
+                                    pResourceAfter: unsafe { std::mem::transmute_copy(&tex) },
+                                }),
+                            },
+                        };
+                        // SAFETY: `list` is open; `tex` stays alive through `seen`.
+                        unsafe { list.ResourceBarrier(&[aliasing]) };
+                    }
+                    D3D12_RESOURCE_STATE_COPY_DEST
+                };
+                (hosted.clone(), init)
+            });
+            if entry.1 != want {
+                let barrier = transition(&tex, entry.1, want);
+                // SAFETY: `list` is open; `tex` stays alive through `seen`.
+                unsafe { list.ResourceBarrier(&[barrier]) };
+                entry.1 = want;
+            }
+            Some(tex)
+        };
+
+        for op in ops {
+            match op {
+                crate::mips::Op::Upload { into, buffer, copies } => {
+                    let Some(dst_tex) = ensure_state(&list, &mut seen, &into, D3D12_RESOURCE_STATE_COPY_DEST)
+                    else {
+                        continue;
+                    };
+                    for (sub, fp) in copies {
+                        let to = D3D12_TEXTURE_COPY_LOCATION {
+                            // SAFETY: borrowed pointer never released by `CopyTextureRegion`.
+                            pResource: unsafe { std::mem::transmute_copy(&dst_tex) },
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+                        };
+                        let from = D3D12_TEXTURE_COPY_LOCATION {
+                            // SAFETY: as above.
+                            pResource: unsafe { std::mem::transmute_copy(&buffer) },
+                            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: fp },
+                        };
+                        // SAFETY: open list; both resources live until retired.
+                        unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+                        any_gpu_work = true;
+                    }
+                    retire_bufs.push(buffer);
+                }
+                crate::mips::Op::Copy { from, into, subresources } => {
+                    let Some(src_tex) = ensure_state(&list, &mut seen, &from, D3D12_RESOURCE_STATE_COPY_SOURCE)
+                    else {
+                        continue;
+                    };
+                    let Some(dst_tex) = ensure_state(&list, &mut seen, &into, D3D12_RESOURCE_STATE_COPY_DEST)
+                    else {
+                        continue;
+                    };
+                    for (src_sub, dst_sub) in subresources {
+                        let to = D3D12_TEXTURE_COPY_LOCATION {
+                            // SAFETY: borrowed pointer.
+                            pResource: unsafe { std::mem::transmute_copy(&dst_tex) },
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: dst_sub },
+                        };
+                        let src = D3D12_TEXTURE_COPY_LOCATION {
+                            // SAFETY: borrowed pointer.
+                            pResource: unsafe { std::mem::transmute_copy(&src_tex) },
+                            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: src_sub },
+                        };
+                        // SAFETY: open list; both resources live until retired.
+                        unsafe { list.CopyTextureRegion(&to, 0, 0, 0, &src, None) };
+                        any_gpu_work = true;
+                    }
+                }
+                crate::mips::Op::Shows { handle, hosted } => {
+                    let _ = ensure_state(&list, &mut seen, &hosted, SHADER_READ);
+                    shows.push((handle, hosted));
+                }
+            }
+        }
+
+        let mut to_srv = Vec::new();
+        for (hosted, state) in seen.values_mut() {
+            if *state != SHADER_READ
+                && let Some(tex) = hosted.texture()
+            {
+                to_srv.push(transition(tex, *state, SHADER_READ));
+                *state = SHADER_READ;
+                any_gpu_work = true;
+            }
+        }
+
+        let fence_out = if any_gpu_work {
+            // SAFETY: open list; barriers reference live textures in `seen`.
+            let closed = unsafe {
+                if !to_srv.is_empty() {
+                    list.ResourceBarrier(&to_srv);
+                }
+                list.Close()
+            };
+            if let Some(l) = &lease {
+                l.closed();
+            }
+            if let Ok(()) = closed
+                && let Ok(cmd) = list.cast::<ID3D12CommandList>()
+            {
+                *submitted += 1;
+                // SAFETY: closed list; queue and fence are ours.
+                let signalled = unsafe {
+                    self.queue.ExecuteCommandLists(&[Some(cmd)]);
+                    let res = self.queue.Signal(&self.fence, *submitted);
+                    if res.is_ok() {
+                        DIRECT_SIGNALLED.fetch_max(*submitted, Ordering::Release);
+                    }
+                    res
+                };
+                if let Err(e) = signalled {
+                    tracing::warn!(error = %e, "mips: queue signal failed");
+                }
+                for (hosted, _) in seen.values() {
+                    hosted.mark_drained(*submitted);
+                }
+                let held_hosted: Vec<_> = seen.into_values().map(|(h, _)| h).collect();
+                retire((retire_bufs, held_hosted, lease, owned_alloc, list));
+                Some(*submitted)
+            } else {
+                None
+            }
+        } else {
+            // SAFETY: close unused open list before dropping lease.
+            let _ = unsafe { list.Close() };
+            if let Some(l) = &lease {
+                l.closed();
+            }
+            for (hosted, _) in seen.values() {
+                hosted.mark_drained(*submitted);
+            }
+            None
+        };
+
+        let mut remake_slots = Vec::new();
+        let any_shows = !shows.is_empty();
+        for (handle, hosted) in shows {
+            remake_slots.extend(crate::mips::mark_shown(handle, hosted));
+        }
+        if any_shows {
+            crate::descriptor::host::invalidate_list_views();
+        }
+        crate::mips::log_summary_if_due();
+        (fence_out, remake_slots)
+    }
+
     fn make_list(&self) -> windows::core::Result<HostList> {
         // SAFETY: plain object creation.
         unsafe {
@@ -8064,6 +8314,8 @@ impl Host {
         } else if ahead_of_writes() {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
+        stage.next("submit: mip-handle uploads");
+        let (mips_fence, mips_remake) = self.mips_send(&mut submitted);
         stage.next("submit: event-driven texture uploads");
         let (texevents_fence, texevents_post) = self.texevents_send(&mut submitted);
         stage.next("submit: the lists' steps");
@@ -8215,6 +8467,10 @@ impl Host {
         }
         // Return any held view-pool slots whose GPU flights have retired.
         crate::slotfree::send();
+        // Remake mip-handle descriptor slots whose handles swapped textures.
+        for slot in mips_remake {
+            crate::descriptor::remake_mip_slot(slot);
+        }
         // Flip event-staged descriptor slots and clear retired lingers now that
         // their uploads are queued and `heaps_synced` has finished.
         if let Some((unhold, mirrors, lingered_done)) = texevents_post {
@@ -8262,6 +8518,7 @@ impl Host {
                         .and_then(|p| p.wait)
                         .map(|(v, _)| v)
                         .into_iter()
+                        .chain(mips_fence)
                         .chain(texevents_fence)
                         .max();
                     if let Some(wait_val) = wait_direct

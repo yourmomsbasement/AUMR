@@ -3428,6 +3428,73 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
     footprint(&d).map(|f| f.size)
 }
 
+/// Canonicalizes a 14-word console resource description by zeroing padding
+/// words 1 and 13.
+#[cfg(windows)]
+pub(crate) fn placed_desc_key(desc: &[u32; 14]) -> [u32; 14] {
+    let mut key = *desc;
+    key[1] = 0;
+    key[13] = 0;
+    key
+}
+
+/// Computes the console plane-0 texture layout for a 14-word placed resource
+/// description.
+#[cfg(windows)]
+pub(crate) fn placed_layout(desc: &[u32; 14]) -> Option<victory_formats::texture::Layout> {
+    // SAFETY: 56 bytes in the console `ResourceDesc` layout.
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    let tex = texture_layout(&d)?;
+    Some(tex.planes.into_iter().next()?.layout)
+}
+
+/// Computes the PC-sanitized `D3D12_RESOURCE_DESC` corresponding to a 14-word
+/// console resource description (matching `host_texture_as`).
+#[cfg(windows)]
+pub(crate) fn placed_host_desc(desc: &[u32; 14]) -> Option<windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC> {
+    use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC;
+    const PC_FLAGS: u32 = 0xf;
+    const DEPTH: u32 = 2;
+    const UNORDERED: u32 = 4;
+    const TARGET: u32 = 1;
+    const DENY_SHADER_RESOURCE: u32 = 8;
+    // SAFETY: 56 bytes in the console `ResourceDesc` layout.
+    let mut d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    if d.dimension == BUFFER {
+        return None;
+    }
+    d.layout = 0;
+    d.alignment = 0;
+    d.flags &= PC_FLAGS;
+    if d.flags & DEPTH != 0 {
+        d.flags &= !UNORDERED;
+    }
+    d.format = pc_format(d.format);
+    if d.flags & (TARGET | UNORDERED) != 0 {
+        d.format = target_format(d.format);
+    }
+    if d.flags & DENY_SHADER_RESOURCE == 0
+        && let Some(&(_, typeless)) = DEPTH_FORMATS.iter().find(|&&(f, _)| f == d.format)
+    {
+        d.format = typeless;
+    }
+    if d.flags & UNORDERED != 0 && SRGB.iter().any(|&(srgb, _)| srgb == d.format) {
+        d.format = family(d.format);
+    }
+    // SAFETY: `ResourceDesc` has the exact layout and size of `D3D12_RESOURCE_DESC`.
+    Some(unsafe { (&raw const d).cast::<D3D12_RESOURCE_DESC>().read_unaligned() })
+}
+
+/// Allocates a host default-heap texture (in `COPY_DEST` state) for a 14-word
+/// console resource description, using `crate::pool::texture` when eligible.
+#[cfg(windows)]
+pub(crate) fn placed_host_texture(desc: &[u32; 14]) -> Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource> {
+    const COPY_DEST: u32 = 0x400;
+    // SAFETY: 56 bytes in the console `ResourceDesc` layout.
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    host_texture(&d, COPY_DEST, std::ptr::null())
+}
+
 /// The resource [`texture_at`] made for a texture placed at `address` with
 /// the description `desc`, if it has made one: never made here (for the
 /// frame listing, which must not count as a use).

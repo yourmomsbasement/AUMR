@@ -4,6 +4,7 @@
 //! is defined in docs/asset-policy.md.
 
 pub mod hooks;
+pub mod mips;
 pub mod sgd5;
 
 /// A specific build of the title executable we know how to run.
