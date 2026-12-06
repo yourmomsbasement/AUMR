@@ -541,6 +541,13 @@ pub(crate) struct State {
     /// Last bound root VA / descriptor-table GPU handle per `[graphics, compute][param]`
     /// under the current `host_roots`, cleared whenever `host_roots` changes.
     bound_root_va: [[u64; 16]; 2],
+    /// Cached `host_pipeline(self.pipeline)` lookup (invalidated on `set_pipeline` / `reset`).
+    cached_pipeline: (usize, Option<&'static HostPipeline>),
+    /// Vertex-buffer slots already resolved, refreshed, and bound at `bound_vb_epoch`.
+    bound_vb_mask: u32,
+    bound_vb_epoch: u64,
+    /// Index buffer already resolved, refreshed, and bound at `bound_ib_epoch`.
+    bound_ib_epoch: u64,
     host_heaps: [usize; 2],
     host_heaps_set: bool,
     /// Tables made afresh in this list: (table, slot count, contents) → first
@@ -613,6 +620,9 @@ impl State {
         self.heap_buffers_ready = None;
         self.heap_strides_ready = None;
         self.bound_root_va = [[0; 16]; 2];
+        self.bound_vb_mask = 0;
+        self.bound_vb_epoch = 0;
+        self.bound_ib_epoch = 0;
         self.tables_gone = true;
     }
 }
@@ -1366,8 +1376,26 @@ impl State {
     }
 
     pub(crate) fn set_pipeline(&mut self, pipeline: This) {
-        self.rebound(OTHERS, self.pipeline != pipeline as usize);
-        self.pipeline = pipeline as usize;
+        let p = pipeline as usize;
+        if self.pipeline != p {
+            self.rebound(OTHERS, true);
+            self.pipeline = p;
+            self.cached_pipeline = (0, None);
+        }
+    }
+
+    #[inline]
+    fn current_pipeline(&mut self) -> Option<&'static HostPipeline> {
+        let p = self.pipeline;
+        if p == 0 {
+            return None;
+        }
+        if self.cached_pipeline.0 == p && self.cached_pipeline.1.is_some() {
+            return self.cached_pipeline.1;
+        }
+        let resolved = crate::pipeline::host_pipeline(p as This);
+        self.cached_pipeline = (p, resolved);
+        resolved
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
@@ -1440,6 +1468,9 @@ impl State {
                 *slot = *v;
             }
         }
+        if changed {
+            self.bound_vb_mask = 0;
+        }
         self.rebound(OTHERS, changed);
     }
 
@@ -1449,12 +1480,19 @@ impl State {
             changed |= *slot != VertexView::default();
             *slot = VertexView::default();
         }
+        if changed {
+            self.bound_vb_mask = 0;
+        }
         self.rebound(OTHERS, changed);
     }
 
     pub(crate) fn set_index_buffer(&mut self, view: Option<&IndexView>) {
         let index = view.copied().unwrap_or_default();
-        self.rebound(OTHERS, self.index != index);
+        let changed = self.index != index;
+        if changed {
+            self.bound_ib_epoch = 0;
+        }
+        self.rebound(OTHERS, changed);
         self.index = index;
     }
 
@@ -1803,7 +1841,7 @@ impl State {
         if crate::pipeline::is_skipped(self.pipeline as This) {
             return false;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.current_pipeline() else {
             return false;
         };
         if p.compute || p.mesh != mesh {
@@ -1818,34 +1856,45 @@ impl State {
             return false;
         }
         let l = &list.list;
+        let cache_ia = crate::toggled!("VICTORY_CACHE_IA_BINDS");
+        let epoch = list.epoch();
         // Vertex buffers the input layout reads.
-        let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
-        let mut count = 0;
-        for (slot, (view, &v)) in views.iter_mut().zip(&self.vertex).enumerate() {
-            if p.slots & 1 << slot == 0 {
-                continue;
+        if p.slots != 0 && !(cache_ia && self.bound_vb_epoch == epoch && (self.bound_vb_mask & p.slots) == p.slots) {
+            let mut views = [D3D12_VERTEX_BUFFER_VIEW::default(); 32];
+            let mut count = 0;
+            let mut mask = p.slots;
+            while mask != 0 {
+                let slot = mask.trailing_zeros() as usize;
+                mask &= mask - 1;
+                count = slot + 1;
+                let v = self.vertex[slot];
+                if v.address == 0 || v.size == 0 {
+                    continue;
+                }
+                let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
+                    continue;
+                };
+                shadow.refresh(list, v.address, u64::from(v.size));
+                views[slot] = D3D12_VERTEX_BUFFER_VIEW {
+                    BufferLocation: shadow.gpu(v.address),
+                    SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
+                    StrideInBytes: v.stride,
+                };
             }
-            count = slot + 1;
-            if v.address == 0 || v.size == 0 {
-                continue;
+            // SAFETY: an open list; the views name live host buffers.
+            unsafe {
+                if count > 0 {
+                    l.IASetVertexBuffers(0, Some(&views[..count]));
+                }
             }
-            let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
-                continue;
-            };
-            shadow.refresh(list, v.address, u64::from(v.size));
-            *view = D3D12_VERTEX_BUFFER_VIEW {
-                BufferLocation: shadow.gpu(v.address),
-                SizeInBytes: v.size.min(u32::try_from(shadow.left(v.address)).unwrap_or(u32::MAX)),
-                StrideInBytes: v.stride,
-            };
+            if self.bound_vb_epoch != epoch {
+                self.bound_vb_epoch = epoch;
+                self.bound_vb_mask = p.slots;
+            } else {
+                self.bound_vb_mask |= p.slots;
+            }
         }
-        // SAFETY: an open list; the views name live host buffers.
-        unsafe {
-            if count > 0 {
-                l.IASetVertexBuffers(0, Some(&views[..count]));
-            }
-        }
-        if indexed {
+        if indexed && !(cache_ia && self.bound_ib_epoch == epoch) {
             let v = self.index;
             let Some(shadow) = crate::shadow::find_any(v.address, u64::from(v.size)) else {
                 return false;
@@ -1858,6 +1907,7 @@ impl State {
             };
             // SAFETY: an open list; the view names a live host buffer.
             unsafe { l.IASetIndexBuffer(Some(&view)) };
+            self.bound_ib_epoch = epoch;
         }
         const RENDER_TARGET: u32 = 0x4;
         for &t in &self.targets {
@@ -4598,7 +4648,8 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let launch = crate::pipeline::host_pipeline(self.pipeline as This).and_then(|p| p.launch.as_ref());
+        let cur_p = self.current_pipeline();
+        let launch = cur_p.and_then(|p| p.launch.as_ref());
         let ran = mesh_test() != 1
             && mesh_kept(self.pipeline)
             && self.prepare_for(list, false, true)
@@ -4608,7 +4659,7 @@ impl State {
                     list.note_op(|| self.op_text(format!("mesh {x}"), false));
                     self.mesh_scissor(list, true);
                     #[cfg(feature = "diagnostics")]
-                    if let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) {
+                    if let Some(p) = cur_p {
                         list.ran_indirect(p.pso.as_raw() as usize, &p.name, crate::host::indirects::DIRECT, x, &self.user);
                     }
                     // (The host takes 65,535 groups in a dimension: more is
@@ -4623,7 +4674,7 @@ impl State {
                         unsafe { l6.DispatchMesh(x.min(65_535), 1, 1) };
                         true
                     };
-                    self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+                    self.drew(cur_p);
                     self.mesh_scissor(list, false);
                     if ok {
                         DRAWN.fetch_add(1, Ordering::Relaxed);
@@ -5462,7 +5513,7 @@ impl State {
 
     /// Binds vertex buffers holding the rectangles of vertices `first..first
     /// + count` as triangles, made when the list is submitted.
-    fn rectangles(&self, list: &HostList, count: u32, first: u32) -> bool {
+    fn rectangles(&mut self, list: &HostList, count: u32, first: u32) -> bool {
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
             return false;
         };
@@ -5518,6 +5569,7 @@ impl State {
             };
             // SAFETY: an open list; the view names live scratch memory.
             unsafe { list.list.IASetVertexBuffers(slot, Some(&[view])) };
+            self.bound_vb_mask = 0;
         }
         true
     }
@@ -5526,7 +5578,7 @@ impl State {
         if !crate::specialize::ps_on() {
             return;
         }
-        let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
+        let Some(p) = self.current_pipeline() else {
             return;
         };
         if p.graphics_spec.is_none() {
@@ -5580,7 +5632,8 @@ impl State {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
-            self.drew(crate::pipeline::host_pipeline(self.pipeline as This));
+            let p = self.current_pipeline();
+            self.drew(p);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
         if !ran {
@@ -5595,6 +5648,8 @@ impl State {
     /// Shaders that can write buffers were recorded: arguments may be others
     /// from here on.
     fn buffers_written(&mut self) {
+        self.bound_vb_mask = 0;
+        self.bound_ib_epoch = 0;
         match &mut self.batch {
             Some(batch) if batches() == 2 => batch.wrote = true,
             batch => *batch = None,
@@ -5606,6 +5661,8 @@ impl State {
     fn drew(&mut self, p: Option<&HostPipeline>) {
         if p.is_none_or(|p| p.stages.iter().any(|stage| stage.translated().stores)) {
             self.batch = None;
+            self.bound_vb_mask = 0;
+            self.bound_ib_epoch = 0;
         }
     }
 
@@ -5613,10 +5670,14 @@ impl State {
     pub(crate) fn copied(&mut self) {
         self.window = None;
         self.batch = None;
+        self.bound_vb_mask = 0;
+        self.bound_ib_epoch = 0;
     }
 
     /// The title waits for earlier work (a barrier or a pipeline sync).
     pub(crate) fn synced(&mut self) {
+        self.bound_vb_mask = 0;
+        self.bound_ib_epoch = 0;
         if self.batch.as_ref().is_some_and(|b| b.wrote) {
             self.batch = None;
         }

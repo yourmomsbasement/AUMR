@@ -11419,7 +11419,12 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
             PREPARING[0].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         }
-        if wide_refresh() && self.refreshes.len() >= 4 {
+        let total_bytes: usize = if self.refreshes.len() >= 4 && self.refreshes.len() < 16 {
+            self.refreshes.iter().map(|&(_, from, to)| to.saturating_sub(from)).sum()
+        } else {
+            usize::MAX
+        };
+        if wide_refresh() && self.refreshes.len() >= 4 && total_bytes >= (64 << 10) {
             // Each copy on its own, several at a time: a copy's refresh
             // writes that copy and reads title memory, nothing of another's.
             // The time counted is the time it took, not the threads' sum.
@@ -11428,7 +11433,7 @@ impl Batch {
             FLUSHES[3].fetch_add(self.refreshes.len() as u64, Ordering::Relaxed);
             if light {
                 // A number to a free thread, not a job to each copy.
-                let refreshes = std::mem::take(&mut self.refreshes);
+                let mut refreshes = std::mem::take(&mut self.refreshes);
                 if !fast && refreshes.len() > FEW {
                     const CHUNK: usize = 16;
                     let chunks = refreshes.len().div_ceil(CHUNK);
@@ -11451,6 +11456,9 @@ impl Batch {
                         }
                     });
                 } else {
+                    if crate::toggled!("VICTORY_RF_LPT_SORT") {
+                        refreshes.sort_unstable_by_key(|&(_, from, to)| std::cmp::Reverse(to.saturating_sub(from)));
+                    }
                     crate::land::each_under(refreshes.len(), &|i| {
                         let (shadow, from, to) = &refreshes[i];
                         Self::update(shadow, *from, *to);
