@@ -1309,14 +1309,14 @@ fn invalidate_view_slot(idx: usize, new_generation: u32) {
 fn read_view_slot(i: u32, generation: u32) -> Option<View> {
     use std::sync::atomic::Ordering::{Acquire, Relaxed};
     let idx = i as usize;
-    if idx >= VIEW_LEN.load(Acquire) {
-        return None;
-    }
     let chunk_idx = idx >> VIEW_CHUNK_BITS;
     if chunk_idx >= VIEW_MAX_CHUNKS {
         let views = views_read();
         let (view, current) = views.list.get(idx)?;
         return (*current == generation).then_some(*view);
+    }
+    if idx >= VIEW_LEN.load(Acquire) {
+        return None;
     }
     let ptr = VIEW_CHUNKS[chunk_idx].load(Acquire);
     if ptr.is_null() {

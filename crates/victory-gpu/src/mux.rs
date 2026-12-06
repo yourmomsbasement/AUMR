@@ -56,6 +56,7 @@ struct Batch {
     next: AtomicUsize,
     active: AtomicUsize,
     closed: AtomicBool,
+    drained: AtomicBool,
     panicked: AtomicBool,
     done_mu: Mutex<()>,
     done_cv: Condvar,
@@ -68,17 +69,27 @@ unsafe impl Sync for Batch {}
 
 impl Batch {
     #[inline]
-    fn claim(&self) -> Option<usize> {
+    fn mark_drained(&self, mux: &Mux) {
+        if !self.drained.swap(true, Ordering::AcqRel) {
+            mux.pending.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    #[inline]
+    fn claim(&self, mux: &Mux) -> Option<usize> {
         if self.closed.load(Ordering::Relaxed) {
             return None;
         }
         let i = self.next.fetch_add(1, Ordering::Relaxed);
+        if i + 1 >= self.count {
+            self.mark_drained(mux);
+        }
         (i < self.count).then_some(i)
     }
 
-    fn run_worker(&self) {
+    fn run_worker(&self, mux: &Mux) {
         let mut hit_panic = false;
-        while let Some(i) = self.claim() {
+        while let Some(i) = self.claim(mux) {
             // SAFETY: this worker is counted in `self.active`, so `parallel_for`
             // cannot return until we decrement `self.active` below.
             let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
@@ -186,11 +197,13 @@ impl Mux {
                 Task::High(batch) => {
                     priority.keep();
                     let _span = crate::timeline::span("mux: high-priority job");
-                    batch.run_worker();
+                    batch.run_worker(self);
                 }
                 Task::Low(job) => {
+                    priority.set_below_normal();
                     let _span = crate::timeline::span("mux: low-priority job");
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+                    priority.keep();
                 }
             }
         }
@@ -226,6 +239,7 @@ pub(crate) fn parallel_for(count: usize, f: &(dyn Fn(usize) + Sync)) {
         next: AtomicUsize::new(0),
         active: AtomicUsize::new(0),
         closed: AtomicBool::new(false),
+        drained: AtomicBool::new(false),
         panicked: AtomicBool::new(false),
         done_mu: Mutex::new(()),
         done_cv: Condvar::new(),
@@ -245,18 +259,18 @@ pub(crate) fn parallel_for(count: usize, f: &(dyn Fn(usize) + Sync)) {
     }
     // Calling thread participates directly via lock-free atomic claiming.
     let caller_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        while let Some(i) = batch.claim() {
+        while let Some(i) = batch.claim(mux) {
             f(i);
         }
     }));
     // Close and remove from queue so no new worker can enter `batch`.
     batch.closed.store(true, Ordering::Release);
+    batch.mark_drained(mux);
     {
         let mut q = mux.queues.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(pos) = q.high.iter().position(|b| Arc::ptr_eq(b, &batch)) {
             q.high.remove(pos);
         }
-        mux.pending.fetch_sub(1, Ordering::AcqRel);
     }
     // Spin briefly before parking on `done_cv` for straggler workers.
     for _ in 0..256 {

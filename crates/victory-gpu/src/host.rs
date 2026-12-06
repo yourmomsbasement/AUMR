@@ -1675,6 +1675,19 @@ impl ListAllocator {
         }
     }
 
+    fn close_if_recording(&self, list: &ID3D12GraphicsCommandList) {
+        if let ListAllocator::Shared(slot) = self
+            && let Some(lease) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_ref()
+            && lease.is_recording()
+        {
+            // SAFETY: `list` is still open/recording; closing it before the
+            // lease drops prevents `ID3D12CommandAllocator::Reset` from failing
+            // with `E_FAIL` while a list is still recording.
+            let _ = unsafe { list.Close() };
+            lease.closed();
+        }
+    }
+
     fn release_lease(&self) {
         if let ListAllocator::Shared(slot) = self {
             *slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
@@ -1700,14 +1713,16 @@ impl ListAllocator {
 }
 
 /// A host command list and its allocator, always used together.
+/// Note: `list`, `list7`, and `cmd_list` are declared BEFORE `allocator` so
+/// Rust drops the command list interfaces before `allocator`'s `Lease` drops.
 pub(crate) struct HostList {
-    allocator: ListAllocator,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// Cached `ID3D12GraphicsCommandList7` when the host device supports D3D12
     /// Enhanced Barriers, used for native compute-only global UAV barriers.
     pub(crate) list7: Option<ID3D12GraphicsCommandList7>,
     /// Cached `ID3D12CommandList` interface pointer to avoid COM `QueryInterface` on every submit.
     cmd_list: ID3D12CommandList,
+    allocator: ListAllocator,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
     /// Upload memory for data the list's draws make (expanded vertices),
@@ -1799,10 +1814,23 @@ pub(crate) struct HostList {
 /// An internal one-off prelude pair: an allocator and a closed list.
 type Prelude = (ID3D12CommandAllocator, ID3D12GraphicsCommandList);
 
-/// A `HostList`'s prelude: an allocator (owned or shared lease) and a closed list.
+/// A `HostList`'s prelude: a closed list and its allocator (owned or shared lease).
+/// Note: `list` is declared BEFORE `allocator` so the list drops before its `Lease`.
 struct ListPrelude {
-    allocator: ListAllocator,
     list: ID3D12GraphicsCommandList,
+    allocator: ListAllocator,
+}
+
+impl Drop for ListPrelude {
+    fn drop(&mut self) {
+        self.allocator.close_if_recording(&self.list);
+    }
+}
+
+impl Drop for HostList {
+    fn drop(&mut self) {
+        self.allocator.close_if_recording(&self.list);
+    }
 }
 
 /// Planned barriers, twin copies, and uploads for a single `HostList::record_prelude`.
@@ -2567,19 +2595,29 @@ fn scratch_pool() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_POOL").is_none_or(|v| v != "0"))
 }
 
+/// Last fence value signalled on the host direct queue (`Host::fence`),
+/// used by async compute helpers (e.g. `GpuDetiler`) to order buffer reuse
+/// behind in-flight direct-queue reads without a CPU stall.
+static DIRECT_SIGNALLED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Things of some sizes that nothing holds now, kept for whoever next asks
-/// for one of the same size.
+/// for one of the same size. Uses `VecDeque` so oldest-entry eviction
+/// (`give_newest`, `trim_spare`) is O(1) without shifting the backing buffer.
 struct Spare<T> {
-    kept: Vec<(T, u64)>,
+    kept: std::collections::VecDeque<(T, u64)>,
     /// When each of `kept` was given (in the same order: the first given
     /// first), for [`trim_spare`].
-    given: Vec<std::time::Instant>,
+    given: std::collections::VecDeque<std::time::Instant>,
     bytes: u64,
 }
 
 impl<T> Spare<T> {
     const fn new() -> Self {
-        Spare { kept: Vec::new(), given: Vec::new(), bytes: 0 }
+        Spare {
+            kept: std::collections::VecDeque::new(),
+            given: std::collections::VecDeque::new(),
+            bytes: 0,
+        }
     }
 
     /// [`Spare::take`], for the old behaviour (`newest_kept`).
@@ -2587,7 +2625,7 @@ impl<T> Spare<T> {
         let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
         self.bytes -= size;
         self.given.remove(at);
-        Some(self.kept.remove(at).0)
+        Some(self.kept.remove(at)?.0)
     }
 
     /// A kept thing of `size` bytes, the one given last.
@@ -2596,7 +2634,7 @@ impl<T> Spare<T> {
         let at = self.kept.iter().rposition(|(_, s)| *s == size)?;
         self.bytes -= size;
         self.given.remove(at);
-        Some(self.kept.remove(at).0)
+        Some(self.kept.remove(at)?.0)
     }
 
     /// The smallest kept thing of `size` bytes or more (the one given last
@@ -2613,7 +2651,7 @@ impl<T> Spare<T> {
             .filter(|(_, (_, s))| *s >= size && *s <= size.saturating_mul(2))
             .min_by_key(|&(i, &(_, s))| (s, std::cmp::Reverse(i)))
             .map(|(i, _)| i)?;
-        let (thing, s) = self.kept.remove(at);
+        let (thing, s) = self.kept.remove(at)?;
         self.given.remove(at);
         self.bytes -= s;
         Some((thing, s))
@@ -2625,13 +2663,15 @@ impl<T> Spare<T> {
         if size > most {
             return vec![(thing, size)];
         }
-        self.kept.push((thing, size));
-        self.given.push(std::time::Instant::now());
+        self.kept.push_back((thing, size));
+        self.given.push_back(std::time::Instant::now());
         self.bytes += size;
         let mut out = Vec::new();
         while self.bytes > most {
-            let (old, s) = self.kept.remove(0);
-            self.given.remove(0);
+            let Some((old, s)) = self.kept.pop_front() else {
+                break;
+            };
+            let _ = self.given.pop_front();
             self.bytes -= s;
             out.push((old, s));
         }
@@ -2645,8 +2685,8 @@ impl<T> Spare<T> {
             return Some(thing);
         }
         self.bytes += size;
-        self.kept.push((thing, size));
-        self.given.push(std::time::Instant::now());
+        self.kept.push_back((thing, size));
+        self.given.push_back(std::time::Instant::now());
         None
     }
 }
@@ -7134,6 +7174,7 @@ impl Host {
                     self.card_sent();
                     *submitted += 1;
                     self.queue.Signal(&self.fence, *submitted)?;
+                    DIRECT_SIGNALLED.fetch_max(*submitted, Ordering::Release);
                     self.fence.SetEventOnCompletion(*submitted, self.event)?;
                     let was_working = working(false);
                     WaitForSingleObject(self.event, INFINITE);
@@ -7754,32 +7795,38 @@ impl Host {
         // one at every present).
         static SWEPT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let mut swept_settled = false;
-        if async_sweep_on() && !upcheck::on() {
+        let this_submission = if async_sweep_on() && !upcheck::on() {
+            // Increment `STARTED` *before* kicking async `sweep()` so any
+            // `retire()` inside `sweep()` always waits for `this_submission`.
+            let sub = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
             let now = now_ms();
             if now > SWEPT.load(Ordering::Relaxed) + 1500 {
                 SWEPT.store(now, Ordering::Relaxed);
                 kick_async_sweep();
             }
-        } else if !behind {
-            if upcheck::on() {
-                upcheck::at_rest(self);
+            sub
+        } else {
+            if !behind {
+                if upcheck::on() {
+                    upcheck::at_rest(self);
+                }
+                sweep();
+                SWEPT.store(now_ms(), Ordering::Relaxed);
+            } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
+                // With the present sent ahead nothing else brings a moment
+                // with nothing in the air: one is made for the sweep.
+                self.settle(&mut submitted, WHY_SYNC);
+                swept_settled = true;
+                if upcheck::on() {
+                    upcheck::at_rest(self);
+                }
+                sweep();
+                SWEPT.store(now_ms(), Ordering::Relaxed);
             }
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
-        } else if late_free_present() && now_ms() > SWEPT.load(Ordering::Relaxed) + 1500 {
-            // With the present sent ahead nothing else brings a moment
-            // with nothing in the air: one is made for the sweep.
-            self.settle(&mut submitted, WHY_SYNC);
-            swept_settled = true;
-            if upcheck::on() {
-                upcheck::at_rest(self);
-            }
-            sweep();
-            SWEPT.store(now_ms(), Ordering::Relaxed);
-        }
+            STARTED.fetch_add(1, Ordering::AcqRel) + 1
+        };
         let behind = late && flying();
         stage.next("submit: gathering what to ask about");
-        let this_submission = STARTED.fetch_add(1, Ordering::AcqRel) + 1;
         // The ranges shaders write are counted for it (with the relay).
         crate::shadow::preparing(this_submission);
         let started = std::time::Instant::now();
@@ -8061,7 +8108,11 @@ impl Host {
                         self.queue.ExecuteCommandLists(&lists[from..to]);
                         from = to;
                     }
-                    self.queue.Signal(&self.fence, *submitted)
+                    let res = self.queue.Signal(&self.fence, *submitted);
+                    if res.is_ok() {
+                        DIRECT_SIGNALLED.fetch_max(*submitted, Ordering::Release);
+                    }
+                    res
                 };
                 (two_queues::Engine::Direct, *submitted, signalled)
             };
@@ -8123,7 +8174,10 @@ impl Host {
                 let waited = self
                     .queue
                     .Signal(&self.fence, *submitted)
-                    .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                    .and_then(|()| {
+                        DIRECT_SIGNALLED.fetch_max(*submitted, Ordering::Release);
+                        self.fence.SetEventOnCompletion(*submitted, self.event)
+                    });
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
                 match waited {
@@ -8497,6 +8551,22 @@ impl Host {
                 Some(D3D12_CPU_DESCRIPTOR_HANDLE { ptr: t.rtv_start + (idx * self.rtv_size) as usize })
             }
         })
+    }
+
+    /// Inserts a GPU-side wait on `other` for all work previously signalled on
+    /// the host direct queue (zero CPU stall).
+    pub(crate) fn wait_direct_on(&self, other: &ID3D12CommandQueue) {
+        let target = DIRECT_SIGNALLED.load(Ordering::Acquire);
+        if target == 0 {
+            return;
+        }
+        // SAFETY: `self.fence` and `other` are live D3D12 objects.
+        unsafe {
+            let completed = self.fence.GetCompletedValue();
+            if completed != u64::MAX && completed < target {
+                let _ = other.Wait(&self.fence, target);
+            }
+        }
     }
 
     /// A host render target view of `resource`, valid until it is recorded.
@@ -8915,8 +8985,13 @@ impl HostList {
                 give_chunks(std::mem::take(&mut scratch.chunks));
             }
         }
+        // If `still_left_open()` was true (or the list is still recording),
+        // close it before releasing the shared allocator lease so `Reset()`
+        // never runs while a list is open.
+        self.allocator.close_if_recording(&self.list);
         self.allocator.release_lease();
         if let Some(Some(prelude)) = self.prelude.get() {
+            prelude.allocator.close_if_recording(&prelude.list);
             prelude.allocator.release_lease();
         }
     }

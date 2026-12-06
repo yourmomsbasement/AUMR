@@ -1966,13 +1966,15 @@ impl Staging {
     fn try_gpu_detile(&self, tiled: &[u8], dirty: Option<&[(u64, u64)]>, held: u32) -> bool {
         let mut jobs: Vec<(u64, crate::kernels::Detile2dParams, u32, u32)> = Vec::new();
         let mut zero_fills: Vec<(usize, usize)> = Vec::new();
+        let mut min_src = u64::MAX;
+        let mut max_src = 0u64;
         for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
             let (mip, slice) = self.part(i);
-            if let Some(ranges) = dirty {
-                let (s_start, s_end) = self.layout.subresource_range(mip, slice);
-                if !ranges.iter().any(|&(a, b)| a < s_end && s_start < b) {
-                    continue;
-                }
+            let (s_start, s_end) = self.layout.subresource_range(mip, slice);
+            if let Some(ranges) = dirty
+                && !ranges.iter().any(|&(a, b)| a < s_end && s_start < b)
+            {
+                continue;
             }
             let f = footprint.Footprint;
             let pitch = f.RowPitch as usize;
@@ -1987,6 +1989,8 @@ impl Staging {
             else {
                 return false;
             };
+            min_src = min_src.min(s_start.min(u64::from(params.mip_base)));
+            max_src = max_src.max(s_end);
             jobs.push((self.base + footprint.Offset, params, gx, gy));
         }
         if !zero_fills.is_empty() {
@@ -2002,9 +2006,37 @@ impl Staging {
         if jobs.is_empty() {
             return true;
         }
+        // On partial-mip refreshes, upload only the `[min_src..max_src)` sub-slice
+        // instead of copying the entire multi-MB tiled texture into upload memory.
+        let tiled_slice = if dirty.is_some() {
+            let lo = (min_src & !3).min(tiled.len() as u64);
+            let hi = max_src.min(tiled.len() as u64);
+            if lo > 0 && lo < hi && jobs.iter().all(|(_, p, _, _)| u64::from(p.mip_base) >= lo) {
+                for (_, p, _, _) in &mut jobs {
+                    p.mip_base -= lo as u32;
+                }
+                &tiled[lo as usize..hi as usize]
+            } else {
+                tiled
+            }
+        } else {
+            tiled
+        };
         let (pat_x, pat_y, _) = self.layout.pattern();
         let dst_gpu_base = unsafe { self.buffer.GetGPUVirtualAddress() };
-        if let Some(fence_val) = gpu_detile_dispatch(tiled, pat_x, pat_y, &self.buffer, dst_gpu_base, &jobs) {
+        // If this `Staging` was already uploaded once before, order the compute
+        // detile behind in-flight direct-queue `CopyTextureRegion` reads so
+        // `self.buffer` is never overwritten while still being copied.
+        let wait_consumer = self.gpu_detile_fence.load(std::sync::atomic::Ordering::Acquire) != 0;
+        if let Some(fence_val) = gpu_detile_dispatch(
+            tiled_slice,
+            pat_x,
+            pat_y,
+            &self.buffer,
+            dst_gpu_base,
+            &jobs,
+            wait_consumer,
+        ) {
             self.gpu_detile_fence
                 .fetch_max(fence_val, std::sync::atomic::Ordering::Release);
             true
@@ -2334,6 +2366,7 @@ impl GpuDetiler {
         dst_res: &ID3D12Resource,
         dst_gpu_base: u64,
         jobs: &[(u64, crate::kernels::Detile2dParams, u32, u32)],
+        wait_consumer: bool,
     ) -> Option<u64> {
         let mut flight = self.acquire_flight()?;
         // Copy tiled bytes + pattern table and record the compute command list
@@ -2358,6 +2391,11 @@ impl GpuDetiler {
             // SAFETY: closed compute command list; queue and fence are live.
             let res: windows::core::Result<u64> = (|| unsafe {
                 use windows::core::Interface;
+                if wait_consumer
+                    && let Some(h) = host()
+                {
+                    h.wait_direct_on(&self.queue);
+                }
                 let cmd: ID3D12CommandList = flight.list.cast()?;
                 self.queue.ExecuteCommandLists(&[Some(cmd)]);
                 st.fence_val += 1;
@@ -2414,8 +2452,9 @@ fn gpu_detile_dispatch(
     dst_res: &ID3D12Resource,
     dst_gpu_base: u64,
     jobs: &[(u64, crate::kernels::Detile2dParams, u32, u32)],
+    wait_consumer: bool,
 ) -> Option<u64> {
-    gpu_detiler()?.dispatch(tiled, pat_x, pat_y, dst_res, dst_gpu_base, jobs)
+    gpu_detiler()?.dispatch(tiled, pat_x, pat_y, dst_res, dst_gpu_base, jobs, wait_consumer)
 }
 
 /// Inserts a GPU-side queue wait on `consumer_queue` for all previously
@@ -3496,7 +3535,7 @@ mod allocation_costs {
                         let (dst_buf, dst_ptr) = h.mapped_card_buffer(off.next_multiple_of(256), true).expect("ReBAR UAV");
                         let dst_gpu = unsafe { dst_buf.GetGPUVirtualAddress() };
                         let fence_val = detiler
-                            .dispatch(&tiled, pat_x, pat_y, &dst_buf, dst_gpu, &jobs)
+                            .dispatch(&tiled, pat_x, pat_y, &dst_buf, dst_gpu, &jobs, false)
                             .expect("async dispatch");
                         assert!(detiler.wait_cpu(fence_val));
                         for (sub_off, len, expected) in cpu_ref {

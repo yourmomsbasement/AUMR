@@ -80,6 +80,8 @@ fn build() -> [u8; 32] {
             "VICTORY_SHADER_FAST_BITS",
             "VICTORY_MESH_LAUNCH",
             "VICTORY_BVH_FAST_MATH",
+            "VICTORY_LDS_ORDER",
+            "VICTORY_WAVE64_FAST_EXCHANGE",
         ] {
             bytes.extend_from_slice(name.as_bytes());
             bytes.push(b'=');

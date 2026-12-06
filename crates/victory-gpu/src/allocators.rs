@@ -79,6 +79,12 @@ pub(crate) struct Lease {
 }
 
 impl Lease {
+    /// Whether the command list is still open/recording on this allocator.
+    #[inline]
+    pub(crate) fn is_recording(&self) -> bool {
+        self.recording.load(Relaxed)
+    }
+
     /// Marks the command list closed so another list on the same thread may
     /// immediately open on the same allocator.
     pub(crate) fn closed(&self) {
