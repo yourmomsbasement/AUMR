@@ -24,6 +24,8 @@
 #[cfg(windows)]
 mod console_insn;
 mod crash;
+#[cfg(windows)]
+mod detour;
 pub mod frame_rate;
 pub mod prepare;
 pub(crate) mod publish;
@@ -49,6 +51,8 @@ mod windows;
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
 };
+#[cfg(windows)]
+pub use detour::{DetourError, call_site, detour, patch, replace};
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use crash::save_on_crash;
 pub use prepare::{PrepareError, PreparedImage, prepare};

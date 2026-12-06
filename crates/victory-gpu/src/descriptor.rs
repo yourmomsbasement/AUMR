@@ -588,10 +588,10 @@ pub(crate) fn sync_heaps() {
                             continue;
                         }
                     }
-                    // No view, in a slot that shows none: nothing to make or
-                    // unmake (32,000 of 41,000 a frame on the water, run
-                    // b2-water).
-                    if word(0) != VIEW_TAG && host.shows_none(index) {
+                    // No view, in a slot that shows none (or is held back by `slotfree`
+                    // for in-flight GPU work): nothing to make or unmake.
+                    let handle = start + u64::from(index) * step;
+                    if word(0) != VIEW_TAG && (host.shows_none(index) || crate::slotfree::holds(handle)) {
                         out.nothing += 1;
                         continue;
                     }
@@ -1812,6 +1812,13 @@ fn record(handle: u64, view: View) {
     // SAFETY: the handle is a descriptor slot, at least 16 bytes.
     unsafe { (handle as *mut [u32; 3]).write_unaligned([VIEW_TAG, i, generation]) };
     #[cfg(windows)]
+    mirror(handle);
+}
+
+/// Called by `slotfree` just before returning a held view-pool slot to the
+/// title's free list: mirrors the zeroed record to NULL on its host heap.
+#[cfg(windows)]
+pub(crate) fn slot_returning(handle: u64) {
     mirror(handle);
 }
 

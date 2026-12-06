@@ -68,6 +68,8 @@ mod shr_trace;
 mod launch;
 #[cfg(windows)]
 mod specialize;
+#[cfg(windows)]
+pub mod slotfree;
 pub mod list;
 pub mod object;
 pub mod pipeline;

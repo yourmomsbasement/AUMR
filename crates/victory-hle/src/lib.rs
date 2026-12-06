@@ -27,6 +27,9 @@ pub use victory_gpu::console;
 /// DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`).
 #[cfg(windows)]
 pub use victory_gpu::streamline;
+/// Deferred return of freed title view-pool slots (`VICTORY_SLOTFREE`).
+#[cfg(windows)]
+pub use victory_gpu::slotfree;
 #[cfg(all(windows, feature = "diagnostics"))]
 pub use victory_gpu::replay;
 

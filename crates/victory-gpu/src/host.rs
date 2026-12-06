@@ -8069,6 +8069,8 @@ impl Host {
         if crate::heap_marks::on() {
             crate::heap_marks::heaps_waited(heaps_began.elapsed().as_nanos() as u64);
         }
+        // Return any held view-pool slots whose GPU flights have retired.
+        crate::slotfree::send();
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
