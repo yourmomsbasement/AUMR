@@ -699,6 +699,7 @@ fn sweep() {
     if crate::residency::pressured() || alloc_pool_bounded() {
         trim_spare_chunks();
     }
+    crate::list::trim_idle();
     crate::pool::room(host().and_then(|h| h.video_memory()));
     crate::pipeline::trim_library();
     crate::shadow::let_go_idle();

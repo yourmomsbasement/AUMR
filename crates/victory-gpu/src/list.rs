@@ -285,7 +285,7 @@ impl Detached {
 /// A host list that has run and waits to be used again, and the bytes of
 /// upload memory it keeps.
 #[cfg(windows)]
-struct Idle(crate::host::HostList, u64);
+struct Idle(crate::host::HostList, u64, std::time::Instant);
 
 // SAFETY: D3D12 objects are free-threaded, and an idle list is touched by
 // nobody until it is taken out again.
@@ -326,15 +326,47 @@ fn fresh_list() -> Option<crate::host::HostList> {
     let idle = {
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         let taken = idle.0.pop();
-        if let Some(Idle(_, bytes)) = &taken {
+        if let Some(Idle(_, bytes, _)) = &taken {
             idle.1 -= bytes;
         }
         taken
     };
     match idle {
-        Some(Idle(list, _)) => Some(list),
+        Some(Idle(list, _, _)) => Some(list),
         None => crate::host::host().and_then(|h| h.new_list().ok()),
     }
+}
+
+/// Drops excess idle host lists (and their D3D12 command allocators) from
+/// [`IDLE`] when they have been unused past an age threshold that scales with
+/// available system RAM. Called from `host::sweep` at 1 Hz.
+#[cfg(windows)]
+pub(crate) fn trim_idle() {
+    if !pools() || !crate::toggled!("VICTORY_TRIM_LISTS") {
+        return;
+    }
+    let avail = crate::host::available_physical_ram();
+    let critical = crate::residency::critical_commit();
+    let (floor, idle_dur) = if critical || avail.is_some_and(|b| b < 2 << 30) {
+        (32usize, std::time::Duration::from_secs(1))
+    } else if avail.is_some_and(|b| b < 4 << 30) {
+        (64usize, std::time::Duration::from_secs(2))
+    } else {
+        (128usize, std::time::Duration::from_secs(5))
+    };
+    let gone: Vec<Idle> = {
+        let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cut = 0usize;
+        while idle.0.len() - cut > floor && idle.0[cut].2.elapsed() >= idle_dur {
+            idle.1 = idle.1.saturating_sub(idle.0[cut].1);
+            cut += 1;
+        }
+        if cut == 0 {
+            return;
+        }
+        idle.0.drain(..cut).collect()
+    };
+    drop(gone);
 }
 
 /// The host sides of lists whose submission has run (submissions are
@@ -346,6 +378,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
+    let now = std::time::Instant::now();
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
@@ -359,7 +392,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
         if idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1 {
-            idle.0.push(Idle(host, bytes));
+            idle.0.push(Idle(host, bytes, now));
             idle.1 += bytes;
         }
     }
@@ -474,16 +507,11 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which finds it so (or wants it closed).
-        fresh.leave_open();
         // SAFETY: one of our lists, closed and submitted: nothing records
-        // into it until the title resets it.
+        // into it until the title resets it (which lazily re-attaches a host
+        // list via `fresh_list()` so idle lists do not hoard D3D12 allocators).
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        let Some(host) = list.host.replace(fresh) else {
+        let Some(host) = list.host.take() else {
             continue;
         };
         // (Submitted again without a reset: it runs closed, empty.)
@@ -548,17 +576,12 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.push(i);
             continue;
         }
-        let Some(fresh) = fresh_list() else {
-            continue;
-        };
-        // A new host list is open; the title's next call on its list is a
-        // reset, which finds it so (or wants it closed).
-        fresh.leave_open();
         let list = this.cast_mut().cast::<List>();
         // SAFETY: one of our lists, closed and submitted: nothing records
-        // into it until the title resets it.
+        // into it until the title resets it (which lazily re-attaches a host
+        // list via `fresh_list()` so idle lists do not hoard D3D12 allocators).
         let (host, uploads, state) = unsafe {
-            let Some(host) = (*list).host.replace(fresh) else {
+            let Some(host) = (*list).host.take() else {
                 continue;
             };
             // (Submitted again without a reset: it runs closed, empty.)
@@ -681,13 +704,7 @@ fn boxed(kind: u32, pipeline: This, thin: bool) -> Box<List> {
         newer: [0; 256],
         uploads: Default::default(),
         #[cfg(windows)]
-        host: crate::host::host().filter(|_| !thin).and_then(|h| match h.new_list() {
-            Ok(list) => Some(list),
-            Err(e) => {
-                tracing::warn!(error = %e, "no host command list");
-                None
-            }
-        }),
+        host: if !thin { fresh_list() } else { None },
         #[cfg(windows)]
         state: {
             let mut state = crate::draw::State::default();
@@ -759,6 +776,12 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
         list.gate.clear();
+        if list.host.is_none()
+            && let Some(fresh) = fresh_list()
+        {
+            fresh.leave_open();
+            list.host = Some(fresh);
+        }
     }
     #[cfg(windows)]
     with_state_on(host_list_held(this), this, |host, state| {

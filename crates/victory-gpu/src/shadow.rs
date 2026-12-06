@@ -1459,7 +1459,13 @@ pub(crate) fn shadow_elim_on() -> bool {
 }
 
 fn give_back(v: Vec<u8>) {
-    let cap_limit: usize = if shadow_elim_on() { 32 << 20 } else { 512 << 20 };
+    let cap_limit: usize = if shadow_elim_on() {
+        32 << 20
+    } else if crate::host::window_bounds_on() {
+        64 << 20
+    } else {
+        512 << 20
+    };
     let mut pool = POOL.lock().unwrap_or_else(|e| e.into_inner());
     pool.push(v);
     pool.sort_by_key(|v| std::cmp::Reverse(v.capacity()));
