@@ -418,7 +418,11 @@ pub(crate) fn run_aside<R>(bg: impl FnOnce() + Send, fg: impl FnOnce() -> R) -> 
 pub(crate) fn each_watch(count: usize, f: &(dyn Fn(usize) + Sync)) {
     static POOL: OnceLock<&'static Pool> = OnceLock::new();
     POOL.get_or_init(|| {
-        let threads = std::env::var("VICTORY_WATCH_THREADS").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(4usize);
+        let default_threads = if std::thread::available_parallelism().is_ok_and(|n| n.get() >= 12) { 6 } else { 4 };
+        let threads = std::env::var("VICTORY_WATCH_THREADS")
+            .ok()
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(default_threads);
         Pool::new("victory-watch", threads.clamp(1, 16))
     })
     .each(count, f);

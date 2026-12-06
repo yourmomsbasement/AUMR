@@ -6111,15 +6111,39 @@ impl Host {
                     }
                     plan._timings[2] = gpu_samples::begin(2, list);
                     // What the submission's shaders wrote, first.
-                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
-                        Anonymous: D3D12_RESOURCE_BARRIER_0 {
-                            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                pResource: std::mem::ManuallyDrop::new(None),
-                            }),
-                        },
-                    }]);
+                    let scoped_card = crate::toggled!("VICTORY_SCOPED_CARD_BARRIERS");
+                    if scoped_card {
+                        let mut seen_ptrs: Vec<usize> = Vec::with_capacity(8);
+                        let mut barriers: Vec<D3D12_RESOURCE_BARRIER> = Vec::with_capacity(8);
+                        for r in plan.ranges.iter().filter(|r| r.compared) {
+                            let raw = r.shadow.buffer.as_raw() as usize;
+                            if !seen_ptrs.contains(&raw) {
+                                seen_ptrs.push(raw);
+                                barriers.push(D3D12_RESOURCE_BARRIER {
+                                    Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                                    Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                                    Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                        UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                            pResource: std::mem::transmute_copy(&r.shadow.buffer),
+                                        }),
+                                    },
+                                });
+                            }
+                        }
+                        if !barriers.is_empty() {
+                            list.ResourceBarrier(&barriers);
+                        }
+                    } else {
+                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                            Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                            Anonymous: D3D12_RESOURCE_BARRIER_0 {
+                                UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                                    pResource: std::mem::ManuallyDrop::new(None),
+                                }),
+                            },
+                        }]);
+                    }
                     list.SetComputeRootSignature(&work.root);
                     list.SetPipelineState(&work.pso);
                     list.SetComputeRootUnorderedAccessView(3, work.differs.0.GetGPUVirtualAddress());
@@ -6158,7 +6182,11 @@ impl Host {
                                 Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
                                 Anonymous: D3D12_RESOURCE_BARRIER_0 {
                                     UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
-                                        pResource: std::mem::ManuallyDrop::new(None),
+                                        pResource: if scoped_card {
+                                            std::mem::transmute_copy(&work.differs.0)
+                                        } else {
+                                            std::mem::ManuallyDrop::new(None)
+                                        },
                                     }),
                                 },
                             }]);
