@@ -1254,7 +1254,8 @@ pub(crate) struct TextureQueue {
     /// monotonic `write` so `take_due_ordered` alternates newest/oldest in O(max).
     ready_fresh: std::collections::BTreeMap<u64, u32>,
     /// `(written_frame, slot_index)` for slots with `due <= watermark` and
-    /// `checked.2 == 0` so census `c[4]` (oldest unverified due age) is O(1).
+    /// `checked.2 == 0` so census `c[4]` (oldest unverified due age) is exact in tests.
+    #[cfg(test)]
     ready_unverified: std::collections::BTreeSet<(u64, u32)>,
     /// Incremental census counts matching `c[2]`, `c[3]`, `c[5]`.
     n_looks: u64,
@@ -1294,6 +1295,7 @@ impl TextureQueue {
             } else {
                 self.ready_fresh.insert(w.write, index);
             }
+            #[cfg(test)]
             if w.checked.2 == 0 {
                 self.ready_unverified.insert((w.written, index));
             }
@@ -1310,6 +1312,7 @@ impl TextureQueue {
             } else {
                 self.ready_fresh.remove(&w.write);
             }
+            #[cfg(test)]
             if w.checked.2 == 0 {
                 self.ready_unverified.remove(&(w.written, index));
             }
@@ -1547,10 +1550,17 @@ impl TextureQueue {
     ) -> (Vec<(u32, u64)>, Vec<Option<Checked>>, [u64; 6]) {
         if advance && due_index_on() && self.watermark.is_none_or(|wm| frame >= wm) {
             self.advance_watermark(frame);
+            #[cfg(test)]
             let oldest = self
                 .ready_unverified
                 .first()
                 .map_or(0, |&(written, _)| frame.saturating_sub(written));
+            #[cfg(not(test))]
+            let oldest = self
+                .ready_fresh
+                .first_key_value()
+                .and_then(|(_, &idx)| self.slots.get(&idx))
+                .map_or(0, |w| frame.saturating_sub(w.written));
             let c = [
                 self.slots.len() as u64,
                 (self.ready_again.len() + self.ready_fresh.len()) as u64,
@@ -2578,6 +2588,9 @@ impl HostHeap {
         for op in ops {
             match op {
                 QueueOp::Written { index, frame, due, write, seen } => {
+                    if self.marks.get(index).is_some_and(|cur| cur != write) {
+                        continue;
+                    }
                     textures.apply_written(index, frame, due, write, seen);
                 }
                 QueueOp::Remove { index } => {

@@ -1092,14 +1092,15 @@ fn prepare_guarded_dirty(guarded_ranges: &[(usize, usize)]) -> (Vec<(usize, usiz
         let mut dirty: Vec<(usize, usize)> = Vec::new();
         let g = guards_timed();
         for (first, last) in guard_todo {
-            let known = PROTECTED.any(first, first + 1)
-                || g.protected.contains(first)
-                || g.absent.contains(first)
-                || g.views.contains(first);
+            let (b_first, b_last) = ((first * PAGE) / BLOCK, (last * PAGE).div_ceil(BLOCK));
+            let known = PROTECTED.any(b_first, b_first + 1)
+                || g.protected.contains(b_first)
+                || g.absent.contains(b_first)
+                || g.views.contains(b_first);
             if known
-                && g.clean.all_in(first, last)
-                && !BESIDE.any(first, last)
-                && !unsettled(first, last)
+                && g.clean.all_in(b_first, b_last)
+                && !BESIDE.any(b_first, b_last)
+                && !unsettled(b_first, b_last)
             {
                 #[cfg(feature = "diagnostics")]
                 tally(3, 1);
