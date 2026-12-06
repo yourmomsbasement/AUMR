@@ -11322,8 +11322,8 @@ impl Batch {
     /// The fills noted are done.
     fn fill(&mut self) {
         // Below this many the threads cost more than they save.
-        const FEW: usize = 96;
-        const PART: usize = 64;
+        const FEW: usize = 32;
+        const PART: usize = 16;
         if self.fills.is_empty() {
             return;
         }
@@ -11333,12 +11333,16 @@ impl Batch {
                 copy_mapped(dst as *mut u8, src as *const u8, len, false);
             }
         } else {
-            let fills = std::mem::take(&mut self.fills);
-            crate::shadow::wide_each(fills.len().div_ceil(PART), move |i| {
-                for &(dst, src, len) in fills.iter().skip(i * PART).take(PART) {
+            let fills = &self.fills;
+            let chunks = fills.len().div_ceil(PART);
+            crate::land::each_under(chunks, &|i| {
+                let base = i * PART;
+                let end = (base + PART).min(fills.len());
+                for &(dst, src, len) in &fills[base..end] {
                     copy_mapped(dst as *mut u8, src as *const u8, len, false);
                 }
             });
+            self.fills.clear();
         }
         let took = started.elapsed();
         PREPARING[0].fetch_add(took.as_micros() as u64, Ordering::Relaxed);
@@ -11355,8 +11359,9 @@ impl Batch {
         // The time counted is the time it took, not the threads' sum.
         let started = std::time::Instant::now();
         let before = PREPARING[2].load(Ordering::Relaxed);
-        let due = std::mem::take(&mut self.due);
-        crate::shadow::wide_each(due.len(), move |i| due[i].refresh());
+        let due = &self.due;
+        crate::land::each_under(due.len(), &|i| due[i].refresh());
+        self.due.clear();
         let summed = PREPARING[2].load(Ordering::Relaxed).saturating_sub(before);
         PREPARING[2].fetch_sub(summed.saturating_sub(started.elapsed().as_micros() as u64), Ordering::Relaxed);
     }
@@ -11423,7 +11428,7 @@ impl Batch {
                 if !fast && refreshes.len() > FEW {
                     const CHUNK: usize = 16;
                     let chunks = refreshes.len().div_ceil(CHUNK);
-                    crate::shadow::wide_each(chunks, move |chunk| {
+                    crate::land::each_under(chunks, &|chunk| {
                         let base = chunk * CHUNK;
                         let end = (base + CHUNK).min(refreshes.len());
                         let mut j = Some(crate::watch::journal_read());
@@ -11442,7 +11447,7 @@ impl Batch {
                         }
                     });
                 } else {
-                    crate::shadow::wide_each(refreshes.len(), move |i| {
+                    crate::land::each_under(refreshes.len(), &|i| {
                         let (shadow, from, to) = &refreshes[i];
                         Self::update(shadow, *from, *to);
                     });

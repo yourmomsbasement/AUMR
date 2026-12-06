@@ -2989,7 +2989,17 @@ impl State {
                 crate::texture::BAKING.set(exact);
                 self.flush_for_bake(bake_list, host, Some(&mut sync));
                 let left = bake_ms.saturating_sub(BAKED_MS.load(Ordering::Relaxed));
-                let run_pass = left > 0
+                // When `bring_bake_sources` is active (the default), it already
+                // inspects and synchronously uploads every texture slot this
+                // bake draw can sample. Skip draining the entire unrelated world
+                // texture queue synchronously for `bake_ms` (1500 ms) unless
+                // `VICTORY_BAKE_SOURCES_ONLY=0` or `VICTORY_BAKE_SOURCES=0`.
+                static SOURCES_ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                let sources_on = *SOURCES_ON
+                    .get_or_init(|| std::env::var_os("VICTORY_BAKE_SOURCES").is_none_or(|v| v != "0"));
+                let skip_queue_drain = sources_on && crate::toggled!("VICTORY_BAKE_SOURCES_ONLY");
+                let run_pass = !skip_queue_drain
+                    && left > 0
                     && (first
                         || !exact
                         || {
@@ -3266,7 +3276,8 @@ impl State {
                 let taken: std::collections::HashSet<u32> = due.iter().map(|&(index, _)| index).collect();
                 static AHEAD: AtomicU64 = AtomicU64::new(u64::MAX);
                 let again = AHEAD.swap(frame, Ordering::Relaxed) == frame;
-                let (ahead, ahead_known, _) = host.texture_slots_due_known(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
+                let (ahead, ahead_known, _) =
+                    host.texture_slots_due_known_ahead(frame + BAKE_AHEAD[usize::from(again)], 1 << 16);
                 for (slot, knew) in ahead.into_iter().zip(ahead_known) {
                     if !taken.contains(&slot.0) {
                         due.push(slot);
