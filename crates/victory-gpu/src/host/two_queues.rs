@@ -246,11 +246,12 @@ impl Plan {
 
     /// Places `ask` for actual execution on two `DIRECT` host queues, using
     /// the exact fence values `next_fence` that will be signalled on each
-    /// queue. Submissions with `card` stay on `Direct` so card-copy ordering
-    /// (`QUEUE_ORDER` / `relay_fetched`) remains strictly monotonic.
+    /// queue. Submissions with `card`, `tiles`, or `TWINS` stay on `Direct` so
+    /// card-copy ordering, tile mappings, and depth-twin passes remain strictly
+    /// serialized on the direct queue.
     pub(crate) fn place_run(&mut self, ask: &Ask, finished: u64, next_fence: [u64; 2]) -> Placed {
         let engine = match ask.title {
-            Some(COMPUTE) if !ask.card => Engine::Compute,
+            Some(COMPUTE) if !ask.card && !ask.tiles && (ask.holds & TWINS == 0) => Engine::Compute,
             _ => Engine::Direct,
         };
         let (q, o) = (engine as usize, 1 - engine as usize);
@@ -406,6 +407,19 @@ pub(crate) struct Probe {
     tiles: u64,
 }
 
+impl Probe {
+    /// Adds extra resource keys (such as declared UAV shadow buffers) to the
+    /// cross-queue dependency set before placement.
+    pub(crate) fn note_resources(&mut self, keys: impl IntoIterator<Item = usize>) {
+        let before = self.textures.len();
+        self.textures.extend(keys);
+        if self.textures.len() > before {
+            self.textures.sort_unstable();
+            self.textures.dedup();
+        }
+    }
+}
+
 /// Looks at the lists of a submission about to be prepared.
 pub(crate) fn probe(runs: &[&super::HostList]) -> Probe {
     let mut holds = 0;
@@ -420,8 +434,20 @@ pub(crate) fn probe(runs: &[&super::HostList]) -> Probe {
             }
         }
         drop(states);
-        if !list.twins.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        let twins = list.twins.lock().unwrap_or_else(|e| e.into_inner());
+        if !twins.is_empty() {
             holds |= TWINS;
+            for u in twins.values() {
+                textures.push(std::sync::Arc::as_ptr(&u.depth) as usize);
+                textures.push(std::sync::Arc::as_ptr(&u.twin.colour) as usize);
+                if let Some(plane) = &u.twin.plane {
+                    textures.push(std::sync::Arc::as_ptr(plane) as usize);
+                }
+            }
+        }
+        drop(twins);
+        for up in &list.deferred().prelude_uploads {
+            textures.push(std::sync::Arc::as_ptr(&up.copy) as usize);
         }
     }
     textures.sort_unstable();

@@ -4135,6 +4135,8 @@ struct Line {
     lists: usize,
     /// The value signalled on the host's fence behind the last flight.
     target: u64,
+    /// The value signalled on the host's compute fence behind the last flight.
+    compute_target: u64,
     /// A settle has taken the line and is not done: a signal still goes
     /// behind it.
     settling: bool,
@@ -4161,6 +4163,7 @@ static LINE: Mutex<Line> = Mutex::new(Line {
     written: Vec::new(),
     lists: 0,
     target: 0,
+    compute_target: 0,
     settling: false,
     poke: false,
     landed: Vec::new(),
@@ -4804,7 +4807,7 @@ fn late_helper() {
         return;
     };
     loop {
-        let target = {
+        let targets = {
             let mut line = line();
             loop {
                 if line.poke {
@@ -4813,12 +4816,12 @@ fn late_helper() {
                 }
                 // (With the relay the flights are another thread's.)
                 if !relay() && !line.line.is_empty() && !line.settling {
-                    break Some(line.target);
+                    break Some((line.target, line.compute_target));
                 }
                 line = LINE_MOVED.wait(line).unwrap_or_else(|e| e.into_inner());
             }
         };
-        let Some(target) = target else {
+        let Some((target, compute_target)) = targets else {
             let mut helping = crate::timeline::span("helper: landed lists reset and given back");
             land();
             helping.next("helper: looking at what queues hold");
@@ -4827,11 +4830,20 @@ fn late_helper() {
         };
         // The card first, without the submission lock: the submitting
         // thread prepares and sends meanwhile.
-        // SAFETY: our fence and event.
+        // SAFETY: our fences and event.
         unsafe {
-            if host.fence.SetEventOnCompletion(target, event).is_ok() {
+            if target > 0
+                && host.fence.GetCompletedValue() < target
+                && host.fence.SetEventOnCompletion(target, event).is_ok()
+            {
                 #[cfg(feature = "diagnostics")]
                 let _card = crate::timeline::card_wait(Some(target));
+                WaitForSingleObject(event, INFINITE);
+            }
+            if compute_target > 0
+                && host.compute_fence.GetCompletedValue() < compute_target
+                && host.compute_fence.SetEventOnCompletion(compute_target, event).is_ok()
+            {
                 WaitForSingleObject(event, INFINITE);
             }
         }
@@ -4839,7 +4851,11 @@ fn late_helper() {
             let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
             // Something newer went up meanwhile: the card is waited for
             // again, the submitting thread is not held up for it.
-            if line().target != target {
+            let changed = {
+                let l = line();
+                l.target != target || l.compute_target != compute_target
+            };
+            if changed {
                 continue;
             }
             host.settle(&mut submitted, WHY_CARD_DONE);
@@ -7312,7 +7328,7 @@ impl Host {
         let sizes = crate::memory::asked_sizes(order.iter().map(|&i| lists[i].host()));
         let most = {
             let mut line = line();
-            let Line { line: items, written, lists: flying, target, .. } = &mut *line;
+            let Line { line: items, written, lists: flying, target, compute_target, .. } = &mut *line;
             join_ranges(
                 written,
                 sent.back
@@ -7322,6 +7338,7 @@ impl Host {
             );
             *flying += order.len();
             *target = *submitted;
+            *compute_target = self.compute_submitted.load(Ordering::Acquire);
             items.push(Late::Run(Box::new(Flight {
                 number: sent.number,
                 engine: sent.engine,
@@ -7392,7 +7409,7 @@ impl Host {
         let number = sent.number;
         {
             let mut line = line();
-            let Line { line: items, written, lists: flying, target, .. } = &mut *line;
+            let Line { line: items, written, lists: flying, target, compute_target, .. } = &mut *line;
             join_ranges(
                 written,
                 sent.back
@@ -7402,6 +7419,7 @@ impl Host {
             );
             *flying += 1;
             *target = *submitted;
+            *compute_target = self.compute_submitted.load(Ordering::Acquire);
             items.push(Late::Run(Box::new(Flight {
                 number,
                 engine: sent.engine,
@@ -8012,8 +8030,22 @@ impl Host {
         } else {
             declared_writes(runs)
         };
+        if crate::tiled_pool::has_pending() {
+            crate::tiled_pool::flush_global_on(&self.device, &self.queue);
+        }
         let card = self.card_before(&declared, &picked, flown);
-        let placed = probe.map(|probe| {
+        let placed = probe.map(|mut probe| {
+            probe.note_resources(
+                declared
+                    .iter()
+                    .map(|(s, _)| std::sync::Arc::as_ptr(s) as usize)
+                    .chain(
+                        picked
+                            .written
+                            .iter()
+                            .map(|(s, _, _)| std::sync::Arc::as_ptr(s) as usize),
+                    ),
+            );
             let finished = FINISHED.load(Ordering::Acquire);
             let next_fence = late.then(|| [*submitted + 1, self.compute_submitted.load(Ordering::Relaxed) + 1]);
             two_queues::place(probe, this_submission, card.is_some(), own.is_some(), runs.len(), finished, next_fence)
@@ -8055,9 +8087,6 @@ impl Host {
         #[cfg(feature = "diagnostics")]
         let sending = crate::timeline::ticks();
         if late {
-            if crate::tiled_pool::has_pending() {
-                crate::tiled_pool::flush_global_on(&self.device, &self.queue);
-            }
             let use_compute = two_queues::run()
                 && placed.is_some_and(|p| p.engine == two_queues::Engine::Compute);
             let (engine, fence_val, signalled) = if use_compute {

@@ -15,7 +15,7 @@
 
 #![cfg(windows)]
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -90,6 +90,9 @@ pub(crate) struct TiledPool {
     phys_last_upload: HashMap<PhysPage, (u64, Vec<(u32, u32)>)>,
     /// Keyed by `va_base` (64 KiB aligned).
     buffers: BTreeMap<u64, ReservedBuffer>,
+    /// Freed physical tiles waiting for in-flight submissions (`<= target`) to retire
+    /// before being handed out to a new physical page.
+    quarantine: VecDeque<(u64, TileLoc)>,
     /// Cumulative `UpdateTileMappings` calls issued by this pool instance.
     update_calls: u64,
 }
@@ -106,6 +109,7 @@ impl TiledPool {
             section_pages: HashMap::new(),
             phys_last_upload: HashMap::new(),
             buffers: BTreeMap::new(),
+            quarantine: VecDeque::new(),
             update_calls: 0,
         }
     }
@@ -238,17 +242,48 @@ impl TiledPool {
         any
     }
 
+    /// Moves any quarantined tiles whose target submission has retired back
+    /// onto their backing heap's free list.
+    fn reclaim_quarantined(&mut self) {
+        if self.quarantine.is_empty() {
+            return;
+        }
+        let (_, finished) = crate::host::submissions();
+        while self
+            .quarantine
+            .front()
+            .is_some_and(|&(target, _)| target <= finished)
+        {
+            if let Some((_, loc)) = self.quarantine.pop_front() {
+                if let Some(chunk) = self.heaps.get_mut(loc.heap_idx) {
+                    chunk.free.push(loc.tile_idx);
+                }
+            }
+        }
+    }
+
     /// Reclaims all 64 KiB physical VRAM tiles owned by `section`.
+    /// Tiles are quarantined until every submission currently in flight or queued
+    /// has retired on the GPU so they cannot be reassigned underneath live work.
     pub(crate) fn section_gone(&mut self, section: usize) {
         let Some(pages) = self.section_pages.remove(&section) else {
             return;
         };
+        let (started, finished) = crate::host::submissions();
+        let target = started
+            .saturating_add(crate::queue::queued())
+            .max(self.quarantine.back().map_or(0, |&(t, _)| t));
+        let immediate = target <= finished;
         for page in pages {
             let phys = PhysPage { section, page };
             self.phys_last_upload.remove(&phys);
             if let Some(loc) = self.phys_to_tile.remove(&phys) {
-                if let Some(chunk) = self.heaps.get_mut(loc.heap_idx) {
-                    chunk.free.push(loc.tile_idx);
+                if immediate {
+                    if let Some(chunk) = self.heaps.get_mut(loc.heap_idx) {
+                        chunk.free.push(loc.tile_idx);
+                    }
+                } else {
+                    self.quarantine.push_back((target, loc));
                 }
             }
         }
@@ -259,6 +294,7 @@ impl TiledPool {
         if let Some(&loc) = self.phys_to_tile.get(&phys) {
             return Some(loc);
         }
+        self.reclaim_quarantined();
         let loc = if let Some((heap_idx, chunk)) = self
             .heaps
             .iter_mut()
@@ -346,7 +382,9 @@ impl TiledPool {
 
     /// Flushes all pending tile mappings/unmaps onto `queue` using coalesced
     /// batched `ID3D12CommandQueue::UpdateTileMappings` calls.
-    pub(crate) fn flush_on(&mut self, device: &ID3D12Device, queue: &ID3D12CommandQueue) {
+    /// Returns `true` if any `UpdateTileMappings` call was issued.
+    pub(crate) fn flush_on(&mut self, device: &ID3D12Device, queue: &ID3D12CommandQueue) -> bool {
+        let before = self.update_calls;
         let va_keys: Vec<u64> = self
             .buffers
             .iter()
@@ -479,6 +517,7 @@ impl TiledPool {
                 STATS[5].fetch_add(began.elapsed().as_micros() as u64, Ordering::Relaxed);
             }
         }
+        self.update_calls > before
     }
 }
 
@@ -524,7 +563,11 @@ pub(crate) fn flush_global_on(device: &ID3D12Device, queue: &ID3D12CommandQueue)
         return;
     }
     let mut pool = global().lock().unwrap_or_else(|e| e.into_inner());
-    pool.flush_on(device, queue);
+    let flushed = pool.flush_on(device, queue);
+    drop(pool);
+    if flushed {
+        crate::host::two_queues::tiles_mapped();
+    }
     let calls = STATS[2].load(Ordering::Relaxed);
     if calls == 1 || calls.is_multiple_of(250) {
         tracing::info!(

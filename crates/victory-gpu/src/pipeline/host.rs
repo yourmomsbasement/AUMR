@@ -523,6 +523,10 @@ pub(crate) struct HostPipeline {
     /// listing (empty for compute).
     #[cfg_attr(not(feature = "diagnostics"), allow(dead_code))]
     pub(crate) state: String,
+    /// Lock-free specialization fast-path state (`0 = unknown`, `1 = disabled`, `2 = ready`).
+    pub(crate) spec_fast: std::sync::atomic::AtomicU8,
+    /// Specialized PSO cached on the pipeline once `spec_fast == 2`.
+    pub(crate) spec_ready: std::sync::OnceLock<Arc<crate::specialize::SpecializedPso>>,
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
@@ -799,6 +803,8 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                spec_fast: std::sync::atomic::AtomicU8::new(0),
+                spec_ready: std::sync::OnceLock::new(),
             });
         }
         let Some(g) = g else {
@@ -874,6 +880,8 @@ impl HostPipeline {
                 inputs: Vec::new(),
                 rects: false,
                 state: String::new(),
+                spec_fast: std::sync::atomic::AtomicU8::new(0),
+                spec_ready: std::sync::OnceLock::new(),
             });
         }
 
@@ -1030,6 +1038,8 @@ impl HostPipeline {
             slots: g.slots(),
             inputs: g.elements(),
             rects: rect_gs.is_some(),
+            spec_fast: std::sync::atomic::AtomicU8::new(0),
+            spec_ready: std::sync::OnceLock::new(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

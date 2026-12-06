@@ -152,11 +152,14 @@ fn save_cached_spec(
     }
 }
 
-struct SpecializedPso {
+pub(crate) struct SpecializedPso {
     /// `(root_slot, dword, expected_value)` checked on every dispatch.
     guard: Vec<(u8, u32, u32)>,
     pso: ID3D12PipelineState,
 }
+
+const SPEC_DISABLED: u8 = 1;
+const SPEC_READY: u8 = 2;
 
 enum SlotState {
     Observing {
@@ -389,6 +392,40 @@ fn run_compile_job(job: CompileJob) {
     }
 }
 
+fn bind_spec(
+    spec: &SpecializedPso,
+    list: &HostList,
+    host_pipeline: &mut usize,
+    read_const: impl Fn(u8, u32) -> Option<u32>,
+) -> bool {
+    let matched = spec
+        .guard
+        .iter()
+        .all(|&(s, d, expected)| read_const(s, d) == Some(expected));
+    if matched {
+        let pso_key = windows::core::Interface::as_raw(&spec.pso) as usize;
+        if *host_pipeline != pso_key {
+            // SAFETY: `list.list` is open and `spec.pso` shares `p.root`.
+            unsafe { list.list.SetPipelineState(&spec.pso) };
+            *host_pipeline = pso_key;
+        }
+        let h = HITS.fetch_add(1, Ordering::Relaxed) + 1;
+        if h == 1000 || h % 25000 == 0 {
+            tracing::info!(
+                "specialize stats: compiled={} cache_hits={} hits={} fallbacks={}",
+                COMPILED.load(Ordering::Relaxed),
+                CACHE_HITS.load(Ordering::Relaxed),
+                h,
+                FALLBACKS.load(Ordering::Relaxed),
+            );
+        }
+        true
+    } else {
+        FALLBACKS.fetch_add(1, Ordering::Relaxed);
+        false
+    }
+}
+
 /// Observes `RootType::Constants` for compute pipeline `p` and, if a validated
 /// specialized PSO is ready whose guard matches `read_const`, binds it on `list`
 /// (skipping redundant `SetPipelineState` when `host_pipeline` already holds it)
@@ -403,6 +440,15 @@ pub(crate) fn maybe_bind(
     if !on() {
         return false;
     }
+    match p.spec_fast.load(Ordering::Acquire) {
+        SPEC_DISABLED => return false,
+        SPEC_READY => {
+            if let Some(spec) = p.spec_ready.get() {
+                return bind_spec(spec, list, host_pipeline, read_const);
+            }
+        }
+        _ => {}
+    }
     let stage = if p.compute {
         p.stages.first()
     } else if ps_on() && p.graphics_spec.is_some() {
@@ -411,6 +457,7 @@ pub(crate) fn maybe_bind(
         None
     };
     let Some(stage) = stage else {
+        p.spec_fast.store(SPEC_DISABLED, Ordering::Relaxed);
         return false;
     };
     let graphics_info = || -> Option<(Vec<u8>, Arc<crate::pipeline::host::GraphicsSpecDesc>)> {
@@ -427,7 +474,12 @@ pub(crate) fn maybe_bind(
         None => {
             let t = stage.translated();
             let mut cached_job: Option<CompileJob> = None;
-            let initial = if let Some(cached) = load_cached_spec(&stage.shader.hash) {
+            let cached = load_cached_spec(&stage.shader.hash).filter(|c| {
+                c.overrides
+                    .iter()
+                    .all(|&(s, d, expected)| read_const(s, d) == Some(expected))
+            });
+            let initial = if let Some(cached) = cached {
                 cached_job = Some(CompileJob {
                     pipeline_id,
                     shader_hash: stage.shader.hash.clone(),
@@ -496,36 +548,17 @@ pub(crate) fn maybe_bind(
 
     let mut guard = slot.lock().unwrap_or_else(|e| e.into_inner());
     match &mut *guard {
-        SlotState::Disabled | SlotState::Compiling => false,
+        SlotState::Disabled => {
+            p.spec_fast.store(SPEC_DISABLED, Ordering::Relaxed);
+            false
+        }
+        SlotState::Compiling => false,
         SlotState::Ready(spec) => {
-            let matched = spec
-                .guard
-                .iter()
-                .all(|&(s, d, expected)| read_const(s, d) == Some(expected));
-            if matched {
-                let pso = spec.pso.clone();
-                let pso_key = windows::core::Interface::as_raw(&pso) as usize;
-                drop(guard);
-                if *host_pipeline != pso_key {
-                    // SAFETY: `list.list` is open and `pso` shares `p.root`.
-                    unsafe { list.list.SetPipelineState(&pso) };
-                    *host_pipeline = pso_key;
-                }
-                let h = HITS.fetch_add(1, Ordering::Relaxed) + 1;
-                if h == 1000 || h % 25000 == 0 {
-                    tracing::info!(
-                        "specialize stats: compiled={} cache_hits={} hits={} fallbacks={}",
-                        COMPILED.load(Ordering::Relaxed),
-                        CACHE_HITS.load(Ordering::Relaxed),
-                        h,
-                        FALLBACKS.load(Ordering::Relaxed),
-                    );
-                }
-                true
-            } else {
-                FALLBACKS.fetch_add(1, Ordering::Relaxed);
-                false
-            }
+            let spec = spec.clone();
+            drop(guard);
+            let _ = p.spec_ready.set(spec.clone());
+            p.spec_fast.store(SPEC_READY, Ordering::Release);
+            bind_spec(&spec, list, host_pipeline, read_const)
         }
         SlotState::Observing {
             keys,
@@ -543,6 +576,7 @@ pub(crate) fn maybe_bind(
             *count += 1;
             if *stable_mask == 0 {
                 *guard = SlotState::Disabled;
+                p.spec_fast.store(SPEC_DISABLED, Ordering::Relaxed);
                 return false;
             }
             if *count >= OBSERVE_DISPATCHES {
@@ -575,6 +609,7 @@ pub(crate) fn maybe_bind(
                     *guard = SlotState::Compiling;
                 } else {
                     *guard = SlotState::Disabled;
+                    p.spec_fast.store(SPEC_DISABLED, Ordering::Relaxed);
                 }
             }
             false
